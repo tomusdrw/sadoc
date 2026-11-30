@@ -20,6 +20,16 @@ def _group_payload(group):
     return {"touch": sorted(group.touch), "toolchain": group.identity if group.toolchain else None}
 
 
+def _pending_groups(groups):
+    pending = []
+    for group in groups:
+        payload = _group_payload(group)
+        suffix = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+        priority = max(_PRIORITY[group.tier], 50 if group.toolchain else 0)
+        pending.append((suffix, priority, payload))
+    return pending
+
+
 class Service:
     def __init__(self, worker, queue):
         self.worker = worker
@@ -97,13 +107,9 @@ class Service:
             last_update_status=last_update[1] if last_update else None,
             now=time.time(),
         )
-        pending = []
-        for group in groups:
-            payload = _group_payload(group)
-            suffix = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
-            priority = 50 if group.toolchain else _PRIORITY[group.tier]
-            pending.append((suffix, priority, payload))
-        self.queue.scanned(job, pending, time.time() + interval, time.monotonic() - started, reason)
+        self.queue.scanned(
+            job, _pending_groups(groups), time.time() + interval, time.monotonic() - started, reason
+        )
 
     def execute(self, job):
         started = time.monotonic()
@@ -126,21 +132,23 @@ class Service:
             _, groups = self._groups(repo)
             owner, name = repo.split("/")
             group = next((g for g in groups if _group_payload(g) == payload), None)
-            if group and self.worker.overlapping_pr(owner, name, group):
+            if group is None:
+                self.queue.regroup(job, _pending_groups(groups), time.time())
+                return
+            if self.worker.overlapping_pr(owner, name, group):
                 self.queue.blocked(job, time.time())
                 return
-            if group:
-                result = self.worker.process_repo(
-                    owner,
-                    name,
-                    group.tier,
-                    group.updates,
-                    group=group,
-                    defer_ci=True,
-                    before_publish=self.reserve_submission,
-                )
-                if result.status == "failed":
-                    raise RuntimeError(result.detail)
+            result = self.worker.process_repo(
+                owner,
+                name,
+                group.tier,
+                group.updates,
+                group=group,
+                defer_ci=True,
+                before_publish=self.reserve_submission,
+            )
+            if result.status == "failed":
+                raise RuntimeError(result.detail)
         self.queue.done(job, time.time(), time.monotonic() - started)
         self.sync_prs = True
 
@@ -177,8 +185,8 @@ class Service:
         )
         if job is None:
             return False
-        self.worker.log(f"{job['kind']} {job['repo']}")
         try:
+            self.worker.log(f"{job['kind']} {job['repo']}")
             self.execute(job)
         except Exception as exc:
             self.queue.failed(job, time.time())
@@ -187,8 +195,7 @@ class Service:
         return True
 
 
-def serve(worker_factory):
-    worker = worker_factory()
+def serve(worker):
     state = worker.state
     with state.path.with_name(state.path.name + ".serve.lock").open("a") as lock:
         try:
@@ -210,7 +217,7 @@ def serve(worker_factory):
             while not stopped.is_set():
                 try:
                     if daemon.tick():
-                        daemon.worker = worker_factory()
+                        worker.reset_discovery()
                         continue
                 except Exception as exc:
                     worker.log(f"service refresh failed: {exc}", level="error")

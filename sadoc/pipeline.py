@@ -265,6 +265,11 @@ class Worker:
         # The repositories whose recipe was worked out during this run.
         self._discovered_repos: set[str] = set()
 
+    def reset_discovery(self) -> None:
+        """Start a new service job with fresh build-recipe discovery state."""
+        self._setup_attempts.clear()
+        self._discovered_repos.clear()
+
     def _prompt(
         self, session: PiSession, message: str, *, note: bool = False, **options
     ) -> TurnResult:

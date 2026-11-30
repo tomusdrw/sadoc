@@ -115,3 +115,78 @@ def test_interrupted_publication_still_charges_the_day(tmp_path):
     daemon = service.Service(Mock(cfg=cfg, state=state), Queue(state.conn))
     assert not daemon.budget_available(service.time.time())
     state.close()
+
+
+def test_dispatch_log_failure_releases_claim(tmp_path):
+    state = State(tmp_path / "state.db")
+    worker = Mock(cfg=Config(), state=state)
+    worker.log.side_effect = [BrokenPipeError(), None]
+    queue = Queue(state.conn)
+    daemon = service.Service(worker, queue)
+    daemon.entries = {"o/app": {}}
+    daemon.refresh_at = float("inf")
+    assert daemon.tick()
+    job = queue.status(service.time.time())[0]
+    assert job["claimed"] is None
+    assert job["attempts"] == 1
+    assert queue.claim(job["due"], None, True)
+    state.close()
+
+
+def test_stale_group_is_replaced_before_next_scan(tmp_path):
+    state = State(tmp_path / "state.db")
+    worker = Mock(cfg=Config(), state=state)
+    worker.detect_repo.return_value = [
+        Update("o/a", "new/package.json", "npm", "bar", "", "", "1", "2", "major", None)
+    ]
+    worker.build_groups.side_effect = group_updates
+    queue = Queue(state.conn)
+    queue.sync(["o/a"], [], 0)
+    queue.scanned(
+        queue.claim(0, None, True),
+        [("old", 30, {"touch": ["old/package.json"], "toolchain": None})],
+        1e12,
+        1,
+        "quiet",
+    )
+    service.Service(worker, queue).execute(queue.claim(2, None, True))
+    job = queue.claim(service.time.time() + 1, None, True)
+    assert job["kind"] == "update"
+    assert "new/package.json" in json.loads(job["payload"])["touch"]
+    worker.process_repo.assert_not_called()
+    state.close()
+
+
+def test_job_reset_keeps_successful_advisory_lookups_and_retries_failed_reads(tmp_path):
+    from sadoc.pipeline import Worker
+
+    gh = Mock()
+    gh.api_paginate.side_effect = [OSError(), [], AssertionError("extra lookup")]
+    state = State(tmp_path / "state.db")
+    worker = Worker(Config(), gh, state)
+    for _ in range(3):
+        worker.adv_cache.advisories_for("npm", "example")
+        worker.reset_discovery()
+    assert gh.api_paginate.call_count == 2
+    state.close()
+
+
+def test_scope_refresh_commits_one_complete_snapshot(tmp_path):
+    state = State(tmp_path / "state.db")
+    state.upsert_repo("o", "r0", last_scan_at=17)
+    gh = Mock()
+    gh.my_repos.return_value = [
+        {"owner": {"login": "o"}, "name": f"r{i}", "isArchived": i == 500} for i in range(501)
+    ]
+    statements = []
+    state.conn.set_trace_callback(statements.append)
+    entries = service.detect.resolve_scope(Config(), gh, state, all_repos=True)
+    gh.my_repos.assert_called_once_with(limit=None)
+    assert len(entries) == 500
+    assert statements.count("COMMIT") == 1
+    assert state.conn.execute("SELECT last_scan_at FROM repos WHERE name='r0'").fetchone()[0] == 17
+    archived = state.conn.execute(
+        "SELECT in_scope, scope_reason FROM repos WHERE name='r500'"
+    ).fetchone()
+    assert tuple(archived) == (0, "archived")
+    state.close()

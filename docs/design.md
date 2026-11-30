@@ -666,3 +666,22 @@ Unresolved expressions, ambiguous scopes, integrity-pinned package managers,
 and digest-only images can block a proposal. Where possible, declare the
 literal version source so Sadoc can resolve and review the full set. The scan
 logs the blocker instead of proposing a partial upgrade.
+
+## Continuous scheduling
+
+The service owns one worker and takes an exclusive lock beside the state database
+before recovering interrupted claims. Scope refresh supplies an authoritative list
+to the queue. Complete the listing before reconciliation: a truncated snapshot
+would cancel work for omitted repositories. Scope metadata is written in one
+transaction after the network requests finish.
+
+The planner chooses the next scan time within configured bounds. Queue admission
+uses the configured window, available PR budget, measured cost and time since a
+repository last received a turn. Queued groups keep file footprints and toolchain
+identities. At execution the worker rebuilds the group against the current branch.
+A changed footprint triggers atomic replacement of pending groups while preserving
+the next scan deadline. Overlap with an existing PR defers the update.
+
+Keep claim release, completion and retry paths together when adding a job type.
+Job-local build discovery state is reset between jobs. The advisory cache spans
+jobs for its 24-hour TTL, and a failed lookup can be retried on the next job.

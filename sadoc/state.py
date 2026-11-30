@@ -226,6 +226,18 @@ class State:
                 (int(in_scope), reason, owner, name),
             )
 
+    def record_scope(self, snapshot):
+        with self.tx() as conn:
+            conn.executemany(
+                """INSERT INTO repos(owner,name,default_branch,is_fork,is_archived,pushed_at,
+                                     in_scope,scope_reason) VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(owner,name) DO UPDATE SET default_branch=excluded.default_branch,
+                   is_fork=excluded.is_fork, is_archived=excluded.is_archived,
+                   pushed_at=excluded.pushed_at, in_scope=excluded.in_scope,
+                   scope_reason=excluded.scope_reason""",
+                snapshot,
+            )
+
     def scoped_repos(self) -> list[sqlite3.Row]:
         return list(self.conn.execute("SELECT * FROM repos WHERE in_scope=1 ORDER BY name"))
 

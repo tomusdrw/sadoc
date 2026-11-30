@@ -21,6 +21,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from copy import copy
 from dataclasses import replace
+from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -652,15 +653,18 @@ def cmd_serve(args, cfg, gh, state) -> int:
     from sadoc.service import serve
 
     notifier = _make_notifier(cfg, state, cfg.dry_run)
-    return serve(lambda: pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
+    return serve(pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
 
 
 def cmd_status(args, cfg, gh, state) -> int:
     from sadoc.jobqueue import Queue
 
     now = time.time()
-    for job in Queue(state.conn).status(now):
-        due = time.strftime("%Y-%m-%d %H:%M", time.localtime(job["due"]))
+    if not 1 <= args.queue_page <= 2**31:
+        _log("--queue-page must be a positive page number")
+        return 2
+    for job in Queue(state.conn).status(now, args.queue_page):
+        due = datetime.fromtimestamp(job["due"], cfg.service.timezone).strftime("%Y-%m-%d %H:%M %Z")
         late = max(0, int((now - job["due"]) / 60))
         status = "running" if job["claimed"] is not None else "queued"
         _log(
@@ -756,7 +760,9 @@ def main() -> int:
     p_rep.add_argument("--note", default="", help="a line to put at the top of the digest")
     p_rep.set_defaults(func=cmd_report)
 
-    sub.add_parser("status", help="queue and PR status").set_defaults(func=cmd_status)
+    p_status = sub.add_parser("status", help="queue and PR status")
+    p_status.add_argument("--queue-page", type=int, default=1, help="page of 100 jobs (default: 1)")
+    p_status.set_defaults(func=cmd_status)
 
     args = parser.parse_args()
 

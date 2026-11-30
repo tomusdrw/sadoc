@@ -190,3 +190,10 @@ def test_blocked_update_retries_without_teaching_queue_cheap_update_cost(queue):
     retry = queue.claim(update["due"], None, True)
     assert retry["estimate"] == job["estimate"]
     assert retry["key"] == job["key"]
+
+
+def test_status_pages_have_stable_boundaries(queue):
+    queue.sync([f"o/repo-{n}" for n in range(203)], [], 0)
+    pages = [queue.status(1, page) for page in range(1, 4)]
+    assert [len(rows) for rows in pages] == [100, 100, 3]
+    assert len({row["key"] for rows in pages for row in rows}) == 203

@@ -105,7 +105,8 @@ class AdvisoryCache:
                 per_page=100,
             )
         except Exception:
-            rows = []
+            # Retry a failed lookup on the next job, even in a long-lived service.
+            return []
         out: list[dict] = []
         for row in rows:
             for vuln in row.get("vulnerabilities") or []:

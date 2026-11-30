@@ -104,12 +104,12 @@ class Queue:
                     stale.append((key,))
             db.executemany("DELETE FROM service_jobs WHERE key=?", stale)
 
-    def status(self, now: float) -> list[sqlite3.Row]:
+    def status(self, now: float, page: int = 1) -> list[sqlite3.Row]:
         """Show running work first, then ready work in dispatch order, then future jobs."""
         return self.conn.execute(
             _RANKED
-            + """ORDER BY claimed IS NULL, max(0, due - :now), score DESC, served, estimate, due, key""",
-            {"now": now},
+            + """ORDER BY claimed IS NULL, max(0, due - :now), score DESC, served, estimate, due, key LIMIT 100 OFFSET :offset""",
+            {"now": now, "offset": (page - 1) * 100},
         ).fetchall()
 
     def claim(
@@ -187,29 +187,37 @@ class Queue:
         repo = job["repo"]
         with self.conn as db:
             self._cost(job, duration)
-            live = set()
-            for suffix, priority, payload in groups:
-                key = f"update:{repo}:{suffix}"
-                live.add(key)
-                db.execute(
-                    """INSERT INTO service_jobs(key,kind,repo,payload,priority,due,reason)
-                       VALUES (?,'update',?,?,?,?,'detected update group')
-                       ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,
-                           priority=excluded.priority""",
-                    (key, repo, json.dumps(payload), priority, now),
-                )
-            previous = db.execute(
-                "SELECT key FROM service_jobs WHERE repo=? AND kind='update'", (repo,)
-            ).fetchall()
-            db.executemany(
-                "DELETE FROM service_jobs WHERE key=?",
-                ((key,) for (key,) in previous if key not in live),
-            )
+            self._replace_groups(db, repo, groups, now)
             db.execute(
                 """UPDATE service_jobs SET due=?, interval=?, reason=?, claimed=NULL, attempts=0
                    WHERE key=?""",
                 (next_due, max(0, next_due - now), reason, job["key"]),
             )
+
+    def _replace_groups(self, db, repo, groups, now):
+        live = set()
+        for suffix, priority, payload in groups:
+            key = f"update:{repo}:{suffix}"
+            live.add(key)
+            db.execute(
+                """INSERT INTO service_jobs(key,kind,repo,payload,priority,due,reason)
+                   VALUES (?,'update',?,?,?,?,'detected update group')
+                   ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,
+                       priority=excluded.priority""",
+                (key, repo, json.dumps(payload), priority, now),
+            )
+        previous = db.execute(
+            "SELECT key FROM service_jobs WHERE repo=? AND kind='update'", (repo,)
+        ).fetchall()
+        db.executemany(
+            "DELETE FROM service_jobs WHERE key=?",
+            ((key,) for (key,) in previous if key not in live),
+        )
+
+    def regroup(self, job, groups, now):
+        """Replace stale update footprints without moving the planned scan deadline."""
+        with self.conn as db:
+            self._replace_groups(db, job["repo"], groups, now)
 
     def done(self, job: sqlite3.Row, now: float, duration: float) -> None:
         with self.conn as db:
