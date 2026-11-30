@@ -197,3 +197,14 @@ def test_status_pages_have_stable_boundaries(queue):
     pages = [queue.status(1, page) for page in range(1, 4)]
     assert [len(rows) for rows in pages] == [100, 100, 3]
     assert len({row["key"] for rows in pages for row in rows}) == 203
+
+
+def test_live_status_cursor_survives_queue_changes(queue):
+    repos = [f"o/r{i:03}" for i in range(104)]
+    queue.sync(repos, [], 0)
+    first = queue.status(1)
+    # Remove an already displayed job and promote the final repo to running.
+    queue.sync(repos[1:], [], 2, priorities={repos[-1]: 10})
+    assert queue.claim(2, None, True)["repo"] == repos[-1]
+    rest = queue.status(3, after=first[-1]["key"])
+    assert [r["repo"] for r in first + rest] == repos

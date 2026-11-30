@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -663,7 +664,8 @@ def cmd_status(args, cfg, gh, state) -> int:
     if not 1 <= args.queue_page <= 2**31:
         _log("--queue-page must be a positive page number")
         return 2
-    for job in Queue(state.conn).status(now, args.queue_page):
+    jobs = Queue(state.conn).status(now, args.queue_page, after=args.queue_after)
+    for job in jobs:
         due = datetime.fromtimestamp(job["due"], cfg.service.timezone).strftime("%Y-%m-%d %H:%M %Z")
         late = max(0, int((now - job["due"]) / 60))
         status = "running" if job["claimed"] is not None else "queued"
@@ -671,6 +673,13 @@ def cmd_status(args, cfg, gh, state) -> int:
             f"{job['repo']} {job['kind']} {status}, due {due}, overdue {late}m, "
             f"estimate {job['estimate']:.0f}s {job['reason']}"
         )
+    if (
+        jobs
+        and state.conn.execute(
+            "SELECT 1 FROM service_jobs WHERE key > ? LIMIT 1", (jobs[-1]["key"],)
+        ).fetchone()
+    ):
+        _log(f"Continue with status --queue-after {shlex.quote(jobs[-1]['key'])}")
     rows = state.conn.execute(
         "SELECT repo, COUNT(*) n FROM deps WHERE bump_kind IS NOT NULL "
         "GROUP BY repo ORDER BY n DESC"
@@ -761,7 +770,11 @@ def main() -> int:
     p_rep.set_defaults(func=cmd_report)
 
     p_status = sub.add_parser("status", help="queue and PR status")
-    p_status.add_argument("--queue-page", type=int, default=1, help="page of 100 jobs (default: 1)")
+    paging = p_status.add_mutually_exclusive_group()
+    paging.add_argument(
+        "--queue-after", default="", metavar="KEY", help="continue after this job key"
+    )
+    paging.add_argument("--queue-page", type=int, default=1, help="page of 100 jobs (default: 1)")
     p_status.set_defaults(func=cmd_status)
 
     args = parser.parse_args()

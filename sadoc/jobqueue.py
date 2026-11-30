@@ -104,12 +104,11 @@ class Queue:
                     stale.append((key,))
             db.executemany("DELETE FROM service_jobs WHERE key=?", stale)
 
-    def status(self, now: float, page: int = 1) -> list[sqlite3.Row]:
-        """Show running work first, then ready work in dispatch order, then future jobs."""
+    def status(self, now: float, page: int = 1, *, after: str = "") -> list[sqlite3.Row]:
+        """Browse by immutable job key so state transitions do not reorder the display."""
         return self.conn.execute(
-            _RANKED
-            + """ORDER BY claimed IS NULL, max(0, due - :now), score DESC, served, estimate, due, key LIMIT 100 OFFSET :offset""",
-            {"now": now, "offset": (page - 1) * 100},
+            _RANKED + """WHERE key > :after ORDER BY key LIMIT 100 OFFSET :offset""",
+            {"now": now, "after": after, "offset": (page - 1) * 100},
         ).fetchall()
 
     def claim(

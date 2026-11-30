@@ -102,8 +102,8 @@ Use the [Nori deployment guide](docs/nori.md) to run the OCI image. Its default
 command, `sadoc serve`, processes one durable SQLite queue around the clock.
 The same command works from a checkout. Run `sadoc status` against the same
 database to see due times in the service time zone, overdue work, cost estimates
-and scheduling reasons. Queue output shows 100 jobs per page; use
-`sadoc status --queue-page 2` for the next page.
+and scheduling reasons. Queue output shows 100 jobs per page in job-key order. Follow the printed
+`--queue-after KEY` hint to continue browsing while the worker is running.
 
 The service refreshes repository scope every 15 minutes. Each scan asks the
 configured planner model when the repository should be revisited. The planner
