@@ -1,0 +1,117 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from sadoc import service
+from sadoc.config import Config
+from sadoc.detect import Update
+from sadoc.jobqueue import Queue
+from sadoc.pipeline import JobResult, group_updates
+from sadoc.state import State
+
+
+def test_scan_update_restart_and_daily_limit(tmp_path, monkeypatch):
+    cfg = Config(max_prs_per_night=1)
+    cfg.state_db = tmp_path / "state.db"
+    worker = Mock(cfg=cfg)
+    worker.gh.default_branch.return_value = "main"
+    worker.detect_repo.return_value = [
+        Update("o/a", "package.json", "npm", "bar", "", "", "1", "2", "major", None)
+    ]
+    worker.build_groups.side_effect = group_updates
+    worker.overlapping_pr.return_value = None
+    monkeypatch.setattr(service.planner, "plan", lambda *a, **kw: (86400, "test"))
+    state = State(cfg.state_db)
+    worker.state = state
+    queue = Queue(state.conn)
+    queue.sync(["o/a"], [], 100)
+    daemon = service.Service(worker, queue)
+    daemon.entries = {"o/a": {"repo": "o/a", "pushed_at": ""}}
+    daemon.execute(queue.claim(100, float("inf"), True))
+    assert len(state.outdated_deps("o/a")) == 1
+    state.close()
+
+    state = State(cfg.state_db)
+    worker.state = state
+    queue = Queue(state.conn)
+    daemon = service.Service(worker, queue)
+    job = queue.claim(service.time.time() + 1, float("inf"), True)
+    assert job["kind"] == "update"
+    assert json.loads(job["payload"])["touch"]
+
+    def publish(*args, before_publish, **kwargs):
+        assert kwargs["defer_ci"]
+        before_publish()
+        return JobResult("o/a", "B", status="pr_opened")
+
+    worker.process_repo.side_effect = publish
+    daemon.execute(job)
+    assert not daemon.budget_available(service.time.time())
+    assert daemon.budget_available(service.time.time() + 86400)
+    state.close()
+
+
+def test_closed_window_performs_no_network_or_queue_work(monkeypatch):
+    worker = SimpleNamespace(cfg=Config(), state=Mock(), gh=Mock())
+    daemon = service.Service(worker, Mock())
+    monkeypatch.setattr(service.planner, "remaining_window", lambda cfg, now: 0)
+    assert not daemon.tick()
+    assert not worker.gh.mock_calls
+    assert not daemon.queue.mock_calls
+
+
+def test_unlimited_scope_keeps_projects_beyond_first_batch():
+    from sadoc.gh import Gh
+
+    gh = Mock(app=None)
+    gh.run.side_effect = [json.dumps(list(range(500))), json.dumps(list(range(510)))]
+    assert len(Gh.my_repos(gh, limit=None, owner="org")) == 510
+    assert gh.run.call_count == 2
+
+
+def test_refresh_only_dispatches_in_scope_prs(monkeypatch, tmp_path):
+    state = State(tmp_path / "state.db")
+    state.record_pr("o/out", 1)
+    state.record_pr("o/in", 2)
+    cfg = Config(repos={"o/in": {"priority": 7}})
+    worker = Mock(cfg=cfg, state=state)
+    daemon = service.Service(worker, Mock())
+    daemon.queue.claim.return_value = None
+    monkeypatch.setattr(
+        service.detect, "resolve_scope", lambda *a, **kw: [{"repo": "o/in", "pushed_at": ""}]
+    )
+    assert not daemon.tick()
+    args, kwargs = daemon.queue.sync.call_args
+    assert args[1] == [("o/in", 2)]
+    assert kwargs == {"priorities": {"o/in": 7}}
+    state.close()
+
+
+def test_service_preserves_groups_blocked_by_open_pr(tmp_path):
+    state = State(tmp_path / "state.db")
+    worker = Mock(cfg=Config(), state=state)
+    worker.detect_repo.return_value = [
+        Update("o/a", "package.json", "npm", "bar", "", "", "1", "2", "major", None)
+    ]
+    worker.build_groups.side_effect = group_updates
+    worker.overlapping_pr.return_value = {"number": 5}
+    group = group_updates(worker.detect_repo.return_value)[0]
+    payload = service._group_payload(group)
+    daemon = service.Service(worker, Mock())
+    job = {"kind": "update", "repo": "o/a", "payload": json.dumps(payload)}
+    daemon.execute(job)
+    daemon.queue.blocked.assert_called_once()
+    worker.process_repo.assert_not_called()
+    state.close()
+
+
+def test_interrupted_publication_still_charges_the_day(tmp_path):
+    state = State(tmp_path / "state.db")
+    cfg = Config(max_prs_per_night=1)
+    daemon = service.Service(Mock(cfg=cfg, state=state), Queue(state.conn))
+    daemon.reserve_submission()
+    state.close()
+    state = State(tmp_path / "state.db")
+    daemon = service.Service(Mock(cfg=cfg, state=state), Queue(state.conn))
+    assert not daemon.budget_available(service.time.time())
+    state.close()

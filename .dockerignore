@@ -1,0 +1,14 @@
+**
+!sadoc/
+!sadoc/*.py
+!sadoc/logo.png
+!extensions/
+!extensions/sandbox.ts
+!extensions/playwright-runner.mjs
+!prompts/
+!prompts/*.md
+!bin/
+!bin/sadoc
+!deploy/
+!deploy/pi
+!deploy/image-smoke.py

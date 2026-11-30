@@ -111,7 +111,7 @@ class Update:
 
 
 # --------------------------------------------------------------------- scope
-def resolve_scope(cfg, gh, state) -> list[dict]:
+def resolve_scope(cfg, gh, state, *, all_repos: bool = False) -> list[dict]:
     """Work out which repos the bot is allowed to touch, and why.
 
     `cfg.owners` lists the GitHub accounts to sweep: an empty list means the
@@ -119,12 +119,13 @@ def resolve_scope(cfg, gh, state) -> list[dict]:
     organisations work the same way).
     """
     owners = [o for o in (getattr(cfg, "owners", None) or []) if o]
+    limits = {"limit": None} if all_repos else {}
     if not owners:
-        repos = gh.my_repos()
+        repos = gh.my_repos(**limits)
     else:
         repos = []
         for owner in owners:
-            repos.extend(gh.my_repos(owner=owner))
+            repos.extend(gh.my_repos(owner=owner, **limits))
 
     result = []
     for repo in repos:

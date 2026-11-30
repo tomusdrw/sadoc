@@ -648,7 +648,25 @@ def cmd_selfupdate(args, cfg, gh, state) -> int:
 
 
 # ----------------------------------------------------------------- status
+def cmd_serve(args, cfg, gh, state) -> int:
+    from sadoc.service import serve
+
+    notifier = _make_notifier(cfg, state, cfg.dry_run)
+    return serve(lambda: pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
+
+
 def cmd_status(args, cfg, gh, state) -> int:
+    from sadoc.jobqueue import Queue
+
+    now = time.time()
+    for job in Queue(state.conn).status(now):
+        due = time.strftime("%Y-%m-%d %H:%M", time.localtime(job["due"]))
+        late = max(0, int((now - job["due"]) / 60))
+        status = "running" if job["claimed"] is not None else "queued"
+        _log(
+            f"{job['repo']} {job['kind']} {status}, due {due}, overdue {late}m, "
+            f"estimate {job['estimate']:.0f}s {job['reason']}"
+        )
     rows = state.conn.execute(
         "SELECT repo, COUNT(*) n FROM deps WHERE bump_kind IS NOT NULL "
         "GROUP BY repo ORDER BY n DESC"
@@ -688,6 +706,8 @@ def main() -> int:
     p_scope = sub.add_parser("scope", help="show scope decisions")
     p_scope.add_argument("--verbose", action="store_true")
     p_scope.set_defaults(func=cmd_scope)
+
+    sub.add_parser("serve", help="process the persistent work queue").set_defaults(func=cmd_serve)
 
     p_run = sub.add_parser("run", help="run the pipeline")
     p_run.add_argument("--repo", default=None)
@@ -758,7 +778,7 @@ def main() -> int:
         if (
             cfg.github_app_id
             and cfg.allow_containers
-            and args.command in {"run", "monitor", "doctor", "remind"}
+            and args.command in {"run", "monitor", "doctor", "remind", "serve"}
             and len(container_runtime_command(cfg.container_runtime)) == 1
         ):
             raise PiError("GitHub App jobs with containers require SADOC_PODMAN_USER")

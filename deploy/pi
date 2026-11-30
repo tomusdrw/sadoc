@@ -1,0 +1,28 @@
+#!/bin/bash
+# Pi's startup context, built-in file tools and shells share this filesystem.
+# Rebuild it from the image's tools and the individual inputs to this session.
+set -eu
+: "${SADOC_WORKSPACE:?}" "${SADOC_CACHE_DIR:?}" "${PI_CODING_AGENT_DIR:?}"
+if [[ ${SADOC_ALLOW_CONTAINERS:-0} != 0 ]]; then
+    echo 'Nested container recipes are unavailable in the Sadoc service image.' >&2
+    exit 1
+fi
+exec bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
+    --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib \
+    --symlink usr/lib64 /lib64 --ro-bind /opt/pi /opt/pi \
+    --ro-bind /opt/sadoc/extensions /opt/sadoc/extensions \
+    --proc /proc --dev /dev --tmpfs /tmp --dir /tmp/pi-home \
+    --dir /tmp/pi-agent \
+    --ro-bind "$PI_CODING_AGENT_DIR/models.json" /tmp/pi-agent/models.json \
+    --ro-bind "$PI_CODING_AGENT_DIR/settings.json" /tmp/pi-agent/settings.json \
+    --bind "$SADOC_CACHE_DIR" "$SADOC_CACHE_DIR" \
+    --bind "$SADOC_WORKSPACE" "$SADOC_WORKSPACE" --chdir "$SADOC_WORKSPACE" \
+    --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv HOME /tmp/pi-home \
+    --setenv PI_CODING_AGENT_DIR /tmp/pi-agent --setenv PI_OFFLINE 1 \
+    --setenv SADOC_APP_SANDBOX 1 --setenv SADOC_WORKSPACE "$SADOC_WORKSPACE" \
+    --setenv SADOC_REAL_HOME /tmp/pi-home --setenv SADOC_CACHE_DIR "$SADOC_CACHE_DIR" \
+    --setenv SADOC_ALLOW_NET "${SADOC_ALLOW_NET:-0}" \
+    --setenv SADOC_DISCOVERY "${SADOC_DISCOVERY:-0}" \
+    --setenv SADOC_PLAYWRIGHT_RUNNER /opt/sadoc/extensions/playwright-runner.mjs \
+    /opt/pi/node_modules/.bin/pi --no-mcp "$@"

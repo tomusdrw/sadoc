@@ -96,6 +96,27 @@ To add support for one, the ecosystem needs a manifest parser in
 
 ---
 
+## Continuous service on Nori
+
+Use the [Nori deployment guide](docs/nori.md) to run the OCI image. Its default
+command, `sadoc serve`, processes one durable SQLite queue around the clock.
+The same command works from a checkout. Run `sadoc status` against the same
+database to see due times, overdue work, cost estimates and scheduling reasons.
+
+The service refreshes repository scope every 15 minutes. Each scan asks the
+configured planner model when the repository should be revisited. The planner
+receives aggregate timing and activity signals. If the endpoint is unavailable
+or returns invalid output, a bounded deterministic rule chooses the interval.
+Set `[service].window` (for example `"22:00-06:00"`) and `timezone` to limit
+when work starts. Active jobs may finish after closing. The service runs one
+job at a time, learns costs per repository and job type, and raises priority
+as work ages. CI and review checks return to the queue as separate jobs.
+
+The existing `schedule.max_prs_per_night` setting limits service submissions
+per calendar day in the service time zone. A submission with an unknown
+GitHub outcome consumes a slot. Use a dedicated database and work directory
+when also running a separate nightly installation.
+
 ## Install
 
 ```bash

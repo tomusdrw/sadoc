@@ -1,0 +1,221 @@
+"""Continuous single-worker dependency maintenance on a durable job queue."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import signal
+import time
+from datetime import datetime
+from threading import Event
+
+from . import detect, planner, workspaces
+from .jobqueue import Queue
+
+_PRIORITY = {"A": 30, "B": 40, "C": 90}
+
+
+def _group_payload(group):
+    return {"touch": sorted(group.touch), "toolchain": group.identity if group.toolchain else None}
+
+
+class Service:
+    def __init__(self, worker, queue):
+        self.worker = worker
+        self.cfg = worker.cfg
+        self.state = worker.state
+        self.queue = queue
+        self.entries = {}
+        self.refresh_at = 0
+        self.sync_prs = True
+        self.state.conn.execute(
+            "CREATE TABLE IF NOT EXISTS service_budget (day TEXT PRIMARY KEY, submissions INTEGER)"
+        )
+
+    def _day(self, now):
+        return datetime.fromtimestamp(now, self.cfg.service.timezone).date().isoformat()
+
+    def budget_available(self, now):
+        row = self.state.conn.execute(
+            "SELECT submissions FROM service_budget WHERE day=?", (self._day(now),)
+        ).fetchone()
+        return (row[0] if row else 0) < self.cfg.max_prs_per_night
+
+    def reserve_submission(self):
+        # Charge before the remote call. A lost GitHub response still consumes a slot.
+        now = time.time()
+        with self.state.tx() as conn:
+            if not self.budget_available(now):
+                raise RuntimeError("daily pull request budget exhausted")
+            conn.execute(
+                "INSERT INTO service_budget VALUES (?,1) ON CONFLICT(day) DO UPDATE "
+                "SET submissions=submissions+1",
+                (self._day(now),),
+            )
+
+    def _groups(self, repo):
+        owner, name = repo.split("/")
+        branch = self.worker.gh.default_branch(owner, name)
+        updates = self.worker.detect_repo(owner, name, branch)
+        if len(updates) < self.cfg.min_outdated_count:
+            return updates, []
+        groups = [
+            g
+            for g in self.worker.build_groups(updates)
+            if (g.tier != "B" or self.cfg.tier_b_major)
+            and (g.tier != "C" or self.cfg.tier_c_security)
+        ]
+        return updates, groups
+
+    def _scan(self, job, started):
+        repo = job["repo"]
+        updates, groups = self._groups(repo)
+        previous = len(self.state.outdated_deps(repo)) if job["interval"] else None
+        for update in updates:
+            self.state.record_dep(repo, update.as_dict())
+        self.state.clear_missing_deps(repo, {(u.manifest, u.name) for u in updates})
+        with self.state.tx() as conn:
+            conn.execute(
+                "UPDATE repos SET last_scan_at=? WHERE owner=? AND name=?",
+                (time.time(), *repo.split("/")),
+            )
+        last_update = self.state.conn.execute(
+            "SELECT ended_at-started_at AS duration, status FROM attempts WHERE repo=? "
+            "AND stage IN ('tier_a','tier_b','tier_c') AND ended_at IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (repo,),
+        ).fetchone()
+        interval, reason = planner.plan(
+            self.cfg,
+            pushed_at=self.entries[repo]["pushed_at"],
+            updates=len(updates),
+            duration=time.monotonic() - started,
+            previous_interval=job["interval"] or None,
+            previous_updates=previous,
+            last_update_seconds=last_update[0] if last_update else None,
+            last_update_status=last_update[1] if last_update else None,
+            now=time.time(),
+        )
+        pending = []
+        for group in groups:
+            payload = _group_payload(group)
+            suffix = hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+            priority = 50 if group.toolchain else _PRIORITY[group.tier]
+            pending.append((suffix, priority, payload))
+        self.queue.scanned(job, pending, time.time() + interval, time.monotonic() - started, reason)
+
+    def execute(self, job):
+        started = time.monotonic()
+        repo = job["repo"]
+        if job["kind"] == "scan":
+            self._scan(job, started)
+            return
+        payload = json.loads(job["payload"])
+        if job["kind"] == "monitor":
+            row = self.state.conn.execute(
+                "SELECT * FROM prs WHERE repo=? AND number=? AND state='open'",
+                (repo, payload["number"]),
+            ).fetchone()
+            if row:
+                note = self.worker.monitor_pr(row)
+                self.state.log(note, repo=repo)
+        else:
+            # A queued group can outlive a merge, registry release or configuration edit.
+            # Rebuild its targets against today's default branch before editing any files.
+            _, groups = self._groups(repo)
+            owner, name = repo.split("/")
+            group = next((g for g in groups if _group_payload(g) == payload), None)
+            if group and self.worker.overlapping_pr(owner, name, group):
+                self.queue.blocked(job, time.time())
+                return
+            if group:
+                result = self.worker.process_repo(
+                    owner,
+                    name,
+                    group.tier,
+                    group.updates,
+                    group=group,
+                    defer_ci=True,
+                    before_publish=self.reserve_submission,
+                )
+                if result.status == "failed":
+                    raise RuntimeError(result.detail)
+        self.queue.done(job, time.time(), time.monotonic() - started)
+        self.sync_prs = True
+
+    def tick(self):
+        now = time.time()
+        if not planner.remaining_window(self.cfg, now):
+            return False
+        if now >= self.refresh_at:
+            entries = detect.resolve_scope(self.cfg, self.worker.gh, self.state, all_repos=True)
+            self.entries = {e["repo"]: e for e in entries}
+            self.refresh_at = time.time() + 900
+            self.sync_prs = True
+        if self.sync_prs:
+            prs = [
+                (p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries
+            ]
+            priorities = {
+                repo: self.cfg.repos.get(repo, {}).get(
+                    "priority", self.cfg.repos.get(repo.split("/")[1], {}).get("priority", 0)
+                )
+                for repo in self.entries
+            }
+            self.queue.sync(self.entries, prs, now, priorities=priorities)
+            self.sync_prs = False
+        now = time.time()
+        remaining = planner.remaining_window(self.cfg, now)
+        if not remaining:
+            return False
+        job = self.queue.claim(
+            now,
+            remaining,
+            self.budget_available(now),
+            window_seconds=planner.window_seconds(self.cfg),
+        )
+        if job is None:
+            return False
+        self.worker.log(f"{job['kind']} {job['repo']}")
+        try:
+            self.execute(job)
+        except Exception as exc:
+            self.queue.failed(job, time.time())
+            self.worker.log(f"{job['kind']} failed: {exc}", repo=job["repo"], level="error")
+            self.sync_prs = True
+        return True
+
+
+def serve(worker_factory):
+    worker = worker_factory()
+    state = worker.state
+    with state.path.with_name(state.path.name + ".serve.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            worker.log("another service owns this queue", level="error")
+            return 1
+        workspaces.recover(worker.cfg.workdir)
+        queue = Queue(state.conn)
+        queue.recover()
+        daemon = Service(worker, queue)
+        stopped = Event()
+
+        def stop(signum, frame):
+            stopped.set()
+
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            while not stopped.is_set():
+                try:
+                    if daemon.tick():
+                        daemon.worker = worker_factory()
+                        continue
+                except Exception as exc:
+                    worker.log(f"service refresh failed: {exc}", level="error")
+                stopped.wait(30)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return 0
