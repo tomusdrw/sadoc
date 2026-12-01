@@ -69,6 +69,9 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
 _AUTH_COOKIE = "sadoc_ui_token"
 _MAX_AUTH_BODY = 4096
+_AUTH_RATE_WINDOW = 60.0
+_AUTH_RATE_LIMIT = 5
+_AUTH_RATE_MAX_CLIENTS = 1024
 
 
 def _session_cookie_value(token: str) -> str:
@@ -1066,7 +1069,42 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.reader = reader
         self.hub = hub
         self.auth_token = auth_token or ""
+        self._auth_lock = threading.Lock()
+        self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
+
+    def auth_rate_limited(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - _AUTH_RATE_WINDOW
+        with self._auth_lock:
+            hits = self._auth_failures.get(client_ip)
+            if not hits:
+                return False
+            while hits and hits[0] < cutoff:
+                hits.popleft()
+            if not hits:
+                self._auth_failures.pop(client_ip, None)
+                return False
+            return len(hits) >= _AUTH_RATE_LIMIT
+
+    def record_auth_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - _AUTH_RATE_WINDOW
+        with self._auth_lock:
+            if (
+                client_ip not in self._auth_failures
+                and len(self._auth_failures) >= _AUTH_RATE_MAX_CLIENTS
+            ):
+                oldest = next(iter(self._auth_failures))
+                self._auth_failures.pop(oldest, None)
+            hits = self._auth_failures.setdefault(client_ip, deque())
+            while hits and hits[0] < cutoff:
+                hits.popleft()
+            hits.append(now)
+
+    def clear_auth_failures(self, client_ip: str) -> None:
+        with self._auth_lock:
+            self._auth_failures.pop(client_ip, None)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1417,6 +1455,18 @@ class _Handler(BaseHTTPRequestHandler):
         if not expected:
             self._send_json({"authenticated": True})
             return
+        client_ip = self.client_address[0] if self.client_address else "unknown"
+        if self.server.auth_rate_limited(client_ip):
+            body = b'{"error":"too many failed attempts"}'
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", str(int(_AUTH_RATE_WINDOW)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
@@ -1429,8 +1479,10 @@ class _Handler(BaseHTTPRequestHandler):
         payload = _parse_json(raw.decode("utf-8", errors="replace"), {})
         candidate = payload.get("token") if isinstance(payload, dict) else ""
         if not isinstance(candidate, str) or not _token_matches(candidate, expected):
+            self.server.record_auth_failure(client_ip)
             self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
             return
+        self.server.clear_auth_failures(client_ip)
         body = b'{"authenticated":true}'
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1439,7 +1491,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header(
             "Set-Cookie",
             f"{_AUTH_COOKIE}={_session_cookie_value(expected)}; Path=/; Max-Age=86400; "
-            "HttpOnly; SameSite=Strict",
+            "HttpOnly; Secure; SameSite=Strict",
         )
         self._send_security_headers()
         self.end_headers()

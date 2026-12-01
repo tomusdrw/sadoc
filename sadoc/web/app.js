@@ -1303,10 +1303,19 @@
 
     const authForm = $("auth-form");
     if (authForm) {
+      let authPending = false;
+      let authSeq = 0;
+      const tokenInput = $("auth-token-input");
+      const submitBtn = authForm.querySelector('button[type="submit"]');
       authForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
-        const token = $("auth-token-input").value.trim();
+        if (authPending) return;
+        const token = tokenInput.value.trim();
         if (!token) return;
+        authPending = true;
+        const seq = ++authSeq;
+        tokenInput.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(new Error("Auth timed out")), 15000);
         try {
@@ -1316,17 +1325,28 @@
             body: JSON.stringify({ token }),
             signal: controller.signal,
           });
+          if (seq !== authSeq) return;
           if (!resp.ok) {
-            showAuthGate("Invalid access token.");
+            if (resp.status === 401 || resp.status === 403) {
+              showAuthGate("Invalid access token.");
+            } else if (resp.status === 429) {
+              showAuthGate("Too many failed attempts. Wait a minute and try again.");
+            } else {
+              showAuthGate(`Sign-in failed: server returned HTTP ${resp.status}.`);
+            }
             return;
           }
           hideAuthGate();
           await refreshActiveView();
           connectSSE();
         } catch (err) {
+          if (seq !== authSeq) return;
           showAuthGate(`Sign-in failed: ${err.message}`);
         } finally {
           clearTimeout(timer);
+          authPending = false;
+          tokenInput.disabled = false;
+          if (submitBtn) submitBtn.disabled = false;
         }
       });
     }

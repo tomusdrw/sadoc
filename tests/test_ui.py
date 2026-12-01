@@ -687,7 +687,9 @@ def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
         assert resp.status == 200
         set_cookie = resp.getheader("Set-Cookie") or ""
         assert "HttpOnly" in set_cookie
+        assert "Secure" in set_cookie
         assert "SameSite=Strict" in set_cookie
+        assert "Max-Age=" in set_cookie
         assert "top-secret" not in set_cookie
         cookie_pair = set_cookie.split(";", 1)[0]
         conn.close()
@@ -695,6 +697,25 @@ def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
         req_cookie = urllib.request.Request(f"{url}/api/overview", headers={"Cookie": cookie_pair})
         with urllib.request.urlopen(req_cookie, timeout=5) as resp2:
             assert resp2.status == 200
+
+        # Repeated auth failures trigger HTTP 429 rate limiting.
+        for attempt in range(6):
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+            body_bad = json.dumps({"token": f"wrong-{attempt}"}).encode()
+            conn.request(
+                "POST",
+                "/api/auth",
+                body=body_bad,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body_bad)),
+                },
+            )
+            resp_rl = conn.getresponse()
+            resp_rl.read()
+            expected_status = 429 if attempt >= 5 else 401
+            assert resp_rl.status == expected_status
+            conn.close()
     finally:
         server.stop()
 
