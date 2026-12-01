@@ -504,6 +504,9 @@ export function buildSandbox(command: string, cwd: string, timeoutSeconds: numbe
 		"--unshare-uts",
 		"--die-with-parent",
 		"--ro-bind / /",
+		// Only the checked extension can contact the recipe transport. Recipe
+		// shells use the normal per-session shim, including read-only checks.
+		...(process.env.SADOC_HOST_TRANSPORT === "1" ? ["--tmpfs /run"] : []),
 		// --dev /dev must come *after* --ro-bind / /, otherwise the read-only
 		// bind of / shadows it and /dev/null is not writable.
 		"--dev /dev",

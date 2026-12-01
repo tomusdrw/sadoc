@@ -34,6 +34,7 @@ class Service:
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     min_interval_hours: int = 12
     max_interval_hours: int = 720
+    reminder_time: time | None = None
 
 
 def _service_from(data: object) -> Service:
@@ -64,7 +65,15 @@ def _service_from(data: object) -> Service:
         raise ConfigError(
             "service interval bounds must be positive whole hours, minimum <= maximum"
         )
-    return Service(start, end, zone, minimum, maximum)
+    reminder = None
+    if "reminder_time" in data:
+        value = data["reminder_time"]
+        if not isinstance(value, str) or not re.fullmatch(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value
+        ):
+            raise ConfigError('service.reminder_time must be a local time in "HH:MM" format')
+        reminder = time.fromisoformat(value)
+    return Service(start, end, zone, minimum, maximum, reminder)
 
 
 @dataclass

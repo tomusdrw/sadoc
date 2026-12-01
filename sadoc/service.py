@@ -7,7 +7,7 @@ import hashlib
 import json
 import signal
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Event
 
 from . import detect, planner, workspaces
@@ -39,6 +39,7 @@ class Service:
         self.entries = {}
         self.refresh_at = 0
         self.sync_prs = True
+        self.last_reminder_check = time.time()
         self.state.conn.execute(
             "CREATE TABLE IF NOT EXISTS service_budget (day TEXT PRIMARY KEY, submissions INTEGER)"
         )
@@ -152,8 +153,46 @@ class Service:
         self.queue.done(job, time.time(), time.monotonic() - started)
         self.sync_prs = True
 
+    def _remind_if_due(self, now):
+        clock = self.cfg.service.reminder_time
+        if clock is None or not self.worker.notifier:
+            return False
+        zone = self.cfg.service.timezone
+        local_now = datetime.fromtimestamp(now, zone)
+        scheduled = datetime.combine(local_now.date(), clock, tzinfo=zone)
+        if scheduled.timestamp() > now:
+            scheduled -= timedelta(days=1)
+        due = scheduled.timestamp()
+        previous, self.last_reminder_check = self.last_reminder_check, now
+        if not previous <= due <= now:
+            return False
+        if datetime.fromtimestamp(due, zone).time() != clock:
+            return False  # This wall time did not occur on the spring clock change.
+        # Claim before any email or GitHub side effect, including across clock
+        # adjustments and service restarts. A failed daily run is not replayed.
+        with self.state.tx() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS service_reminders (day TEXT PRIMARY KEY)")
+            claim = conn.execute(
+                "INSERT OR IGNORE INTO service_reminders VALUES (?)",
+                (scheduled.date().isoformat(),),
+            )
+        if not claim.rowcount:
+            return False
+        self.worker.log("running scheduled reminder sweep")
+        try:
+            self.worker.sweep_reminders(
+                review_after_h=int(self.cfg.notify.get("review_reminder_hours", 24)),
+                merge_after_h=int(self.cfg.notify.get("merge_reminder_hours", 48)),
+            )
+        except Exception as exc:
+            self.worker.log(f"scheduled reminder sweep failed: {exc}", level="error")
+        self.sync_prs = True
+        return True
+
     def tick(self):
         now = time.time()
+        if self._remind_if_due(now):
+            return True
         if not planner.remaining_window(self.cfg, now):
             return False
         if now >= self.refresh_at:
