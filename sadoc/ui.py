@@ -67,11 +67,39 @@ ORDER BY
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
+UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
 _AUTH_COOKIE = "sadoc_ui_token"
 _MAX_AUTH_BODY = 4096
 _AUTH_RATE_WINDOW = 60.0
 _AUTH_RATE_LIMIT = 5
 _AUTH_RATE_MAX_CLIENTS = 1024
+
+
+def _parse_trusted_proxies(
+    raw: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _ip_in_networks(
+    ip_str: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> bool:
+    if not nets:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
 
 
 def _session_cookie_value(token: str) -> str:
@@ -1063,12 +1091,14 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         hub: ActivityHub,
         *,
         auth_token: str | None = None,
+        trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
     ):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
         self.reader = reader
         self.hub = hub
         self.auth_token = auth_token or ""
+        self.trusted_proxies = trusted_proxies
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
@@ -1176,6 +1206,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self._send_security_headers()
         self.end_headers()
         if not head_only:
@@ -1443,26 +1475,44 @@ class _Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._dispatch(head_only=True)
 
+    def _limiter_key(self) -> str:
+        peer = self.client_address[0] if self.client_address else "unknown"
+        proxies = self.server.trusted_proxies
+        if not proxies or not _ip_in_networks(peer, proxies):
+            return peer
+        forwarded = self.headers.get("X-Forwarded-For") or ""
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        # Walk right-to-left skipping trusted proxy hops so spoofed leading entries are ignored.
+        for hop in reversed(hops):
+            if _is_ip_literal(hop) and not _ip_in_networks(hop, proxies):
+                return hop
+        return peer
+
     def do_POST(self) -> None:
         if not self._host_allowed():
+            self.close_connection = True
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
         if path != "/api/auth":
+            self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
             return
         expected = self.server.auth_token
         if not expected:
+            self.close_connection = True
             self._send_json({"authenticated": True})
             return
-        client_ip = self.client_address[0] if self.client_address else "unknown"
+        client_ip = self._limiter_key()
         if self.server.auth_rate_limited(client_ip):
+            self.close_connection = True
             body = b'{"error":"too many failed attempts"}'
             self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Retry-After", str(int(_AUTH_RATE_WINDOW)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -1470,9 +1520,11 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
+            self.close_connection = True
             self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
             return
         if not 0 < length <= _MAX_AUTH_BODY:
+            self.close_connection = True
             self._send_json({"error": "invalid payload size"}, status=HTTPStatus.BAD_REQUEST)
             return
         raw = self.rfile.read(length)
@@ -1508,12 +1560,19 @@ class UIServer:
         hub: ActivityHub,
         *,
         auth_token: str | None = None,
+        trusted_proxies: str | None = None,
     ):
         self.cfg = cfg
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
         self.auth_token = token.strip()
+        raw_proxies = (
+            os.environ.get(UI_TRUSTED_PROXIES_ENV, "")
+            if trusted_proxies is None
+            else trusted_proxies
+        )
+        self.trusted_proxies = _parse_trusted_proxies(raw_proxies)
         self.reader = StateReader(self.db_path, cfg, hub)
         self._httpd: _SadocHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1526,7 +1585,11 @@ class UIServer:
                 f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
             )
         self._httpd = _SadocHTTPServer(
-            (host, port), self.reader, self.hub, auth_token=self.auth_token
+            (host, port),
+            self.reader,
+            self.hub,
+            auth_token=self.auth_token,
+            trusted_proxies=self.trusted_proxies,
         )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,

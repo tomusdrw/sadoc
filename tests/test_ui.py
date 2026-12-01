@@ -26,6 +26,12 @@ from sadoc.state import State
 from sadoc.ui import ActivityHub, UIServer
 
 
+@pytest.fixture(autouse=True)
+def _clear_ui_env(monkeypatch):
+    monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
+    monkeypatch.delenv("SADOC_UI_TRUSTED_PROXIES", raising=False)
+
+
 def _get_json(url: str) -> tuple[int, dict]:
     with urllib.request.urlopen(url, timeout=5) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -715,7 +721,61 @@ def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
             resp_rl.read()
             expected_status = 429 if attempt >= 5 else 401
             assert resp_rl.status == expected_status
+            if expected_status == 429:
+                assert (resp_rl.getheader("Connection") or "").lower() == "close"
             conn.close()
+    finally:
+        server.stop()
+
+
+def test_auth_rate_limiter_uses_trusted_proxy_forwarded_for(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(
+        cfg,
+        tmp_path / "empty.db",
+        ActivityHub(),
+        auth_token="top-secret",
+        trusted_proxies="127.0.0.1/32",
+    )
+    url = server.start()
+    parsed = urlparse(url)
+    try:
+        # 5 failed attempts from forwarded client 203.0.113.10 trigger 429 for that client only.
+        for attempt in range(6):
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+            body = json.dumps({"token": f"bad-{attempt}"}).encode()
+            conn.request(
+                "POST",
+                "/api/auth",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                    "X-Forwarded-For": "198.51.100.99, 203.0.113.10",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == (429 if attempt >= 5 else 401)
+            conn.close()
+
+        # A different forwarded client (203.0.113.20) is not locked out and can authenticate.
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        body_ok = json.dumps({"token": "top-secret"}).encode()
+        conn.request(
+            "POST",
+            "/api/auth",
+            body=body_ok,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body_ok)),
+                "X-Forwarded-For": "203.0.113.20",
+            },
+        )
+        resp_ok = conn.getresponse()
+        resp_ok.read()
+        assert resp_ok.status == 200
+        conn.close()
     finally:
         server.stop()
 

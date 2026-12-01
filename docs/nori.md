@@ -182,7 +182,10 @@ use the [recipe replay guide](recipe-replay.md).
    expose the UI from the container, set `ui_host = "0.0.0.0"` in `config.toml`,
    set `SADOC_UI_TOKEN` in Nori's encrypted environment editor (non-loopback binds
    are refused without a token), and terminate TLS in front of the service (session
-   cookies carry `HttpOnly; Secure; SameSite=Strict`). Set `ui = false` to run
+   cookies carry `HttpOnly; Secure; SameSite=Strict`). When behind a reverse proxy,
+   also set `SADOC_UI_TRUSTED_PROXIES` (comma-separated proxy IPs/CIDRs, e.g.
+   `127.0.0.1,172.17.0.0/16`) so `POST /api/auth` rate limiting keys on the
+   forwarded client IP instead of the proxy address. Set `ui = false` to run
    headless without a listening port.
    Deploy the service and inspect its logs. Each deployment runs a disposable
    offline pi session through the real bubblewrap sandbox before replacing the
