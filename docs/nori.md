@@ -97,7 +97,7 @@ containers, networks and images. A root service signs short-lived JWTs for one
 GitHub App using the host PEM. Pi receives a per-session recipe connection.
 The orchestrator alone can connect to the signing and recipe control sockets.
 
-On the Linux host, install Python 3.11+, Podman, shadow's subordinate ID
+On the Linux host, install Python 3.11+, Podman, socat, shadow's subordinate ID
 helpers, ACL tools, systemd and OpenSSL. Configure Nori to manage **the
 orchestration account's rootless Podman engine**. Enable `podman.socket` in
 that user's systemd manager and mount its socket into Nori at
