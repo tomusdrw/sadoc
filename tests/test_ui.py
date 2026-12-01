@@ -656,19 +656,23 @@ def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 200
 
-        # POST /api/auth rejects wrong token and sets HttpOnly hashed cookie on valid token.
-        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
-        body_bad = json.dumps({"token": "wrong"}).encode()
-        conn.request(
-            "POST",
-            "/api/auth",
-            body=body_bad,
-            headers={"Content-Type": "application/json", "Content-Length": str(len(body_bad))},
-        )
-        resp = conn.getresponse()
-        resp.read()
-        assert resp.status == 401
-        conn.close()
+        # POST /api/auth rejects wrong (including non-ASCII) tokens cleanly with 401.
+        for bad_token in ("wrong", "sekret-żółć"):
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+            body_bad = json.dumps({"token": bad_token}).encode()
+            conn.request(
+                "POST",
+                "/api/auth",
+                body=body_bad,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body_bad)),
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 401
+            conn.close()
 
         conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
         body_ok = json.dumps({"token": "top-secret"}).encode()

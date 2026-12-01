@@ -75,6 +75,10 @@ def _session_cookie_value(token: str) -> str:
     return hmac.new(token.encode("utf-8"), b"sadoc-ui-session", "sha256").hexdigest()
 
 
+def _token_matches(candidate: str, expected: str) -> bool:
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
 def is_loopback_host(host: str) -> bool:
     return _extract_host(host) in _LOOPBACK_HOSTS
 
@@ -1097,7 +1101,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not expected:
             return True
         auth = self.headers.get("Authorization") or ""
-        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), expected):
+        if auth.startswith("Bearer ") and _token_matches(auth[7:].strip(), expected):
             return True
         raw_cookie = self.headers.get("Cookie")
         if raw_cookie:
@@ -1107,9 +1111,7 @@ class _Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 return False
             morsel = jar.get(_AUTH_COOKIE)
-            if morsel is not None and hmac.compare_digest(
-                morsel.value, _session_cookie_value(expected)
-            ):
+            if morsel is not None and _token_matches(morsel.value, _session_cookie_value(expected)):
                 return True
         return False
 
@@ -1426,7 +1428,7 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         payload = _parse_json(raw.decode("utf-8", errors="replace"), {})
         candidate = payload.get("token") if isinstance(payload, dict) else ""
-        if not isinstance(candidate, str) or not hmac.compare_digest(candidate, expected):
+        if not isinstance(candidate, str) or not _token_matches(candidate, expected):
             self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
             return
         body = b'{"authenticated":true}'
@@ -1436,7 +1438,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Set-Cookie",
-            f"{_AUTH_COOKIE}={_session_cookie_value(expected)}; Path=/; HttpOnly; SameSite=Strict",
+            f"{_AUTH_COOKIE}={_session_cookie_value(expected)}; Path=/; Max-Age=86400; "
+            "HttpOnly; SameSite=Strict",
         )
         self._send_security_headers()
         self.end_headers()
