@@ -3,14 +3,22 @@
 # Rebuild it from the image's tools and the individual inputs to this session.
 set -eu
 : "${SADOC_WORKSPACE:?}" "${SADOC_CACHE_DIR:?}" "${PI_CODING_AGENT_DIR:?}"
-if [[ ${SADOC_ALLOW_CONTAINERS:-0} != 0 ]]; then
-    echo 'Nested container recipes are unavailable in the Sadoc service image.' >&2
-    exit 1
+recipe=()
+if [[ ${SADOC_ALLOW_CONTAINERS:-0} == 1 ]]; then
+    : "${SADOC_RECIPE_PROXY:?missing per-session recipe transport}"
+    [[ -S "$SADOC_RECIPE_PROXY" ]] || exit 1
+    recipe=(--ro-bind "$SADOC_RECIPE_PROXY" /run/sadoc-transport.sock
+            --ro-bind /opt/sadoc/recipe-client.py /opt/sadoc/recipe-client.py
+            --setenv SADOC_HOST_TRANSPORT 1
+            --setenv SADOC_ALLOW_CONTAINERS 1 --setenv SADOC_CONTAINER_RUNTIME podman
+            --setenv SADOC_CONTAINER_COMMAND '["/usr/bin/python3","/opt/sadoc/recipe-client.py"]'
+            --setenv SADOC_CONTAINER_POLICY "${SADOC_CONTAINER_POLICY:?}"
+            --setenv SADOC_SESSION_ID "${SADOC_SESSION_ID:?}")
 fi
 exec bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-parent \
     --new-session --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
     --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib \
-    --symlink usr/lib64 /lib64 --ro-bind /opt/pi /opt/pi \
+    --symlink usr/lib64 /lib64 --ro-bind /opt/pi /opt/pi --ro-bind /opt/uv /opt/uv \
     --ro-bind /opt/sadoc/extensions /opt/sadoc/extensions \
     --proc /proc --dev /dev --tmpfs /tmp --dir /tmp/pi-home \
     --dir /tmp/pi-agent \
@@ -25,4 +33,4 @@ exec bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-p
     --setenv SADOC_ALLOW_NET "${SADOC_ALLOW_NET:-0}" \
     --setenv SADOC_DISCOVERY "${SADOC_DISCOVERY:-0}" \
     --setenv SADOC_PLAYWRIGHT_RUNNER /opt/sadoc/extensions/playwright-runner.mjs \
-    /opt/pi/node_modules/.bin/pi --no-mcp "$@"
+    "${recipe[@]}" /opt/pi/node_modules/.bin/pi --no-mcp "$@"

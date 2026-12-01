@@ -7,7 +7,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Supersede older PR checks. A rerun of an old push must never cancel CI for
+  # a newer main commit that is about to publish.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -76,10 +78,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: Shellcheck
-        run: shellcheck -x bin/sadoc bin/sadoc-nightly bin/sadoc-app-smoke
+        run: shellcheck -x bin/sadoc bin/sadoc-nightly bin/sadoc-app-smoke deploy/install-host-recipes deploy/nori-deploy
 
       - name: Bash syntax check
-        run: bash -n bin/sadoc && bash -n bin/sadoc-nightly && bash -n bin/sadoc-app-smoke
+        run: |
+          for script in bin/sadoc bin/sadoc-nightly bin/sadoc-app-smoke deploy/install-host-recipes deploy/nori-deploy; do
+            bash -n "$script" || exit 1
+          done
 
   smoke:
     name: cli smoke test
@@ -121,3 +126,55 @@ jobs:
         env:
           SADOC_APPARMOR_PROFILE: sadoc-worker
         run: deploy/check-image
+      - name: Save the tested image for publication
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: docker save -o "$RUNNER_TEMP/sadoc.tar" sadoc:ci
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: sadoc-image-${{ github.sha }}
+          path: ${{ runner.temp }}/sadoc.tar
+          compression-level: 1
+          retention-days: 1
+          overwrite: true
+
+  publish-main:
+    name: publish tested main image
+    needs: [test, lint, shell, smoke, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-ghcr-main
+      queue: max
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sadoc-image-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - run: docker load -i "$RUNNER_TEMP/sadoc.tar"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          revision="$repository:sha-$GITHUB_SHA"
+          docker tag sadoc:ci "$revision"
+          docker push "$revision"
+
+          # Upload the layers first. Check the branch under the publishing
+          # lock immediately before moving the channel tag.
+          head=$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ $head != "$GITHUB_SHA" ]]; then
+            echo "main has advanced to $head; skipping the channel update."
+            exit 0
+          fi
+          docker tag sadoc:ci "$repository:main"
+          docker push "$repository:main"

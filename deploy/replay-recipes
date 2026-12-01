@@ -1,0 +1,119 @@
+#!/usr/bin/python3
+"""Replay one stored SETUP and VERIFY in the deployed OCI worker's Pi sandbox."""
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from sadoc.pipeline import _execute_recipe, _fixed_playwright_image, _recipe_command, _report_value
+from sadoc.piworker import PiError, PiModel, PiSession
+from sadoc.sanitize import strip_terminal_sequences
+
+
+def read_recipe(db, repo):
+    with closing(sqlite3.connect(db.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(repo_setup)")}
+        ci_only = "ci_only" if "ci_only" in columns else "'' AS ci_only"
+        row = conn.execute(
+            f"SELECT status, setup_command, verify_command, {ci_only} FROM repo_setup WHERE repo=?",
+            (repo,),
+        ).fetchone()
+    if row is None or row["status"] != "ok":
+        raise ValueError(f"{repo} has no validated local recipe")
+    setup = _report_value(row["setup_command"] or "", shell=True)
+    verify = _report_value(row["verify_command"] or "", shell=True)
+    if not verify or _fixed_playwright_image(setup, verify):
+        raise ValueError(f"{repo} has no usable local VERIFY command")
+    return setup, verify, _report_value(row["ci_only"] or "")
+
+
+def replay(db, repo, checkout):
+    setup, verify, ci_only = read_recipe(db, repo)
+    print(f"Replaying {repo} in {checkout}", flush=True)
+    if ci_only:
+        print(
+            f"CI-only checks excluded from this run: {strip_terminal_sequences(ci_only)}",
+            flush=True,
+        )
+    # RPC bash uses the same Pi extension as updates. No model traffic is needed.
+    model = PiModel("replay", "http://127.0.0.1:1", "replay")
+    with (
+        TemporaryDirectory(prefix="sadoc-replay-agent-") as agent_dir,
+        PiSession(checkout, model, agent_dir, allow_containers=True) as session,
+    ):
+        isolated, detail = _execute_recipe(
+            session,
+            'test "$SADOC_SANDBOX" = 1 && command -v podman >/dev/null '
+            "&& test ! -e /run/sadoc-host/recipes.sock && test ! -e /run/sadoc-host/sign.sock "
+            f"&& test ! -e {shlex.quote(str(db))}",
+        )
+        if not isolated:
+            raise ValueError(
+                "Pi replay isolation check failed: " + strip_terminal_sequences(detail)
+            )
+        ok, detail = _execute_recipe(session, _recipe_command(setup, verify))
+    print(strip_terminal_sequences(detail), flush=True)
+    if ok:
+        return 0
+    # Failed RPCs, cancellation and missing exit status have no shell exit code.
+    first_line = detail.partition("\n")[0]
+    code = re.fullmatch(r"exit ([0-9]+)", first_line)
+    return int(code[1]) if code and 1 <= int(code[1]) <= 255 else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("repo", metavar="OWNER/REPO")
+    parser.add_argument("checkout", type=Path)
+    args = parser.parse_args()
+    if (
+        os.geteuid() == 0
+        or os.environ.get("SADOC_HOST_RECIPES") != "1"
+        or shutil.which("pi") != "/usr/local/bin/pi"
+        or not Path("/opt/pi/node_modules/.bin/pi").is_file()
+    ):
+        parser.error("run this command as the service user in the host-recipes worker image")
+    try:
+        db = args.snapshot.resolve(strict=True)
+        checkout = args.checkout
+        if (
+            not checkout.is_absolute()
+            or checkout.resolve(strict=True) != checkout
+            or not checkout.is_dir()
+        ):
+            raise ValueError("checkout must be an absolute directory without symlinks")
+        if not re.fullmatch(
+            r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", args.repo
+        ) or checkout.name != args.repo.replace("/", "__"):
+            raise ValueError("expected an owner/repo and its matching owner__repo checkout")
+        cache = Path(os.environ.get("SADOC_CACHE_DIR", ""))
+        if not cache.is_absolute() or not cache.is_dir():
+            raise ValueError("set SADOC_CACHE_DIR to the mounted absolute cache directory")
+        visible = (
+            checkout,
+            cache.resolve(),
+            Path("/usr"),
+            Path("/etc"),
+            Path("/opt/pi"),
+            Path("/opt/uv"),
+            Path("/opt/sadoc/extensions"),
+        )
+        if any(db.is_relative_to(path) for path in visible):
+            raise ValueError("mount the SQLite snapshot outside directories shared with Pi")
+        return replay(db, args.repo, checkout)
+    except (OSError, sqlite3.Error, PiError, ValueError, IndexError) as exc:
+        print(f"Replay failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

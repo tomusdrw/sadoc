@@ -31,6 +31,7 @@ from . import policy
 from .config import DEFAULT_PROMPT_WALL_CLOCK, ModelSpec
 from .config import HOME as SADOC_HOME
 from .github_app import KEY_DIR, KEY_FD_ENV
+from .recipe_transport import HostRecipes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SANDBOX_EXTENSION = REPO_ROOT / "extensions" / "sandbox.ts"
@@ -167,6 +168,7 @@ class PiSession:
         self._container_runtime = container_runtime
         self._discovery = discovery
         self._http_idle_timeout_s = http_idle_timeout_s
+        self._host_recipes: HostRecipes | None = None
         self._session_id = uuid.uuid4().hex[:12]
         if session_suffix:
             self._session_id += f"-{session_suffix}"
@@ -288,11 +290,15 @@ class PiSession:
         # extension.
         env.pop("SADOC_PODMAN_USER", None)
         env.pop("SADOC_CONTAINER_COMMAND", None)
+        env.pop("SADOC_RECIPE_PROXY", None)
         if self._allow_containers:
             env["SADOC_CONTAINER_POLICY"] = policy.policy_json()
-            env["SADOC_CONTAINER_COMMAND"] = json.dumps(
-                container_runtime_command(self._container_runtime)
-            )
+            if self._host_recipes is not None:
+                env["SADOC_RECIPE_PROXY"] = self._host_recipes.path
+            else:
+                env["SADOC_CONTAINER_COMMAND"] = json.dumps(
+                    container_runtime_command(self._container_runtime)
+                )
         else:
             env.pop("SADOC_CONTAINER_POLICY", None)
         return env
@@ -356,7 +362,10 @@ class PiSession:
             self.model.model,
             *self._extra_args,
         ]
-        env = self._build_env()
+        if self._allow_containers and os.environ.get("SADOC_HOST_RECIPES") == "1":
+            if self._container_runtime != "podman":
+                raise PiError("the host recipe runtime requires Podman")
+            self._host_recipes = HostRecipes(self.cwd, self._session_id)
         if KEY_DIR.exists():
             # Protect startup context and built-in file tools as well as bash.
             cmd = [
@@ -381,17 +390,22 @@ class PiSession:
                 *cmd,
                 "--no-mcp",
             ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=self.cwd,
-            env=env,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=self.cwd,
+                env=self._build_env(),
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        except BaseException:
+            if self._host_recipes is not None:
+                self._host_recipes.close()
+            raise
         self._process_group = self._proc.pid
         self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
         self._reader.start()
@@ -682,7 +696,9 @@ class PiSession:
             except ProcessLookupError:
                 pass
             self._process_group = None
-        if self._allow_containers:
+        if self._host_recipes is not None:
+            self._host_recipes.close()
+        elif self._allow_containers:
             self._cleanup_containers()
 
     def _cleanup_containers(self) -> None:

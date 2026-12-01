@@ -3,56 +3,151 @@ set -euo pipefail
 
 : "${SERVICE:?}" "${TARGET_IMAGE:?}" "${ENV_FILE:?}"
 docker pull "$TARGET_IMAGE"
+profile=${SADOC_SECCOMP_PROFILE:-/config/sadoc-seccomp.json}
+data=/home/node/.sadoc
+shared=/var/lib/sadoc-shared
+engine=(docker)
+flags=()
+host_mode=${SADOC_HOST_RECIPES:-0}
+case $host_mode in
+    0)
+        config_dir=${SADOC_CONFIG_DIR:-/etc/sadoc}
+        settings=(--mount "type=bind,src=$config_dir/github-app,dst=$data/github-app,readonly")
+        ;;
+    1)
+        # Docker CLI rejects --userns=keep-id before contacting the engine.
+        # Use the native remote client on the same socket Nori already manages.
+        url=${DOCKER_HOST:-unix:///var/run/docker.sock}
+        [[ $url == unix://* ]] || { echo "Host recipes require a local Podman socket." >&2; exit 1; }
+        engine=(/config/podman-remote --url "$url")
+        [[ $("${engine[@]}" info --format '{{.Host.Security.Rootless}}') == true ]] ||
+            { echo "Host recipes require a rootless Podman service." >&2; exit 1; }
+        # Podman resolves seccomp profiles on the daemon host.
+        config_source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}' "$HOSTNAME")
+        [[ -n $config_source || -n ${SADOC_SECCOMP_PROFILE:-} ]] || { echo "Missing host seccomp profile path." >&2; exit 1; }
+        profile=${SADOC_SECCOMP_PROFILE:-$config_source/sadoc-seccomp.json}
+        flags=(--pull=never "--userns=keep-id:uid=1000,gid=1000" --user=1000:1000)
+        config_dir=${SADOC_CONFIG_DIR:-/var/lib/sadoc-nori}
+        settings=(--env SADOC_HOST_RECIPES=1 --env "SADOC_CACHE_DIR=$shared/cache"
+                  --mount "type=bind,src=$shared/work,dst=$shared/work"
+                  --mount "type=bind,src=$shared/cache,dst=$shared/cache"
+                  --mount "type=bind,src=/run/sadoc-host,dst=/run/sadoc-host,readonly")
+        ;;
+    *) echo "SADOC_HOST_RECIPES must be 0 or 1." >&2; exit 1 ;;
+esac
 sandbox=(--cap-drop ALL --security-opt no-new-privileges
-         --security-opt "seccomp=${SADOC_SECCOMP_PROFILE:-/config/sadoc-seccomp.json}"
+         --security-opt "seccomp=$profile"
          --security-opt systempaths=unconfined)
 if [[ -n ${SADOC_APPARMOR_PROFILE:-} ]]; then
     sandbox+=(--security-opt "apparmor=$SADOC_APPARMOR_PROFILE")
 fi
-docker run --rm --network none "${sandbox[@]}" --entrypoint python3 \
+settings+=(--mount "type=bind,src=$config_dir/config.toml,dst=$data/config.toml,readonly")
+"${engine[@]}" run --rm --network none "${flags[@]}" "${sandbox[@]}" --entrypoint python3 \
     "$TARGET_IMAGE" /opt/sadoc/image-smoke.py
 
-data=/home/node/.sadoc
-config_dir=${SADOC_CONFIG_DIR:-/etc/sadoc}
-settings=(--mount "type=bind,src=$config_dir/config.toml,dst=$data/config.toml,readonly"
-          --mount "type=bind,src=$config_dir/github-app,dst=$data/github-app,readonly")
-# Check the mounted configuration before interrupting the old worker.
-docker run --rm --network none "${sandbox[@]}" "${settings[@]}" --entrypoint python3 "$TARGET_IMAGE" -c '
+# Exercise the configured identity and broker before interrupting the old worker.
+"${engine[@]}" run --rm -i --network none "${flags[@]}" "${sandbox[@]}" "${settings[@]}" \
+    --entrypoint python3 "$TARGET_IMAGE" - <<'PY_CHECK'
+import os
+import secrets
+import stat
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from sadoc.config import load
 from sadoc.github_app import GitHubApp
 
 cfg = load()
-if not cfg.github_app_id or cfg.allow_containers:
-    raise SystemExit("The Nori image requires GitHub App mode and sandbox.allow_containers=false.")
-GitHubApp(cfg.github_app_id, cfg.owner)._jwt()  # Check that the UID can sign using this key.
-'
+host = os.environ.get("SADOC_HOST_RECIPES") == "1"
+if not cfg.github_app_id or cfg.allow_containers != host:
+    raise SystemExit("Set GitHub App mode and enable sandbox.allow_containers only for host recipes.")
+if host:
+    from sadoc.recipe_transport import HostRecipes
+    from sadoc.workspaces import _locked
+    if cfg.workdir != Path("/var/lib/sadoc-shared/work") or cfg.container_runtime != "podman":
+        raise SystemExit("Host recipes require the shared workdir and container_runtime=podman.")
+    shared = cfg.workdir.parent
+    if any(p.resolve().is_relative_to(shared) for p in (cfg.state_db, cfg.report_dir, cfg.agent_dir)):
+        raise SystemExit("Keep the database, reports and pi configuration outside the shared recipe roots.")
+    for name in ("sign", "recipes"):
+        info = Path(f"/run/sadoc-host/{name}.sock").lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise SystemExit(f"Wrong owner, mode, or socket type for {name}.sock")
+    # Use one temporary checkout with the same inherited host ACL as a real
+    # clone. Holding the work lock keeps concurrent cleanup from removing it.
+    with _locked(cfg.workdir) as root, TemporaryDirectory(prefix="nori__probe-", dir=root) as cwd:
+        os.chmod(cwd, 0o750)
+        broker = HostRecipes(cwd, secrets.token_hex(6))
+        try:
+            result = broker.call({"op": "run", "argv": ["network", "create", "--disable-dns", "probe"],
+                                  "cwd": cwd, "timeout": 30})
+            if result["code"] != 0:
+                raise SystemExit(f"Host runtime probe failed: {result['stderr']}")
+        finally:
+            broker.close()
+GitHubApp(cfg.github_app_id, cfg.owner)._jwt()
+PY_CHECK
 previous=
+previous_running=false
 if docker container inspect "$SERVICE" >/dev/null 2>&1; then
     owner=$(docker inspect --format '{{index .Config.Labels "nori.service"}}' "$SERVICE")
     [[ "$owner" == "$SERVICE" ]] || { echo "Container name is already in use." >&2; exit 1; }
+    previous_running=$(docker inspect --format '{{.State.Running}}' "$SERVICE")
     previous=$(docker inspect --format '{{.Id}}' "$SERVICE")
 fi
 
 # Create with all final mounts and options while the current worker is running.
-candidate=$(docker create --label "nori.service=$SERVICE" --restart unless-stopped \
+candidate=$("${engine[@]}" create "${flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
     "${sandbox[@]}" --env-file "$ENV_FILE" \
     --add-host host.docker.internal:host-gateway \
     --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE")
 restore() {
+    local result=$?
+    trap - EXIT
     docker rm -f "$candidate" >/dev/null || true
     if [[ -n "$previous" ]]; then
         docker rename "$previous" "$SERVICE" 2>/dev/null || true
-        docker start "$previous" >/dev/null
+        if [[ $previous_running == true ]]; then docker start "$previous" >/dev/null; fi
     fi
+    exit "$result"
 }
-trap restore ERR
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [[ -n "$previous" ]]; then
     docker stop --time 60 "$previous"
     docker rename "$previous" "$SERVICE-previous-${previous:0:12}"
 fi
 docker rename "$candidate" "$SERVICE"
 docker start "$candidate"
-trap - ERR
+# The file persists across restarts. A held lock proves the candidate acquired
+# the service queue. Keep the old container available until that point.
+ready=false
+for _ in {1..30}; do
+    if docker exec "$candidate" python3 -c '
+import fcntl
+import sys
+from pathlib import Path
+from sadoc.config import load
+db = load().state_db
+path = db.with_name(db.name + ".serve.lock")
+try:
+    if not any(path.samefile(fd) for fd in Path("/proc/1/fd").iterdir()):
+        sys.exit(1)
+    with path.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+except FileNotFoundError:
+    pass
+sys.exit(1)
+' 2>/dev/null; then ready=true; break; fi
+    sleep 1
+done
+if [[ $ready != true ]]; then
+    echo "The candidate did not acquire the service queue." >&2
+    exit 1
+fi
+trap - EXIT INT TERM
 if [[ -n "$previous" ]]; then
     docker rm "$previous"
 fi
