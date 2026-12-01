@@ -495,3 +495,131 @@ def test_cli_cmd_serve_forwards_ui_flags(tmp_path, monkeypatch):
         assert cfg_untouched.service.ui_port == 8765
     finally:
         state.close()
+
+
+def test_ui_rejects_dns_rebinding_host_and_cross_origin(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    hub = ActivityHub()
+    server = UIServer(cfg, tmp_path / "empty.db", hub)
+    url = server.start()
+    parsed = urlparse(url)
+    try:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request("GET", "/api/overview", headers={"Host": f"evil.example:{parsed.port}"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 403
+        conn.close()
+
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request(
+            "GET",
+            "/api/overview",
+            headers={
+                "Host": f"127.0.0.1:{parsed.port}",
+                "Origin": "http://evil.example",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 403
+        conn.close()
+
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request("GET", "/api/overview", headers={"Host": f"localhost:{parsed.port}"})
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        conn.close()
+    finally:
+        server.stop()
+
+
+def test_hub_set_phase_broadcasts_error_clear_and_enforces_subscriber_cap(tmp_path):
+    hub = ActivityHub(max_subscribers=1)
+    sub = hub.subscribe()
+    assert sub is not None
+    assert hub.subscribe() is None
+
+    hub.set_phase("idle", last_error="temporary error")
+    event, snap = sub.get_nowait()
+    assert event == "state"
+    assert snap["last_error"] == "temporary error"
+
+    # Same phase without last_error clears the error and must broadcast.
+    hub.set_phase("idle")
+    event2, snap2 = sub.get_nowait()
+    assert event2 == "state"
+    assert snap2["last_error"] is None
+
+    # HTTP /api/stream returns 503 while subscriber slots are full.
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(cfg, tmp_path / "empty.db", hub)
+    url = server.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{url}/api/stream", timeout=5)
+        assert exc.value.code == 503
+    finally:
+        hub.unsubscribe(sub)
+        server.stop()
+
+
+def test_service_tick_clears_hub_active_job_even_when_queue_failed_raises(tmp_path):
+    state = State(tmp_path / "state.db")
+    try:
+        worker = Mock(cfg=Config(), state=state)
+        worker.log = Mock()
+        queue = Mock()
+        queue.claim.return_value = {
+            "key": "scan:acme/web",
+            "kind": "scan",
+            "repo": "acme/web",
+            "priority": 20,
+            "estimate": 10.0,
+            "reason": "new",
+            "attempts": 0,
+            "payload": "{}",
+        }
+        queue.failed.side_effect = RuntimeError("sqlite locked")
+        hub = ActivityHub()
+        daemon = service.Service(worker, queue, hub=hub)
+        daemon.entries = {"acme/web": {"repo": "acme/web", "pushed_at": ""}}
+        daemon.refresh_at = float("inf")
+        daemon.sync_prs = False
+        daemon.execute = Mock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError, match="sqlite locked"):
+            daemon.tick()
+
+        snap = hub.snapshot()
+        assert snap["active_job"] is None
+        assert snap["phase"] == "idle"
+        assert snap["last_job"]["status"] == "failed"
+    finally:
+        state.close()
+
+
+def test_bounded_sql_lists_preserve_counts_and_deterministic_order(tmp_path):
+    db_path = tmp_path / "state.db"
+    state = State(db_path)
+    ts = time.time()
+    for n in (3, 1, 2):
+        state.record_pr(
+            "acme/web", n, tier="A", title=f"PR {n}", state="open", created_at=ts, updated_at=ts
+        )
+    state.record_pr(
+        "acme/web", 10, tier="A", title="Merged", state="merged", created_at=ts, updated_at=ts
+    )
+    state.close()
+
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(cfg, db_path, ActivityHub())
+    url = server.start()
+    try:
+        _, page = _get_json(f"{url}/api/prs?state=open&limit=2")
+        assert page["counts"] == {"all": 4, "open": 3, "merged": 1, "closed": 0}
+        assert page["total"] == 3
+        assert [p["number"] for p in page["items"]] == [1, 2]
+    finally:
+        server.stop()

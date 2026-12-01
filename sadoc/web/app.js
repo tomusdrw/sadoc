@@ -201,14 +201,33 @@
   }
 
   // ---- API ----
-  async function apiGet(path) {
-    const resp = await fetch(path, { cache: "no-store" });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return resp.json();
+  const reqSeq = {
+    overview: 0,
+    queue: 0,
+    prs: 0,
+    repos: 0,
+    events: 0,
+    attempts: 0,
+    notifications: 0,
+    drawer: 0,
+  };
+
+  async function apiGet(path, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    try {
+      const resp = await fetch(path, { cache: "no-store", signal: controller.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return await resp.json();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function refreshOverview() {
+    const token = ++reqSeq.overview;
     const data = await apiGet("/api/overview");
+    if (token !== reqSeq.overview) return;
     state.overview = data;
     state.lastSyncAt = Date.now() / 1000;
     renderChrome(data);
@@ -222,13 +241,16 @@
       else if (state.view === "prs") await refreshPrs();
       else if (state.view === "repos") await refreshRepos();
       else if (state.view === "logs") await refreshActivitySubtab();
-      $("last-sync").textContent = `Updated ${fmtClock(state.lastSyncAt)}`;
+      if (state.lastSyncAt) {
+        $("last-sync").textContent = `Updated ${fmtClock(state.lastSyncAt)}`;
+      }
     } catch (err) {
       $("last-sync").textContent = `Sync error: ${err.message}`;
     }
   }
 
   async function refreshQueue() {
+    const token = ++reqSeq.queue;
     const f = state.filters;
     const params = new URLSearchParams({
       status: f.queueStatus,
@@ -237,11 +259,13 @@
       limit: "250",
     });
     const data = await apiGet(`/api/queue?${params}`);
+    if (token !== reqSeq.queue) return;
     state.queue = data;
     renderQueue(data);
   }
 
   async function refreshPrs() {
+    const token = ++reqSeq.prs;
     const f = state.filters;
     const params = new URLSearchParams({
       state: f.prState,
@@ -249,17 +273,20 @@
       limit: "150",
     });
     const data = await apiGet(`/api/prs?${params}`);
+    if (token !== reqSeq.prs) return;
     state.prs = data;
     renderPrs(data);
   }
 
   async function refreshRepos() {
+    const token = ++reqSeq.repos;
     const f = state.filters;
     const params = new URLSearchParams({
       scope: f.repoScope,
       q: f.repoSearch,
     });
     const data = await apiGet(`/api/repos?${params}`);
+    if (token !== reqSeq.repos) return;
     state.repos = data;
     renderRepos(data);
   }
@@ -271,23 +298,32 @@
       return;
     }
     if (tab === "events") {
+      const token = ++reqSeq.events;
       const params = new URLSearchParams({
         level: state.filters.logLevel,
         repo: state.filters.activitySearch,
         limit: "200",
       });
-      state.events = await apiGet(`/api/events?${params}`);
+      const data = await apiGet(`/api/events?${params}`);
+      if (token !== reqSeq.events) return;
+      state.events = data;
       renderEvents(state.events);
     } else if (tab === "attempts") {
+      const token = ++reqSeq.attempts;
       const params = new URLSearchParams({
         status: state.filters.attemptStatus,
         repo: state.filters.activitySearch,
         limit: "120",
       });
-      state.attempts = await apiGet(`/api/attempts?${params}`);
+      const data = await apiGet(`/api/attempts?${params}`);
+      if (token !== reqSeq.attempts) return;
+      state.attempts = data;
       renderAttempts(state.attempts);
     } else if (tab === "notifications") {
-      state.notifications = await apiGet("/api/notifications?limit=120");
+      const token = ++reqSeq.notifications;
+      const data = await apiGet("/api/notifications?limit=120");
+      if (token !== reqSeq.notifications) return;
+      state.notifications = data;
       renderNotifications(state.notifications);
     }
   }
@@ -851,6 +887,7 @@
 
   // ---- DRAWER ----
   function closeDrawer() {
+    reqSeq.drawer += 1;
     state.drawer = null;
     $("drawer-backdrop").classList.add("hidden");
     $("detail-drawer").classList.add("hidden");
@@ -874,10 +911,12 @@
   }
 
   async function openPrDrawer(repo, number) {
+    const token = ++reqSeq.drawer;
     openDrawerShell(`Pull Request · ${repo}`, `#${number}`);
     try {
       const [owner, name] = repo.split("/");
       const data = await apiGet(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(number)}`);
+      if (token !== reqSeq.drawer) return;
       state.drawer = { type: "pr", data, tab: "summary" };
       $("drawer-title").textContent = `#${data.pr.number} ${data.pr.title || ""}`;
       const link = $("drawer-ext-link");
@@ -885,6 +924,7 @@
       if (safe) { link.href = safe; link.classList.remove("hidden"); }
       renderPrDrawer();
     } catch (err) {
+      if (token !== reqSeq.drawer) return;
       $("drawer-body").innerHTML = `<div class="empty-state">Could not load PR details: ${esc(err.message)}</div>`;
     }
   }
@@ -966,13 +1006,16 @@
 
   async function openRepoDrawer(repo) {
     if (!repo || !repo.includes("/")) return;
+    const token = ++reqSeq.drawer;
     openDrawerShell("Repository", repo, `https://github.com/${repo}`);
     try {
       const [owner, name] = repo.split("/");
       const data = await apiGet(`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
+      if (token !== reqSeq.drawer) return;
       state.drawer = { type: "repo", data, tab: "deps" };
       renderRepoDrawer();
     } catch (err) {
+      if (token !== reqSeq.drawer) return;
       $("drawer-body").innerHTML = `<div class="empty-state">Could not load repository details: ${esc(err.message)}</div>`;
     }
   }

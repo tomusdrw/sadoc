@@ -244,11 +244,13 @@ class Service:
             self.worker.log(f"{job['kind']} {job['repo']}")
             self.execute(job)
         except Exception as exc:
-            self.queue.failed(job, time.time())
-            if self.hub is not None:
-                self.hub.job_finished(
-                    job, status="failed", duration=time.monotonic() - started, error=str(exc)
-                )
+            try:
+                self.queue.failed(job, time.time())
+            finally:
+                if self.hub is not None:
+                    self.hub.job_finished(
+                        job, status="failed", duration=time.monotonic() - started, error=str(exc)
+                    )
             self.worker.log(f"{job['kind']} failed: {exc}", repo=job["repo"], level="error")
             self.sync_prs = True
         else:
@@ -299,6 +301,16 @@ def serve(worker):
                 original_log(msg, *args, **kwargs)
 
             worker.log = tee_log
+            if worker.cfg.service.ui_host.strip("[]").lower() not in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            ):
+                worker.log(
+                    f"UI bound to non-loopback address {worker.cfg.service.ui_host}; "
+                    "restrict network access or place behind an authenticated proxy",
+                    level="warning",
+                )
             worker.log(f"UI listening on {url}")
 
         daemon = Service(worker, queue, hub=hub)

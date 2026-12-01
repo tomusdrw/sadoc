@@ -7,6 +7,7 @@ Events (SSE) stream fed directly by the running service loop.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import queue
@@ -53,6 +54,35 @@ SELECT *, priority + repo_priority + max(0, :now - max(due, coalesce(served, due
     AS score
 FROM estimated
 """
+
+_QUEUE_ORDER_SQL = """
+ORDER BY
+    CASE WHEN claimed IS NOT NULL THEN 0 WHEN due <= :now THEN 1 ELSE 2 END ASC,
+    CASE WHEN due <= :now THEN -score ELSE due END ASC,
+    key ASC
+"""
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _extract_host(raw: str | None) -> str:
+    if not raw:
+        return ""
+    host = raw.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end].lower() if end != -1 else host.lower()
+    if host.count(":") == 1:
+        return host.split(":", 1)[0].lower()
+    return host.lower()
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def _parse_json(raw: str | None, fallback: Any) -> Any:
@@ -136,7 +166,7 @@ def _job_dict(row: Mapping[str, Any], now: float, tz) -> dict[str, Any]:
 class ActivityHub:
     """Thread-safe in-memory state and SSE fan-out for a running ``sadoc serve``."""
 
-    def __init__(self, *, max_logs: int = 600):
+    def __init__(self, *, max_logs: int = 600, max_subscribers: int = 32):
         self._lock = threading.Lock()
         self._started_at = time.time()
         self._phase = "starting"
@@ -146,6 +176,7 @@ class ActivityHub:
         self._next_refresh_at: float | None = None
         self._last_error: str | None = None
         self._logs: deque[dict[str, Any]] = deque(maxlen=max_logs)
+        self._max_subscribers = max(1, max_subscribers)
         self._seq = 0
         self._closed = False
         self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
@@ -190,14 +221,21 @@ class ActivityHub:
 
     def set_phase(self, phase: str, *, last_error: str | None = None) -> None:
         with self._lock:
-            changed = self._phase != phase or (
-                last_error is not None and self._last_error != last_error
+            next_error = (
+                last_error[:500]
+                if last_error is not None
+                else (
+                    None
+                    if phase in ("working", "idle", "sleeping", "refreshing")
+                    else self._last_error
+                )
             )
+            clear_active = phase != "working" and self._active_job is not None
+            changed = self._phase != phase or self._last_error != next_error or clear_active
             self._phase = phase
-            if last_error is not None:
-                self._last_error = last_error[:500]
-            elif phase in ("working", "idle", "sleeping", "refreshing"):
-                self._last_error = None
+            self._last_error = next_error
+            if clear_active:
+                self._active_job = None
             if changed:
                 self._broadcast_locked("state", self._snapshot_locked())
 
@@ -291,13 +329,15 @@ class ActivityHub:
             items = [entry for entry in self._logs if entry["seq"] > since]
             return items[-limit:]
 
-    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None]:
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None] | None:
         sub: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=256)
         with self._lock:
             if self._closed:
                 sub.put_nowait(None)
-            else:
-                self._subscribers.add(sub)
+                return sub
+            if len(self._subscribers) >= self._max_subscribers:
+                return None
+            self._subscribers.add(sub)
         return sub
 
     def unsubscribe(self, sub: queue.Queue[tuple[str, dict[str, Any]] | None]) -> None:
@@ -454,19 +494,36 @@ class StateReader:
                 (since_24h,),
             )
 
-            raw_jobs = self._fetchall(conn, _QUEUE_SQL, {"now": now})
-            jobs = [_job_dict(row, now, tz) for row in raw_jobs]
-            jobs.sort(
-                key=lambda j: (
-                    0 if j["status"] == "running" else (1 if j["due"] <= now else 2),
-                    -j["score"] if j["due"] <= now else j["due"],
-                    j["key"],
-                )
+            queue_agg = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS running, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%' THEN 1 ELSE 0 END) AS blocked, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts > 0 AND due > :now THEN 1 ELSE 0 END) AS retrying, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+                "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n, "
+                "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
+                "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
+                "MIN(CASE WHEN claimed IS NULL THEN due END) AS next_due "
+                "FROM service_jobs",
+                {"now": now},
             )
-
-            by_kind = {"scan": 0, "update": 0, "monitor": 0}
-            for j in jobs:
-                by_kind[j["kind"]] = by_kind.get(j["kind"], 0) + 1
+            next_rows = self._fetchall(
+                conn, _QUEUE_SQL + _QUEUE_ORDER_SQL + " LIMIT 8", {"now": now}
+            )
+            next_jobs = [_job_dict(row, now, tz) for row in next_rows]
+            running_row = self._fetchone(
+                conn,
+                _QUEUE_SQL + " WHERE claimed IS NOT NULL ORDER BY claimed ASC, key ASC LIMIT 1",
+                {"now": now},
+            )
+            by_kind = {
+                "scan": int((queue_agg["scan_n"] or 0) if queue_agg else 0),
+                "update": int((queue_agg["update_n"] or 0) if queue_agg else 0),
+                "monitor": int((queue_agg["monitor_n"] or 0) if queue_agg else 0),
+            }
 
             recent_attempts = [
                 dict(r)
@@ -481,19 +538,22 @@ class StateReader:
                 for r in self._fetchall(
                     conn,
                     "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
-                    "FROM prs p WHERE p.state='open' ORDER BY coalesce(p.updated_at, p.created_at) DESC LIMIT 10",
+                    "FROM prs p WHERE p.state='open' "
+                    "ORDER BY coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC LIMIT 10",
                 )
             ]
 
         service_meta = self._service_meta(now)
         # If the DB shows a claimed job while in-memory hub doesn't (e.g. cold check), reflect it.
         active_job = service_meta["active_job"]
-        if active_job is None:
-            running_db = next((j for j in jobs if j["status"] == "running"), None)
-            if running_db is not None:
-                active_job = running_db
+        if active_job is None and running_row is not None:
+            active_job = _job_dict(running_row, now, tz)
 
-        next_due = min((j["due"] for j in jobs if j["status"] != "running"), default=None)
+        next_due = (
+            _safe_float(queue_agg["next_due"])
+            if queue_agg and queue_agg["next_due"] is not None
+            else None
+        )
 
         return {
             "service": service_meta,
@@ -519,13 +579,13 @@ class StateReader:
                 "prs_ci_green": int((pr_ci_row["green"] or 0) if pr_ci_row else 0),
                 "prs_ci_red": int((pr_ci_row["red"] or 0) if pr_ci_row else 0),
                 "prs_ci_pending": int((pr_ci_row["pending"] or 0) if pr_ci_row else 0),
-                "queue_total": len(jobs),
-                "queue_running": sum(1 for j in jobs if j["status"] == "running"),
-                "queue_overdue": sum(1 for j in jobs if j["status"] == "overdue"),
-                "queue_ready": sum(1 for j in jobs if j["status"] in ("ready", "overdue")),
-                "queue_scheduled": sum(1 for j in jobs if j["status"] == "scheduled"),
-                "queue_blocked": sum(1 for j in jobs if j["status"] == "blocked"),
-                "queue_retrying": sum(1 for j in jobs if j["status"] == "retrying"),
+                "queue_total": int((queue_agg["total"] or 0) if queue_agg else 0),
+                "queue_running": int((queue_agg["running"] or 0) if queue_agg else 0),
+                "queue_overdue": int((queue_agg["overdue"] or 0) if queue_agg else 0),
+                "queue_ready": int((queue_agg["ready"] or 0) if queue_agg else 0),
+                "queue_scheduled": int((queue_agg["scheduled"] or 0) if queue_agg else 0),
+                "queue_blocked": int((queue_agg["blocked"] or 0) if queue_agg else 0),
+                "queue_retrying": int((queue_agg["retrying"] or 0) if queue_agg else 0),
                 "queue_by_kind": by_kind,
                 "attempts_24h": {
                     "total": int((att_row["total"] or 0) if att_row else 0),
@@ -535,7 +595,7 @@ class StateReader:
                     "running": int((att_row["running"] or 0) if att_row else 0),
                 },
             },
-            "next_jobs": jobs[:8],
+            "next_jobs": next_jobs,
             "recent_attempts": recent_attempts,
             "open_prs": open_prs,
         }
@@ -551,89 +611,143 @@ class StateReader:
     ) -> dict[str, Any]:
         now = time.time()
         tz = self.cfg.service.timezone
-        with self._connect() as conn:
-            rows = self._fetchall(conn, _QUEUE_SQL, {"now": now})
-        jobs = [_job_dict(r, now, tz) for r in rows]
-        jobs.sort(
-            key=lambda j: (
-                0 if j["status"] == "running" else (1 if j["due"] <= now else 2),
-                -j["score"] if j["due"] <= now else j["due"],
-                j["key"],
-            )
-        )
-        summary = {
-            "total": len(jobs),
-            "running": sum(1 for j in jobs if j["status"] == "running"),
-            "overdue": sum(1 for j in jobs if j["status"] == "overdue"),
-            "ready": sum(1 for j in jobs if j["status"] in ("ready", "overdue")),
-            "scheduled": sum(1 for j in jobs if j["status"] == "scheduled"),
-            "blocked": sum(1 for j in jobs if j["status"] == "blocked"),
-            "retrying": sum(1 for j in jobs if j["status"] == "retrying"),
-            "by_kind": {
-                "update": sum(1 for j in jobs if j["kind"] == "update"),
-                "monitor": sum(1 for j in jobs if j["kind"] == "monitor"),
-                "scan": sum(1 for j in jobs if j["kind"] == "scan"),
-            },
-        }
-        filtered = jobs
-        if kind and kind != "all":
-            filtered = [j for j in filtered if j["kind"] == kind]
-        if status and status != "all":
-            if status == "ready":
-                filtered = [j for j in filtered if j["status"] in ("ready", "overdue")]
-            else:
-                filtered = [j for j in filtered if j["status"] == status]
-        q = query.strip().casefold()
-        if q:
-            filtered = [
-                j
-                for j in filtered
-                if q in j["repo"].casefold()
-                or q in j["reason"].casefold()
-                or q in j["key"].casefold()
-                or q in j["priority_label"].casefold()
-            ]
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
+        clauses: list[str] = []
+        params: dict[str, Any] = {"now": now, "limit": limit, "offset": offset}
+        if kind and kind != "all":
+            clauses.append("kind = :kind")
+            params["kind"] = kind
+        if status and status != "all":
+            if status == "running":
+                clauses.append("claimed IS NOT NULL")
+            elif status == "blocked":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%'"
+                )
+            elif status == "retrying":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND attempts > 0 AND due > :now"
+                )
+            elif status == "overdue":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND due <= :now AND (:now - due) >= 60"
+                )
+            elif status == "ready":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND due <= :now"
+                )
+            elif status == "scheduled":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND attempts = 0 AND due > :now"
+                )
+        q = query.strip().casefold()
+        if q:
+            clauses.append(
+                "(lower(repo) LIKE :q OR lower(reason) LIKE :q OR lower(key) LIKE :q "
+                "OR lower(CASE WHEN kind='monitor' THEN 'monitor' WHEN kind='scan' THEN 'scan' "
+                "WHEN priority >= 90 THEN 'security' "
+                "WHEN payload LIKE '%\"toolchain\": \"%\"%' THEN 'toolchain' "
+                "WHEN priority >= 40 THEN 'major' ELSE 'routine' END) LIKE :q)"
+            )
+            params["q"] = f"%{q}%"
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            agg = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS running, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%' THEN 1 ELSE 0 END) AS blocked, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts > 0 AND due > :now THEN 1 ELSE 0 END) AS retrying, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+                "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
+                "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
+                "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n "
+                "FROM service_jobs",
+                {"now": now},
+            )
+            count_row = self._fetchone(
+                conn, f"SELECT COUNT(*) AS n FROM service_jobs{where}", params
+            )
+            rows = self._fetchall(
+                conn,
+                _QUEUE_SQL + where + _QUEUE_ORDER_SQL + " LIMIT :limit OFFSET :offset",
+                params,
+            )
+
+        summary = {
+            "total": int((agg["total"] or 0) if agg else 0),
+            "running": int((agg["running"] or 0) if agg else 0),
+            "overdue": int((agg["overdue"] or 0) if agg else 0),
+            "ready": int((agg["ready"] or 0) if agg else 0),
+            "scheduled": int((agg["scheduled"] or 0) if agg else 0),
+            "blocked": int((agg["blocked"] or 0) if agg else 0),
+            "retrying": int((agg["retrying"] or 0) if agg else 0),
+            "by_kind": {
+                "update": int((agg["update_n"] or 0) if agg else 0),
+                "monitor": int((agg["monitor_n"] or 0) if agg else 0),
+                "scan": int((agg["scan_n"] or 0) if agg else 0),
+            },
+        }
         return {
             "now": now,
             "timezone": str(tz),
             "summary": summary,
-            "total": len(filtered),
-            "items": filtered[offset : offset + limit],
+            "total": int((count_row["n"] or 0) if count_row else 0),
+            "items": [_job_dict(r, now, tz) for r in rows],
         }
 
     def prs_list(self, *, state: str = "open", query: str = "", limit: int = 100) -> dict[str, Any]:
         limit = max(1, min(limit, 300))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state and state != "all":
+            clauses.append("p.state = ?")
+            params.append(state)
+        q = query.strip().casefold()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(coalesce(p.repo,'')) LIKE ? OR lower(coalesce(p.title,'')) LIKE ? "
+                "OR lower(coalesce(p.branch,'')) LIKE ? OR CAST(p.number AS TEXT) = ?)"
+            )
+            params.extend([like, like, like, q])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
         with self._connect() as conn:
+            state_rows = self._fetchall(conn, "SELECT state, COUNT(*) AS n FROM prs GROUP BY state")
+            count_row = self._fetchone(conn, f"SELECT COUNT(*) AS n FROM prs p{where}", params)
             rows = self._fetchall(
                 conn,
                 "SELECT p.*, "
                 "EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details, "
                 "(SELECT COUNT(*) FROM pr_comments c WHERE c.repo=p.repo AND c.pr_number=p.number) AS comments_count "
-                "FROM prs p ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
-                "coalesce(p.updated_at, p.created_at) DESC",
+                f"FROM prs p{where} "
+                "ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
+                "coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC "
+                "LIMIT ?",
+                (*params, limit),
             )
-        items = [dict(r) for r in rows]
+
+        by_state = {r["state"]: int(r["n"] or 0) for r in state_rows}
         counts = {
-            "all": len(items),
-            "open": sum(1 for p in items if p["state"] == "open"),
-            "merged": sum(1 for p in items if p["state"] == "merged"),
-            "closed": sum(1 for p in items if p["state"] == "closed"),
+            "all": sum(by_state.values()),
+            "open": by_state.get("open", 0),
+            "merged": by_state.get("merged", 0),
+            "closed": by_state.get("closed", 0),
         }
-        if state and state != "all":
-            items = [p for p in items if p["state"] == state]
-        q = query.strip().casefold()
-        if q:
-            items = [
-                p
-                for p in items
-                if q in (p.get("repo") or "").casefold()
-                or q in (p.get("title") or "").casefold()
-                or q in (p.get("branch") or "").casefold()
-                or q == str(p.get("number"))
-            ]
-        return {"counts": counts, "total": len(items), "items": items[:limit]}
+        return {
+            "counts": counts,
+            "total": int((count_row["n"] or 0) if count_row else 0),
+            "items": [dict(r) for r in rows],
+        }
 
     def pr_detail(self, repo: str, number: int) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -655,7 +769,8 @@ class StateReader:
                 for r in self._fetchall(
                     conn,
                     "SELECT comment_id, created_at, processed_at, outcome "
-                    "FROM pr_comments WHERE repo=? AND pr_number=? ORDER BY created_at DESC",
+                    "FROM pr_comments WHERE repo=? AND pr_number=? "
+                    "ORDER BY created_at DESC, comment_id ASC LIMIT 100",
                     (repo, number),
                 )
             ]
@@ -676,56 +791,77 @@ class StateReader:
             "attempts": attempts,
         }
 
-    def repos_list(self, *, scope: str = "in", query: str = "") -> dict[str, Any]:
+    def repos_list(self, *, scope: str = "in", query: str = "", limit: int = 500) -> dict[str, Any]:
         now = time.time()
-        with self._connect() as conn:
-            repos = self._fetchall(
-                conn, "SELECT * FROM repos ORDER BY in_scope DESC, lower(owner), lower(name)"
+        limit = max(1, min(limit, 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope == "in":
+            clauses.append("r.in_scope = 1")
+        elif scope == "out":
+            clauses.append("r.in_scope = 0")
+        q = query.strip().casefold()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(r.owner || '/' || r.name) LIKE ? OR lower(coalesce(r.scope_reason,'')) LIKE ?)"
             )
-            deps_agg = {
-                r["repo"]: dict(r)
-                for r in self._fetchall(
-                    conn,
-                    "SELECT repo, COUNT(*) AS outdated_total, "
-                    "SUM(CASE WHEN bump_kind='major' THEN 1 ELSE 0 END) AS major, "
-                    "SUM(CASE WHEN bump_kind='minor' THEN 1 ELSE 0 END) AS minor, "
-                    "SUM(CASE WHEN bump_kind='patch' THEN 1 ELSE 0 END) AS patch "
-                    "FROM deps WHERE bump_kind IS NOT NULL GROUP BY repo",
-                )
-            }
-            pr_agg = {
-                r["repo"]: int(r["n"])
-                for r in self._fetchall(
-                    conn, "SELECT repo, COUNT(*) AS n FROM prs WHERE state='open' GROUP BY repo"
-                )
-            }
-            setups = {
-                r["repo"]: dict(r)
-                for r in self._fetchall(
-                    conn, "SELECT repo, status, verify_command, updated_at FROM repo_setup"
-                )
-            }
-            next_jobs = {}
-            for r in self._fetchall(
-                conn,
-                "SELECT repo, MIN(due) AS next_due, "
-                "MAX(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS is_running, "
-                "COUNT(*) AS job_count FROM service_jobs GROUP BY repo",
-            ):
-                next_jobs[r["repo"]] = dict(r)
+            params.extend([like, like])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
 
+        with self._connect() as conn:
+            scope_row = self._fetchone(
+                conn,
+                "SELECT "
+                "SUM(CASE WHEN in_scope=1 THEN 1 ELSE 0 END) AS in_n, "
+                "SUM(CASE WHEN in_scope=0 THEN 1 ELSE 0 END) AS out_n "
+                "FROM repos",
+            )
+            count_row = self._fetchone(conn, f"SELECT COUNT(*) AS n FROM repos r{where}", params)
+            rows = self._fetchall(
+                conn,
+                "SELECT r.*, "
+                "coalesce(d.outdated_total, 0) AS outdated_total, "
+                "coalesce(d.major, 0) AS major, "
+                "coalesce(d.minor, 0) AS minor, "
+                "coalesce(d.patch, 0) AS patch, "
+                "coalesce(p.open_prs, 0) AS open_prs, "
+                "s.status AS setup_status, s.verify_command AS verify_command "
+                "FROM repos r "
+                "LEFT JOIN ("
+                "  SELECT repo, COUNT(*) AS outdated_total, "
+                "  SUM(CASE WHEN bump_kind='major' THEN 1 ELSE 0 END) AS major, "
+                "  SUM(CASE WHEN bump_kind='minor' THEN 1 ELSE 0 END) AS minor, "
+                "  SUM(CASE WHEN bump_kind='patch' THEN 1 ELSE 0 END) AS patch "
+                "  FROM deps WHERE bump_kind IS NOT NULL GROUP BY repo"
+                ") d ON d.repo = (r.owner || '/' || r.name) "
+                "LEFT JOIN ("
+                "  SELECT repo, COUNT(*) AS open_prs FROM prs WHERE state='open' GROUP BY repo"
+                ") p ON p.repo = (r.owner || '/' || r.name) "
+                "LEFT JOIN repo_setup s ON s.repo = (r.owner || '/' || r.name)"
+                f"{where} "
+                "ORDER BY major DESC, outdated_total DESC, open_prs DESC, r.owner ASC, r.name ASC "
+                "LIMIT ?",
+                (*params, limit),
+            )
+            repo_names = [f"{r['owner']}/{r['name']}" for r in rows]
+            next_jobs: dict[str, dict[str, Any]] = {}
+            if repo_names:
+                placeholders = ",".join("?" for _ in repo_names)
+                for jr in self._fetchall(
+                    conn,
+                    "SELECT repo, MIN(due) AS next_due, "
+                    "MAX(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS is_running, "
+                    f"COUNT(*) AS job_count FROM service_jobs WHERE repo IN ({placeholders}) GROUP BY repo",
+                    repo_names,
+                ):
+                    next_jobs[jr["repo"]] = dict(jr)
+
+        in_count = int((scope_row["in_n"] or 0) if scope_row else 0)
+        out_count = int((scope_row["out_n"] or 0) if scope_row else 0)
         items = []
-        in_count = 0
-        out_count = 0
-        for row in repos:
+        for row in rows:
             full = f"{row['owner']}/{row['name']}"
-            in_scope = bool(row["in_scope"])
-            if in_scope:
-                in_count += 1
-            else:
-                out_count += 1
-            dep = deps_agg.get(full, {})
-            setup = setups.get(full)
             job = next_jobs.get(full, {})
             items.append(
                 {
@@ -736,37 +872,25 @@ class StateReader:
                     "is_fork": bool(row["is_fork"]),
                     "is_archived": bool(row["is_archived"]),
                     "pushed_at": row["pushed_at"] or "",
-                    "in_scope": in_scope,
+                    "in_scope": bool(row["in_scope"]),
                     "scope_reason": row["scope_reason"] or "",
                     "last_scan_at": row["last_scan_at"],
-                    "outdated_total": int(dep.get("outdated_total") or 0),
-                    "major": int(dep.get("major") or 0),
-                    "minor": int(dep.get("minor") or 0),
-                    "patch": int(dep.get("patch") or 0),
-                    "open_prs": pr_agg.get(full, 0),
-                    "setup_status": setup["status"] if setup else None,
-                    "verify_command": setup["verify_command"] if setup else None,
+                    "outdated_total": int(row["outdated_total"] or 0),
+                    "major": int(row["major"] or 0),
+                    "minor": int(row["minor"] or 0),
+                    "patch": int(row["patch"] or 0),
+                    "open_prs": int(row["open_prs"] or 0),
+                    "setup_status": row["setup_status"],
+                    "verify_command": row["verify_command"],
                     "next_due": job.get("next_due"),
                     "is_running": bool(job.get("is_running")),
                     "job_count": int(job.get("job_count") or 0),
                 }
             )
-
-        if scope == "in":
-            items = [r for r in items if r["in_scope"]]
-        elif scope == "out":
-            items = [r for r in items if not r["in_scope"]]
-
-        q = query.strip().casefold()
-        if q:
-            items = [
-                r for r in items if q in r["repo"].casefold() or q in r["scope_reason"].casefold()
-            ]
-        items.sort(key=lambda r: (-r["major"], -r["outdated_total"], -r["open_prs"], r["repo"]))
         return {
             "now": now,
             "counts": {"in": in_count, "out": out_count, "all": in_count + out_count},
-            "total": len(items),
+            "total": int((count_row["n"] or 0) if count_row else 0),
             "items": items,
         }
 
@@ -784,7 +908,7 @@ class StateReader:
                     conn,
                     "SELECT * FROM deps WHERE repo=? AND bump_kind IS NOT NULL "
                     "ORDER BY CASE bump_kind WHEN 'major' THEN 0 WHEN 'minor' THEN 1 ELSE 2 END, "
-                    "manifest, name",
+                    "manifest ASC, name ASC LIMIT 500",
                     (full,),
                 )
             ]
@@ -795,7 +919,7 @@ class StateReader:
                     conn,
                     "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
                     "FROM prs p WHERE p.repo=? ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
-                    "coalesce(p.updated_at, p.created_at) DESC LIMIT 30",
+                    "coalesce(p.updated_at, p.created_at) DESC, p.number ASC LIMIT 30",
                     (full,),
                 )
             ]
@@ -803,7 +927,7 @@ class StateReader:
                 _job_dict(r, now, tz)
                 for r in self._fetchall(
                     conn,
-                    _QUEUE_SQL + " WHERE repo = :repo ORDER BY due ASC, key ASC",
+                    _QUEUE_SQL + " WHERE repo = :repo ORDER BY due ASC, key ASC LIMIT 100",
                     {"now": now, "repo": full},
                 )
             ]
@@ -820,7 +944,7 @@ class StateReader:
                 for r in self._fetchall(
                     conn,
                     "SELECT id, ts, repo, level, message FROM events WHERE repo=? "
-                    "ORDER BY ts DESC LIMIT 40",
+                    "ORDER BY ts DESC, id DESC LIMIT 40",
                     (full,),
                 )
             ]
@@ -897,7 +1021,7 @@ class StateReader:
             rows = self._fetchall(
                 conn,
                 "SELECT dedupe_key, ts, repo, pr_number, kind, subject, ok "
-                "FROM notifications ORDER BY ts DESC LIMIT ?",
+                "FROM notifications ORDER BY ts DESC, dedupe_key ASC LIMIT ?",
                 (limit,),
             )
         return {"items": [dict(r) for r in rows]}
@@ -918,10 +1042,29 @@ class _SadocHTTPServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: _SadocHTTPServer
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Keep sadoc serve's stdout/stderr focused on dependency maintenance logs.
         return
+
+    def _host_allowed(self) -> bool:
+        host = _extract_host(self.headers.get("Host"))
+        bind = _extract_host(str(self.server.server_address[0]))
+        if not host:
+            return self.request_version != "HTTP/1.1" and bind in _LOOPBACK_HOSTS
+        if bind in ("0.0.0.0", "::"):
+            host_ok = host in _LOOPBACK_HOSTS or _is_ip_literal(host)
+        else:
+            host_ok = host in _LOOPBACK_HOSTS or host == bind
+        if not host_ok:
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            origin_host = _extract_host(urlparse(origin).netloc)
+            if origin_host and origin_host != host:
+                return False
+        return True
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -971,6 +1114,12 @@ class _Handler(BaseHTTPRequestHandler):
             since = 0
 
         sub = self.server.hub.subscribe()
+        if sub is None:
+            self._send_json(
+                {"error": "too many concurrent event streams"},
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
         self.close_connection = True
         try:
             self.send_response(HTTPStatus.OK)
@@ -997,7 +1146,7 @@ class _Handler(BaseHTTPRequestHandler):
                 event, payload = item
                 event_id = str(payload["seq"]) if event == "log" and "seq" in payload else None
                 self._write_sse(event, payload, event_id=event_id)
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
             self.server.hub.unsubscribe(sub)
@@ -1028,6 +1177,11 @@ class _Handler(BaseHTTPRequestHandler):
         return vals[0] if vals else default
 
     def _dispatch(self, *, head_only: bool = False) -> None:
+        if not self._host_allowed():
+            self._send_json(
+                {"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, head_only=head_only
+            )
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -1125,6 +1279,7 @@ class _Handler(BaseHTTPRequestHandler):
                 reader.repos_list(
                     scope=self._str_param(query, "scope", "in"),
                     query=self._str_param(query, "q"),
+                    limit=self._int_param(query, "limit", 500),
                 ),
                 head_only=head_only,
             )
