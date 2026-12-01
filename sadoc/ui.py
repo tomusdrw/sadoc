@@ -1,0 +1,1631 @@
+"""Built-in web UI and live observability API for ``sadoc serve``.
+
+Uses the Python standard library only. Serves a self-contained single-page
+dashboard backed by read-only SQLite queries and an in-memory Server-Sent
+Events (SSE) stream fed directly by the running service loop.
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import math
+import os
+import queue
+import socket
+import sqlite3
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from . import persona as persona_mod
+from . import planner, sanitize
+from .config import Config
+
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_WEB_DIR = _PACKAGE_DIR / "web"
+
+_STATIC_FILES: dict[str, tuple[Path, str]] = {
+    "/": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
+    "/index.html": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
+    "/assets/app.css": (_WEB_DIR / "app.css", "text/css; charset=utf-8"),
+    "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/assets/logo.png": (_PACKAGE_DIR / "logo.png", "image/png"),
+}
+
+_QUEUE_SQL = """
+WITH estimated AS (
+    SELECT j.*, t.served, coalesce(p.offset, 0) AS repo_priority,
+        coalesce(c.seconds, CASE j.kind WHEN 'update' THEN 900 ELSE 120 END)
+        AS estimate
+    FROM service_jobs j
+    LEFT JOIN service_costs c USING (repo, kind)
+    LEFT JOIN service_priorities p USING (repo)
+    LEFT JOIN service_turns t USING (repo, kind, priority)
+)
+SELECT *, priority + repo_priority + max(0, :now - max(due, coalesce(served, due))) / 1800.0
+    AS score
+FROM estimated
+"""
+
+_QUEUE_ORDER_SQL = """
+ORDER BY
+    CASE WHEN claimed IS NOT NULL THEN 0 WHEN due <= :now THEN 1 ELSE 2 END ASC,
+    CASE WHEN due <= :now THEN -score ELSE due END ASC,
+    key ASC
+"""
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+UI_TOKEN_ENV = "SADOC_UI_TOKEN"
+UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
+_AUTH_COOKIE = "sadoc_ui_token"
+_MAX_AUTH_BODY = 4096
+_AUTH_RATE_WINDOW = 60.0
+_AUTH_RATE_LIMIT = 5
+_AUTH_RATE_MAX_CLIENTS = 1024
+
+
+def _parse_trusted_proxies(
+    raw: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _ip_in_networks(
+    ip_str: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> bool:
+    if not nets:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
+
+
+def _session_cookie_value(token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"sadoc-ui-session", "sha256").hexdigest()
+
+
+def _token_matches(candidate: str, expected: str) -> bool:
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def is_loopback_host(host: str) -> bool:
+    return _extract_host(host) in _LOOPBACK_HOSTS
+
+
+def _extract_host(raw: str | None) -> str:
+    if not raw:
+        return ""
+    host = raw.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end].lower() if end != -1 else host.lower()
+    if host.count(":") == 1:
+        return host.split(":", 1)[0].lower()
+    return host.lower()
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_json(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _priority_label(kind: str, priority: int, payload: dict[str, Any]) -> str:
+    if kind == "monitor":
+        return "monitor"
+    if kind == "scan":
+        return "scan"
+    if priority >= 90:
+        return "security"
+    if payload.get("toolchain"):
+        return "toolchain"
+    if priority >= 40:
+        return "major"
+    return "routine"
+
+
+def _job_dict(row: Mapping[str, Any], now: float, tz) -> dict[str, Any]:
+    payload = _parse_json(row["payload"], {})
+    if not isinstance(payload, dict):
+        payload = {}
+    due = _safe_float(row["due"])
+    claimed = row["claimed"]
+    attempts = int(row["attempts"] or 0)
+    reason = str(row["reason"] or "")
+    overdue = max(0.0, now - due)
+    if claimed is not None:
+        status = "running"
+    elif "overlapping" in reason.lower():
+        status = "blocked"
+    elif attempts > 0 and due > now:
+        status = "retrying"
+    elif due <= now:
+        status = "overdue" if overdue >= 60 else "ready"
+    else:
+        status = "scheduled"
+    try:
+        due_iso = datetime.fromtimestamp(due, tz).isoformat()
+    except (OSError, OverflowError, ValueError):
+        due_iso = ""
+    return {
+        "key": row["key"],
+        "kind": row["kind"],
+        "repo": row["repo"],
+        "priority": int(row["priority"]),
+        "repo_priority": int(row["repo_priority"] or 0),
+        "priority_label": _priority_label(row["kind"], int(row["priority"]), payload),
+        "score": round(_safe_float(row["score"]), 2),
+        "due": due,
+        "due_iso": due_iso,
+        "overdue_seconds": round(overdue, 1),
+        "claimed": _safe_float(claimed) if claimed is not None else None,
+        "elapsed_seconds": round(max(0.0, now - _safe_float(claimed)), 1)
+        if claimed is not None
+        else None,
+        "estimate": round(_safe_float(row["estimate"]), 1),
+        "attempts": attempts,
+        "interval": round(_safe_float(row["interval"]), 1),
+        "reason": reason,
+        "status": status,
+        "payload": payload,
+    }
+
+
+class ActivityHub:
+    """Thread-safe in-memory state and SSE fan-out for a running ``sadoc serve``."""
+
+    def __init__(self, *, max_logs: int = 600, max_subscribers: int = 32):
+        self._lock = threading.Lock()
+        self._started_at = time.time()
+        self._phase = "starting"
+        self._active_job: dict[str, Any] | None = None
+        self._last_job: dict[str, Any] | None = None
+        self._last_refresh_at: float | None = None
+        self._next_refresh_at: float | None = None
+        self._last_error: str | None = None
+        self._logs: deque[dict[str, Any]] = deque(maxlen=max_logs)
+        self._max_subscribers = max(1, max_subscribers)
+        self._seq = 0
+        self._closed = False
+        self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
+
+    def _broadcast_locked(self, event: str, payload: dict[str, Any]) -> None:
+        item = (event, payload)
+        for sub in list(self._subscribers):
+            try:
+                sub.put_nowait(item)
+            except queue.Full:
+                try:
+                    sub.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    sub.put_nowait(item)
+                except queue.Full:
+                    pass
+
+    def _snapshot_locked(self, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        active = None
+        if self._active_job is not None:
+            active = dict(self._active_job)
+            active["elapsed_seconds"] = round(max(0.0, ts - active["started_at"]), 1)
+        return {
+            "phase": self._phase,
+            "started_at": self._started_at,
+            "uptime_seconds": round(max(0.0, ts - self._started_at), 1),
+            "active_job": active,
+            "last_job": dict(self._last_job) if self._last_job else None,
+            "last_refresh_at": self._last_refresh_at,
+            "next_refresh_at": self._next_refresh_at,
+            "last_error": self._last_error,
+            "seq": self._seq,
+            "server_time": ts,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def set_phase(self, phase: str, *, last_error: str | None = None) -> None:
+        with self._lock:
+            next_error = (
+                last_error[:500]
+                if last_error is not None
+                else (
+                    None
+                    if phase in ("working", "idle", "sleeping", "refreshing")
+                    else self._last_error
+                )
+            )
+            clear_active = phase != "working" and self._active_job is not None
+            changed = self._phase != phase or self._last_error != next_error or clear_active
+            self._phase = phase
+            self._last_error = next_error
+            if clear_active:
+                self._active_job = None
+            if changed:
+                self._broadcast_locked("state", self._snapshot_locked())
+
+    def record_refresh(self, completed_at: float, next_at: float) -> None:
+        with self._lock:
+            self._last_refresh_at = completed_at
+            self._next_refresh_at = next_at
+            self._broadcast_locked("state", self._snapshot_locked())
+
+    def job_started(self, job: Mapping[str, Any]) -> None:
+        now = time.time()
+        data = dict(job)
+        payload = _parse_json(data.get("payload"), {})
+        if not isinstance(payload, dict):
+            payload = {}
+        with self._lock:
+            self._phase = "working"
+            self._last_error = None
+            self._active_job = {
+                "key": data["key"],
+                "kind": data["kind"],
+                "repo": data["repo"],
+                "priority": int(data["priority"]),
+                "priority_label": _priority_label(data["kind"], int(data["priority"]), payload),
+                "estimate": round(_safe_float(data.get("estimate")), 1),
+                "reason": str(data.get("reason") or ""),
+                "attempts": int(data.get("attempts") or 0),
+                "payload": payload,
+                "started_at": now,
+                "step": f"Starting {data['kind']} for {data['repo']}",
+            }
+            self._broadcast_locked("state", self._snapshot_locked(now))
+
+    def job_finished(
+        self,
+        job: Mapping[str, Any],
+        *,
+        status: str,
+        duration: float,
+        error: str = "",
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self._last_job = {
+                "key": job["key"],
+                "kind": job["kind"],
+                "repo": job["repo"],
+                "status": status,
+                "duration_seconds": round(max(0.0, duration), 2),
+                "finished_at": now,
+                "error": error[:500] if error else "",
+            }
+            self._active_job = None
+            self._phase = "idle"
+            if error:
+                self._last_error = error[:500]
+            self._broadcast_locked("state", self._snapshot_locked(now))
+
+    def record_log(
+        self,
+        message: str,
+        *,
+        repo: str | None = None,
+        level: str = "info",
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        clean = sanitize.strip_terminal_sequences(str(message))
+        with self._lock:
+            self._seq += 1
+            active_key = self._active_job["key"] if self._active_job else None
+            effective_repo = repo or (self._active_job["repo"] if self._active_job else None)
+            entry = {
+                "seq": self._seq,
+                "ts": now,
+                "level": level or "info",
+                "repo": effective_repo,
+                "job_key": active_key,
+                "message": clean,
+            }
+            self._logs.append(entry)
+            if self._active_job is not None and clean.strip():
+                first_line = clean.strip().splitlines()[0][:200]
+                self._active_job["step"] = first_line
+            self._broadcast_locked("log", entry)
+            return entry
+
+    def recent_logs(self, *, since: int = 0, limit: int = 300) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 600))
+        with self._lock:
+            items = [entry for entry in self._logs if entry["seq"] > since]
+            return items[-limit:]
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None] | None:
+        sub: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=256)
+        with self._lock:
+            if self._closed:
+                sub.put_nowait(None)
+                return sub
+            if len(self._subscribers) >= self._max_subscribers:
+                return None
+            self._subscribers.add(sub)
+        return sub
+
+    def unsubscribe(self, sub: queue.Queue[tuple[str, dict[str, Any]] | None]) -> None:
+        with self._lock:
+            self._subscribers.discard(sub)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._phase = "stopping"
+            for sub in list(self._subscribers):
+                try:
+                    sub.put_nowait(None)
+                except queue.Full:
+                    try:
+                        sub.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        sub.put_nowait(None)
+                    except queue.Full:
+                        pass
+            self._subscribers.clear()
+
+
+class StateReader:
+    """Read-only SQLite projections backing the dashboard API."""
+
+    def __init__(self, db_path: Path, cfg: Config, hub: ActivityHub):
+        self.db_path = Path(db_path)
+        self.cfg = cfg
+        self.hub = hub
+        self._persona = persona_mod.load(cfg.persona)
+
+    @contextmanager
+    def _connect(self):
+        if not self.db_path.exists():
+            yield None
+            return
+        conn = sqlite3.connect(str(self.db_path), timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            yield conn
+        finally:
+            conn.close()
+
+    def _fetchall(
+        self, conn: sqlite3.Connection | None, sql: str, params: Any = ()
+    ) -> list[sqlite3.Row]:
+        if conn is None:
+            return []
+        try:
+            return list(conn.execute(sql, params))
+        except sqlite3.OperationalError:
+            return []
+
+    def _fetchone(
+        self, conn: sqlite3.Connection | None, sql: str, params: Any = ()
+    ) -> sqlite3.Row | None:
+        if conn is None:
+            return None
+        try:
+            return conn.execute(sql, params).fetchone()
+        except sqlite3.OperationalError:
+            return None
+
+    def _service_meta(self, now: float) -> dict[str, Any]:
+        svc = self.cfg.service
+        window_str = (
+            f"{svc.start.strftime('%H:%M')}-{svc.end.strftime('%H:%M')}"
+            if svc.start is not None and svc.end is not None
+            else "24/7"
+        )
+        remaining = planner.remaining_window(self.cfg, now)
+        models = {}
+        for task in ("base", "bump", "migrate", "fixci", "review", "planner", "prepare"):
+            spec = self.cfg.model_for(task)
+            models[task] = {
+                "model": spec.model,
+                "provider": spec.provider,
+                "reasoning": spec.reasoning,
+            }
+        snap = self.hub.snapshot()
+        return {
+            **snap,
+            "window": window_str,
+            "timezone": str(svc.timezone),
+            "window_open": remaining > 0,
+            "window_remaining_seconds": round(remaining, 1) if math.isfinite(remaining) else None,
+            "dry_run": self.cfg.dry_run,
+            "persona_name": self._persona.name,
+            "persona_tagline": self._persona.tagline,
+            "auto_merge_tiers": list(self.cfg.auto_merge_tiers),
+            "tier_b_major": self.cfg.tier_b_major,
+            "tier_c_security": self.cfg.tier_c_security,
+            "models": models,
+        }
+
+    def overview(self) -> dict[str, Any]:
+        now = time.time()
+        tz = self.cfg.service.timezone
+        day = datetime.fromtimestamp(now, tz).date().isoformat()
+        since_24h = now - 86400
+
+        with self._connect() as conn:
+            budget_row = self._fetchone(
+                conn, "SELECT submissions FROM service_budget WHERE day=?", (day,)
+            )
+            used = int(budget_row["submissions"]) if budget_row else 0
+            limit = int(self.cfg.max_prs_per_night)
+
+            repo_row = self._fetchone(
+                conn,
+                "SELECT "
+                "SUM(CASE WHEN in_scope=1 THEN 1 ELSE 0 END) AS in_scope, "
+                "SUM(CASE WHEN in_scope=0 THEN 1 ELSE 0 END) AS excluded "
+                "FROM repos",
+            )
+            dep_row = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN bump_kind='major' THEN 1 ELSE 0 END) AS major, "
+                "SUM(CASE WHEN bump_kind='minor' THEN 1 ELSE 0 END) AS minor, "
+                "SUM(CASE WHEN bump_kind='patch' THEN 1 ELSE 0 END) AS patch "
+                "FROM deps WHERE bump_kind IS NOT NULL",
+            )
+            pr_row = self._fetchone(
+                conn,
+                "SELECT "
+                "SUM(CASE WHEN state='open' THEN 1 ELSE 0 END) AS open_n, "
+                "SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) AS merged_n, "
+                "SUM(CASE WHEN auto_merged=1 THEN 1 ELSE 0 END) AS auto_merged_n, "
+                "SUM(CASE WHEN state='closed' THEN 1 ELSE 0 END) AS closed_n "
+                "FROM prs",
+            )
+            pr_ci_row = self._fetchone(
+                conn,
+                "SELECT "
+                "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('success','pass','green') THEN 1 ELSE 0 END) AS green, "
+                "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('failure','fail','error','red') THEN 1 ELSE 0 END) AS red, "
+                "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('pending','running','queued','') THEN 1 ELSE 0 END) AS pending "
+                "FROM prs WHERE state='open'",
+            )
+            att_row = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN status='pr_opened' THEN 1 ELSE 0 END) AS pr_opened, "
+                "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed, "
+                "SUM(CASE WHEN status='skipped' THEN 1 ELSE 0 END) AS skipped, "
+                "SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running "
+                "FROM attempts WHERE started_at >= ?",
+                (since_24h,),
+            )
+
+            queue_agg = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS running, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%' THEN 1 ELSE 0 END) AS blocked, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts > 0 AND due > :now THEN 1 ELSE 0 END) AS retrying, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+                "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n, "
+                "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
+                "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
+                "MIN(CASE WHEN claimed IS NULL THEN due END) AS next_due "
+                "FROM service_jobs",
+                {"now": now},
+            )
+            next_rows = self._fetchall(
+                conn, _QUEUE_SQL + _QUEUE_ORDER_SQL + " LIMIT 8", {"now": now}
+            )
+            next_jobs = [_job_dict(row, now, tz) for row in next_rows]
+            running_row = self._fetchone(
+                conn,
+                _QUEUE_SQL + " WHERE claimed IS NOT NULL ORDER BY claimed ASC, key ASC LIMIT 1",
+                {"now": now},
+            )
+            by_kind = {
+                "scan": int((queue_agg["scan_n"] or 0) if queue_agg else 0),
+                "update": int((queue_agg["update_n"] or 0) if queue_agg else 0),
+                "monitor": int((queue_agg["monitor_n"] or 0) if queue_agg else 0),
+            }
+
+            recent_attempts = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
+                    "FROM attempts ORDER BY id DESC LIMIT 12",
+                )
+            ]
+            open_prs = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
+                    "FROM prs p WHERE p.state='open' "
+                    "ORDER BY coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC LIMIT 10",
+                )
+            ]
+
+        service_meta = self._service_meta(now)
+        # If the DB shows a claimed job while in-memory hub doesn't (e.g. cold check), reflect it.
+        active_job = service_meta["active_job"]
+        if active_job is None and running_row is not None:
+            active_job = _job_dict(running_row, now, tz)
+
+        next_due = (
+            _safe_float(queue_agg["next_due"])
+            if queue_agg and queue_agg["next_due"] is not None
+            else None
+        )
+
+        return {
+            "service": service_meta,
+            "active_job": active_job,
+            "next_due_at": next_due,
+            "budget": {
+                "day": day,
+                "used": used,
+                "limit": limit,
+                "remaining": max(0, limit - used),
+            },
+            "counts": {
+                "repos_in_scope": int((repo_row["in_scope"] or 0) if repo_row else 0),
+                "repos_excluded": int((repo_row["excluded"] or 0) if repo_row else 0),
+                "outdated_total": int((dep_row["total"] or 0) if dep_row else 0),
+                "outdated_major": int((dep_row["major"] or 0) if dep_row else 0),
+                "outdated_minor": int((dep_row["minor"] or 0) if dep_row else 0),
+                "outdated_patch": int((dep_row["patch"] or 0) if dep_row else 0),
+                "prs_open": int((pr_row["open_n"] or 0) if pr_row else 0),
+                "prs_merged": int((pr_row["merged_n"] or 0) if pr_row else 0),
+                "prs_auto_merged": int((pr_row["auto_merged_n"] or 0) if pr_row else 0),
+                "prs_closed": int((pr_row["closed_n"] or 0) if pr_row else 0),
+                "prs_ci_green": int((pr_ci_row["green"] or 0) if pr_ci_row else 0),
+                "prs_ci_red": int((pr_ci_row["red"] or 0) if pr_ci_row else 0),
+                "prs_ci_pending": int((pr_ci_row["pending"] or 0) if pr_ci_row else 0),
+                "queue_total": int((queue_agg["total"] or 0) if queue_agg else 0),
+                "queue_running": int((queue_agg["running"] or 0) if queue_agg else 0),
+                "queue_overdue": int((queue_agg["overdue"] or 0) if queue_agg else 0),
+                "queue_ready": int((queue_agg["ready"] or 0) if queue_agg else 0),
+                "queue_scheduled": int((queue_agg["scheduled"] or 0) if queue_agg else 0),
+                "queue_blocked": int((queue_agg["blocked"] or 0) if queue_agg else 0),
+                "queue_retrying": int((queue_agg["retrying"] or 0) if queue_agg else 0),
+                "queue_by_kind": by_kind,
+                "attempts_24h": {
+                    "total": int((att_row["total"] or 0) if att_row else 0),
+                    "pr_opened": int((att_row["pr_opened"] or 0) if att_row else 0),
+                    "failed": int((att_row["failed"] or 0) if att_row else 0),
+                    "skipped": int((att_row["skipped"] or 0) if att_row else 0),
+                    "running": int((att_row["running"] or 0) if att_row else 0),
+                },
+            },
+            "next_jobs": next_jobs,
+            "recent_attempts": recent_attempts,
+            "open_prs": open_prs,
+        }
+
+    def queue_list(
+        self,
+        *,
+        kind: str = "",
+        status: str = "",
+        query: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        now = time.time()
+        tz = self.cfg.service.timezone
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+        clauses: list[str] = []
+        params: dict[str, Any] = {"now": now, "limit": limit, "offset": offset}
+        if kind and kind != "all":
+            clauses.append("kind = :kind")
+            params["kind"] = kind
+        if status and status != "all":
+            if status == "running":
+                clauses.append("claimed IS NOT NULL")
+            elif status == "blocked":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%'"
+                )
+            elif status == "retrying":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND attempts > 0 AND due > :now"
+                )
+            elif status == "overdue":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND due <= :now AND (:now - due) >= 60"
+                )
+            elif status == "ready":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND due <= :now"
+                )
+            elif status == "scheduled":
+                clauses.append(
+                    "claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' "
+                    "AND attempts = 0 AND due > :now"
+                )
+        q = query.strip().casefold()
+        if q:
+            clauses.append(
+                "(lower(repo) LIKE :q OR lower(reason) LIKE :q OR lower(key) LIKE :q "
+                "OR lower(CASE WHEN kind='monitor' THEN 'monitor' WHEN kind='scan' THEN 'scan' "
+                "WHEN priority >= 90 THEN 'security' "
+                "WHEN payload LIKE '%\"toolchain\": \"%\"%' THEN 'toolchain' "
+                "WHEN priority >= 40 THEN 'major' ELSE 'routine' END) LIKE :q)"
+            )
+            params["q"] = f"%{q}%"
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            agg = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS running, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%' THEN 1 ELSE 0 END) AS blocked, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts > 0 AND due > :now THEN 1 ELSE 0 END) AS retrying, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
+                "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+                "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
+                "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
+                "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n "
+                "FROM service_jobs",
+                {"now": now},
+            )
+            count_row = self._fetchone(
+                conn, f"SELECT COUNT(*) AS n FROM service_jobs{where}", params
+            )
+            rows = self._fetchall(
+                conn,
+                _QUEUE_SQL + where + _QUEUE_ORDER_SQL + " LIMIT :limit OFFSET :offset",
+                params,
+            )
+
+        summary = {
+            "total": int((agg["total"] or 0) if agg else 0),
+            "running": int((agg["running"] or 0) if agg else 0),
+            "overdue": int((agg["overdue"] or 0) if agg else 0),
+            "ready": int((agg["ready"] or 0) if agg else 0),
+            "scheduled": int((agg["scheduled"] or 0) if agg else 0),
+            "blocked": int((agg["blocked"] or 0) if agg else 0),
+            "retrying": int((agg["retrying"] or 0) if agg else 0),
+            "by_kind": {
+                "update": int((agg["update_n"] or 0) if agg else 0),
+                "monitor": int((agg["monitor_n"] or 0) if agg else 0),
+                "scan": int((agg["scan_n"] or 0) if agg else 0),
+            },
+        }
+        return {
+            "now": now,
+            "timezone": str(tz),
+            "summary": summary,
+            "total": int((count_row["n"] or 0) if count_row else 0),
+            "items": [_job_dict(r, now, tz) for r in rows],
+        }
+
+    def prs_list(self, *, state: str = "open", query: str = "", limit: int = 100) -> dict[str, Any]:
+        limit = max(1, min(limit, 300))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state and state != "all":
+            clauses.append("p.state = ?")
+            params.append(state)
+        q = query.strip().casefold()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(coalesce(p.repo,'')) LIKE ? OR lower(coalesce(p.title,'')) LIKE ? "
+                "OR lower(coalesce(p.branch,'')) LIKE ? OR CAST(p.number AS TEXT) = ?)"
+            )
+            params.extend([like, like, like, q])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            state_rows = self._fetchall(conn, "SELECT state, COUNT(*) AS n FROM prs GROUP BY state")
+            count_row = self._fetchone(conn, f"SELECT COUNT(*) AS n FROM prs p{where}", params)
+            rows = self._fetchall(
+                conn,
+                "SELECT p.*, "
+                "EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details, "
+                "(SELECT COUNT(*) FROM pr_comments c WHERE c.repo=p.repo AND c.pr_number=p.number) AS comments_count "
+                f"FROM prs p{where} "
+                "ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
+                "coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC "
+                "LIMIT ?",
+                (*params, limit),
+            )
+
+        by_state = {r["state"]: int(r["n"] or 0) for r in state_rows}
+        counts = {
+            "all": sum(by_state.values()),
+            "open": by_state.get("open", 0),
+            "merged": by_state.get("merged", 0),
+            "closed": by_state.get("closed", 0),
+        }
+        return {
+            "counts": counts,
+            "total": int((count_row["n"] or 0) if count_row else 0),
+            "items": [dict(r) for r in rows],
+        }
+
+    def pr_detail(self, repo: str, number: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            pr = self._fetchone(conn, "SELECT * FROM prs WHERE repo=? AND number=?", (repo, number))
+            if pr is None:
+                return None
+            details_row = self._fetchone(
+                conn,
+                "SELECT repo, number, ref_id, tier, model, branch, updates, agent_notes, "
+                "verify_output, transcript, created_at FROM pr_details WHERE repo=? AND number=?",
+                (repo, number),
+            )
+            details = None
+            if details_row is not None:
+                details = dict(details_row)
+                details["updates"] = _parse_json(details.get("updates"), [])
+            comments = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT comment_id, created_at, processed_at, outcome "
+                    "FROM pr_comments WHERE repo=? AND pr_number=? "
+                    "ORDER BY created_at DESC, comment_id ASC LIMIT 100",
+                    (repo, number),
+                )
+            ]
+            attempts = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
+                    "FROM attempts WHERE repo=? AND (pr_number=? OR pr_number IS NULL) "
+                    "ORDER BY id DESC LIMIT 15",
+                    (repo, number),
+                )
+            ]
+        return {
+            "pr": dict(pr),
+            "details": details,
+            "comments": comments,
+            "attempts": attempts,
+        }
+
+    def repos_list(self, *, scope: str = "in", query: str = "", limit: int = 500) -> dict[str, Any]:
+        now = time.time()
+        limit = max(1, min(limit, 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope == "in":
+            clauses.append("r.in_scope = 1")
+        elif scope == "out":
+            clauses.append("r.in_scope = 0")
+        q = query.strip().casefold()
+        if q:
+            like = f"%{q}%"
+            clauses.append(
+                "(lower(r.owner || '/' || r.name) LIKE ? OR lower(coalesce(r.scope_reason,'')) LIKE ?)"
+            )
+            params.extend([like, like])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            scope_row = self._fetchone(
+                conn,
+                "SELECT "
+                "SUM(CASE WHEN in_scope=1 THEN 1 ELSE 0 END) AS in_n, "
+                "SUM(CASE WHEN in_scope=0 THEN 1 ELSE 0 END) AS out_n "
+                "FROM repos",
+            )
+            count_row = self._fetchone(conn, f"SELECT COUNT(*) AS n FROM repos r{where}", params)
+            rows = self._fetchall(
+                conn,
+                "SELECT r.*, "
+                "coalesce(d.outdated_total, 0) AS outdated_total, "
+                "coalesce(d.major, 0) AS major, "
+                "coalesce(d.minor, 0) AS minor, "
+                "coalesce(d.patch, 0) AS patch, "
+                "coalesce(p.open_prs, 0) AS open_prs, "
+                "s.status AS setup_status, s.verify_command AS verify_command "
+                "FROM repos r "
+                "LEFT JOIN ("
+                "  SELECT repo, COUNT(*) AS outdated_total, "
+                "  SUM(CASE WHEN bump_kind='major' THEN 1 ELSE 0 END) AS major, "
+                "  SUM(CASE WHEN bump_kind='minor' THEN 1 ELSE 0 END) AS minor, "
+                "  SUM(CASE WHEN bump_kind='patch' THEN 1 ELSE 0 END) AS patch "
+                "  FROM deps WHERE bump_kind IS NOT NULL GROUP BY repo"
+                ") d ON d.repo = (r.owner || '/' || r.name) "
+                "LEFT JOIN ("
+                "  SELECT repo, COUNT(*) AS open_prs FROM prs WHERE state='open' GROUP BY repo"
+                ") p ON p.repo = (r.owner || '/' || r.name) "
+                "LEFT JOIN repo_setup s ON s.repo = (r.owner || '/' || r.name)"
+                f"{where} "
+                "ORDER BY major DESC, outdated_total DESC, open_prs DESC, r.owner ASC, r.name ASC "
+                "LIMIT ?",
+                (*params, limit),
+            )
+            repo_names = [f"{r['owner']}/{r['name']}" for r in rows]
+            next_jobs: dict[str, dict[str, Any]] = {}
+            if repo_names:
+                placeholders = ",".join("?" for _ in repo_names)
+                for jr in self._fetchall(
+                    conn,
+                    "SELECT repo, MIN(due) AS next_due, "
+                    "MAX(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS is_running, "
+                    f"COUNT(*) AS job_count FROM service_jobs WHERE repo IN ({placeholders}) GROUP BY repo",
+                    repo_names,
+                ):
+                    next_jobs[jr["repo"]] = dict(jr)
+
+        in_count = int((scope_row["in_n"] or 0) if scope_row else 0)
+        out_count = int((scope_row["out_n"] or 0) if scope_row else 0)
+        items = []
+        for row in rows:
+            full = f"{row['owner']}/{row['name']}"
+            job = next_jobs.get(full, {})
+            items.append(
+                {
+                    "repo": full,
+                    "owner": row["owner"],
+                    "name": row["name"],
+                    "default_branch": row["default_branch"] or "",
+                    "is_fork": bool(row["is_fork"]),
+                    "is_archived": bool(row["is_archived"]),
+                    "pushed_at": row["pushed_at"] or "",
+                    "in_scope": bool(row["in_scope"]),
+                    "scope_reason": row["scope_reason"] or "",
+                    "last_scan_at": row["last_scan_at"],
+                    "outdated_total": int(row["outdated_total"] or 0),
+                    "major": int(row["major"] or 0),
+                    "minor": int(row["minor"] or 0),
+                    "patch": int(row["patch"] or 0),
+                    "open_prs": int(row["open_prs"] or 0),
+                    "setup_status": row["setup_status"],
+                    "verify_command": row["verify_command"],
+                    "next_due": job.get("next_due"),
+                    "is_running": bool(job.get("is_running")),
+                    "job_count": int(job.get("job_count") or 0),
+                }
+            )
+        return {
+            "now": now,
+            "counts": {"in": in_count, "out": out_count, "all": in_count + out_count},
+            "total": int((count_row["n"] or 0) if count_row else 0),
+            "items": items,
+        }
+
+    def repo_detail(self, owner: str, name: str) -> dict[str, Any] | None:
+        full = f"{owner}/{name}"
+        now = time.time()
+        tz = self.cfg.service.timezone
+        with self._connect() as conn:
+            repo = self._fetchone(
+                conn, "SELECT * FROM repos WHERE owner=? AND name=?", (owner, name)
+            )
+            deps = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT * FROM deps WHERE repo=? AND bump_kind IS NOT NULL "
+                    "ORDER BY CASE bump_kind WHEN 'major' THEN 0 WHEN 'minor' THEN 1 ELSE 2 END, "
+                    "manifest ASC, name ASC LIMIT 500",
+                    (full,),
+                )
+            ]
+            setup_row = self._fetchone(conn, "SELECT * FROM repo_setup WHERE repo=?", (full,))
+            prs = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
+                    "FROM prs p WHERE p.repo=? ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
+                    "coalesce(p.updated_at, p.created_at) DESC, p.number ASC LIMIT 30",
+                    (full,),
+                )
+            ]
+            jobs = [
+                _job_dict(r, now, tz)
+                for r in self._fetchall(
+                    conn,
+                    _QUEUE_SQL + " WHERE repo = :repo ORDER BY due ASC, key ASC LIMIT 100",
+                    {"now": now, "repo": full},
+                )
+            ]
+            attempts = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT * FROM attempts WHERE repo=? ORDER BY id DESC LIMIT 25",
+                    (full,),
+                )
+            ]
+            events = [
+                dict(r)
+                for r in self._fetchall(
+                    conn,
+                    "SELECT id, ts, repo, level, message FROM events WHERE repo=? "
+                    "ORDER BY ts DESC, id DESC LIMIT 40",
+                    (full,),
+                )
+            ]
+        if repo is None and not deps and not prs and not jobs and not attempts:
+            return None
+        repo_dict = (
+            dict(repo)
+            if repo is not None
+            else {
+                "owner": owner,
+                "name": name,
+                "default_branch": "",
+                "in_scope": 0,
+                "scope_reason": "",
+                "pushed_at": "",
+                "last_scan_at": None,
+            }
+        )
+        repo_dict["repo"] = full
+        return {
+            "repo": repo_dict,
+            "deps": deps,
+            "setup": dict(setup_row) if setup_row is not None else None,
+            "prs": prs,
+            "jobs": jobs,
+            "attempts": attempts,
+            "events": events,
+        }
+
+    def attempts_list(
+        self, *, status: str = "", repo: str = "", limit: int = 100, days: int = 30
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 300))
+        days = max(1, min(days, 365))
+        clauses = ["started_at >= ?"]
+        params: list[Any] = [time.time() - days * 86400]
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        if repo.strip():
+            clauses.append("lower(coalesce(repo,'')) LIKE ?")
+            params.append(f"%{repo.strip().casefold()}%")
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self._connect() as conn:
+            rows = self._fetchall(
+                conn,
+                f"SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
+                f"FROM attempts {where} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
+            )
+        return {"items": [dict(r) for r in rows]}
+
+    def events_list(
+        self, *, level: str = "", repo: str = "", limit: int = 150, days: int = 30
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 400))
+        days = max(1, min(days, 365))
+        clauses = ["ts >= ?"]
+        params: list[Any] = [time.time() - days * 86400]
+        if level and level != "all":
+            clauses.append("lower(coalesce(level,'info')) = ?")
+            params.append(level.casefold())
+        if repo.strip():
+            clauses.append("lower(coalesce(repo,'')) LIKE ?")
+            params.append(f"%{repo.strip().casefold()}%")
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self._connect() as conn:
+            rows = self._fetchall(
+                conn,
+                f"SELECT id, ts, repo, level, message FROM events {where} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
+            )
+        return {"items": [dict(r) for r in rows]}
+
+    def notifications_list(self, *, limit: int = 100) -> dict[str, Any]:
+        limit = max(1, min(limit, 300))
+        with self._connect() as conn:
+            rows = self._fetchall(
+                conn,
+                "SELECT dedupe_key, ts, repo, pr_number, kind, subject, ok "
+                "FROM notifications ORDER BY ts DESC, dedupe_key ASC LIMIT ?",
+                (limit,),
+            )
+        return {"items": [dict(r) for r in rows]}
+
+
+class _SadocHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        reader: StateReader,
+        hub: ActivityHub,
+        *,
+        auth_token: str | None = None,
+        trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+    ):
+        if ":" in server_address[0]:
+            self.address_family = socket.AF_INET6
+        self.reader = reader
+        self.hub = hub
+        self.auth_token = auth_token or ""
+        self.trusted_proxies = trusted_proxies
+        self._auth_lock = threading.Lock()
+        self._auth_failures: dict[str, deque[float]] = {}
+        super().__init__(server_address, _Handler)
+
+    def auth_rate_limited(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - _AUTH_RATE_WINDOW
+        with self._auth_lock:
+            hits = self._auth_failures.get(client_ip)
+            if not hits:
+                return False
+            while hits and hits[0] < cutoff:
+                hits.popleft()
+            if not hits:
+                self._auth_failures.pop(client_ip, None)
+                return False
+            return len(hits) >= _AUTH_RATE_LIMIT
+
+    def record_auth_failure(self, client_ip: str) -> None:
+        now = time.monotonic()
+        cutoff = now - _AUTH_RATE_WINDOW
+        with self._auth_lock:
+            if (
+                client_ip not in self._auth_failures
+                and len(self._auth_failures) >= _AUTH_RATE_MAX_CLIENTS
+            ):
+                oldest = next(iter(self._auth_failures))
+                self._auth_failures.pop(oldest, None)
+            hits = self._auth_failures.setdefault(client_ip, deque())
+            while hits and hits[0] < cutoff:
+                hits.popleft()
+            hits.append(now)
+
+    def clear_auth_failures(self, client_ip: str) -> None:
+        with self._auth_lock:
+            self._auth_failures.pop(client_ip, None)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _SadocHTTPServer
+    timeout = 30
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Keep sadoc serve's stdout/stderr focused on dependency maintenance logs.
+        return
+
+    def _host_allowed(self) -> bool:
+        host = _extract_host(self.headers.get("Host"))
+        bind = _extract_host(str(self.server.server_address[0]))
+        if not host:
+            return self.request_version != "HTTP/1.1" and bind in _LOOPBACK_HOSTS
+        if bind in ("0.0.0.0", "::"):
+            host_ok = host in _LOOPBACK_HOSTS or _is_ip_literal(host)
+        else:
+            host_ok = host in _LOOPBACK_HOSTS or host == bind
+        if not host_ok:
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            origin_host = _extract_host(urlparse(origin).netloc)
+            if origin_host and origin_host != host:
+                return False
+        return True
+
+    def _authorized(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer ") and _token_matches(auth[7:].strip(), expected):
+            return True
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:  # noqa: BLE001
+                return False
+            morsel = jar.get(_AUTH_COOKIE)
+            if morsel is not None and _token_matches(morsel.value, _session_cookie_value(expected)):
+                return True
+        return False
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'",
+        )
+
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        *,
+        status: int = HTTPStatus.OK,
+        cache_control: str = "no-store",
+        head_only: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self._send_security_headers()
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _send_json(
+        self, data: Any, *, status: int = HTTPStatus.OK, head_only: bool = False
+    ) -> None:
+        body = json.dumps(data, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        self._send_bytes(
+            body,
+            "application/json; charset=utf-8",
+            status=status,
+            cache_control="no-store",
+            head_only=head_only,
+        )
+
+    def _handle_sse(self, query: dict[str, list[str]]) -> None:
+        since_raw = (query.get("since") or [self.headers.get("Last-Event-ID") or "0"])[0]
+        try:
+            since = max(0, int(since_raw))
+        except ValueError:
+            since = 0
+
+        sub = self.server.hub.subscribe()
+        if sub is None:
+            self._send_json(
+                {"error": "too many concurrent event streams"},
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        self.close_connection = True
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._send_security_headers()
+            self.end_headers()
+
+            self._write_sse("state", self.server.hub.snapshot())
+            for entry in self.server.hub.recent_logs(since=since, limit=200):
+                self._write_sse("log", entry, event_id=str(entry["seq"]))
+
+            while True:
+                try:
+                    item = sub.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                event, payload = item
+                event_id = str(payload["seq"]) if event == "log" and "seq" in payload else None
+                self._write_sse(event, payload, event_id=event_id)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            self.server.hub.unsubscribe(sub)
+
+    def _write_sse(
+        self, event: str, payload: dict[str, Any], *, event_id: str | None = None
+    ) -> None:
+        lines = []
+        if event_id is not None:
+            lines.append(f"id: {event_id}")
+        lines.append(f"event: {event}")
+        lines.append(f"data: {json.dumps(payload, allow_nan=False, separators=(',', ':'))}")
+        chunk = ("\n".join(lines) + "\n\n").encode("utf-8")
+        self.wfile.write(chunk)
+        self.wfile.flush()
+
+    def _int_param(self, query: dict[str, list[str]], key: str, default: int) -> int:
+        raw = (query.get(key) or [None])[0]
+        if raw is None:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            return default
+
+    def _str_param(self, query: dict[str, list[str]], key: str, default: str = "") -> str:
+        vals = query.get(key)
+        return vals[0] if vals else default
+
+    def _dispatch(self, *, head_only: bool = False) -> None:
+        if not self._host_allowed():
+            self._send_json(
+                {"error": "forbidden"}, status=HTTPStatus.FORBIDDEN, head_only=head_only
+            )
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        if path in _STATIC_FILES:
+            file_path, content_type = _STATIC_FILES[path]
+            if not file_path.is_file():
+                self._send_json(
+                    {"error": "asset not found"}, status=HTTPStatus.NOT_FOUND, head_only=head_only
+                )
+                return
+            cache = "public, max-age=3600" if path == "/assets/logo.png" else "no-cache"
+            self._send_bytes(
+                file_path.read_bytes(), content_type, cache_control=cache, head_only=head_only
+            )
+            return
+
+        if path == "/healthz":
+            if self.server.auth_token and not self._authorized():
+                self._send_json({"status": "ok"}, head_only=head_only)
+                return
+            snap = self.server.hub.snapshot()
+            self._send_json(
+                {
+                    "status": "ok",
+                    "phase": snap["phase"],
+                    "uptime_seconds": snap["uptime_seconds"],
+                },
+                head_only=head_only,
+            )
+            return
+
+        if path.startswith("/api/") and not self._authorized():
+            self._send_json(
+                {"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED, head_only=head_only
+            )
+            return
+
+        if path == "/api/stream":
+            if head_only:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self._send_security_headers()
+                self.end_headers()
+                return
+            self._handle_sse(query)
+            return
+
+        reader = self.server.reader
+
+        if path == "/api/overview":
+            self._send_json(reader.overview(), head_only=head_only)
+            return
+
+        if path == "/api/queue":
+            self._send_json(
+                reader.queue_list(
+                    kind=self._str_param(query, "kind"),
+                    status=self._str_param(query, "status"),
+                    query=self._str_param(query, "q"),
+                    limit=self._int_param(query, "limit", 200),
+                    offset=self._int_param(query, "offset", 0),
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/prs":
+            self._send_json(
+                reader.prs_list(
+                    state=self._str_param(query, "state", "open"),
+                    query=self._str_param(query, "q"),
+                    limit=self._int_param(query, "limit", 100),
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if path.startswith("/api/prs/"):
+            parts = [unquote(p) for p in path.removeprefix("/api/prs/").split("/") if p]
+            if len(parts) == 3:
+                try:
+                    number = int(parts[2])
+                except ValueError:
+                    self._send_json(
+                        {"error": "invalid pull request number"},
+                        status=HTTPStatus.BAD_REQUEST,
+                        head_only=head_only,
+                    )
+                    return
+                detail = reader.pr_detail(f"{parts[0]}/{parts[1]}", number)
+                if detail is None:
+                    self._send_json(
+                        {"error": "pull request not found"},
+                        status=HTTPStatus.NOT_FOUND,
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(detail, head_only=head_only)
+                return
+
+        if path == "/api/repos":
+            self._send_json(
+                reader.repos_list(
+                    scope=self._str_param(query, "scope", "in"),
+                    query=self._str_param(query, "q"),
+                    limit=self._int_param(query, "limit", 500),
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if path.startswith("/api/repos/"):
+            parts = [unquote(p) for p in path.removeprefix("/api/repos/").split("/") if p]
+            if len(parts) == 2:
+                detail = reader.repo_detail(parts[0], parts[1])
+                if detail is None:
+                    self._send_json(
+                        {"error": "repository not found"},
+                        status=HTTPStatus.NOT_FOUND,
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(detail, head_only=head_only)
+                return
+
+        if path == "/api/attempts":
+            self._send_json(
+                reader.attempts_list(
+                    status=self._str_param(query, "status"),
+                    repo=self._str_param(query, "repo"),
+                    limit=self._int_param(query, "limit", 100),
+                    days=self._int_param(query, "days", 30),
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/events":
+            self._send_json(
+                reader.events_list(
+                    level=self._str_param(query, "level"),
+                    repo=self._str_param(query, "repo"),
+                    limit=self._int_param(query, "limit", 150),
+                    days=self._int_param(query, "days", 30),
+                ),
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/notifications":
+            self._send_json(
+                reader.notifications_list(limit=self._int_param(query, "limit", 100)),
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/logs":
+            since = self._int_param(query, "since", 0)
+            limit = self._int_param(query, "limit", 300)
+            self._send_json(
+                {"items": self.server.hub.recent_logs(since=since, limit=limit)},
+                head_only=head_only,
+            )
+            return
+
+        self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
+
+    def do_GET(self) -> None:
+        self._dispatch(head_only=False)
+
+    def do_HEAD(self) -> None:
+        self._dispatch(head_only=True)
+
+    def _limiter_key(self) -> str:
+        peer = self.client_address[0] if self.client_address else "unknown"
+        proxies = self.server.trusted_proxies
+        if not proxies or not _ip_in_networks(peer, proxies):
+            return peer
+        forwarded = self.headers.get("X-Forwarded-For") or ""
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        # Walk right-to-left skipping trusted proxy hops so spoofed leading entries are ignored.
+        for hop in reversed(hops):
+            if _is_ip_literal(hop) and not _ip_in_networks(hop, proxies):
+                return hop
+        return peer
+
+    def do_POST(self) -> None:
+        if not self._host_allowed():
+            self.close_connection = True
+            self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
+            return
+        path = urlparse(self.path).path
+        if path != "/api/auth":
+            self.close_connection = True
+            self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        expected = self.server.auth_token
+        if not expected:
+            self.close_connection = True
+            self._send_json({"authenticated": True})
+            return
+        client_ip = self._limiter_key()
+        if self.server.auth_rate_limited(client_ip):
+            self.close_connection = True
+            body = b'{"error":"too many failed attempts"}'
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", str(int(_AUTH_RATE_WINDOW)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self.close_connection = True
+            self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if not 0 < length <= _MAX_AUTH_BODY:
+            self.close_connection = True
+            self._send_json({"error": "invalid payload size"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        raw = self.rfile.read(length)
+        payload = _parse_json(raw.decode("utf-8", errors="replace"), {})
+        candidate = payload.get("token") if isinstance(payload, dict) else ""
+        if not isinstance(candidate, str) or not _token_matches(candidate, expected):
+            self.server.record_auth_failure(client_ip)
+            self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+            return
+        self.server.clear_auth_failures(client_ip)
+        body = b'{"authenticated":true}'
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Set-Cookie",
+            f"{_AUTH_COOKIE}={_session_cookie_value(expected)}; Path=/; Max-Age=86400; "
+            "HttpOnly; Secure; SameSite=Strict",
+        )
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class UIServer:
+    """Background HTTP server bound to ``cfg.service.ui_host:ui_port``."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        db_path: Path,
+        hub: ActivityHub,
+        *,
+        auth_token: str | None = None,
+        trusted_proxies: str | None = None,
+    ):
+        self.cfg = cfg
+        self.db_path = Path(db_path)
+        self.hub = hub
+        token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
+        self.auth_token = token.strip()
+        raw_proxies = (
+            os.environ.get(UI_TRUSTED_PROXIES_ENV, "")
+            if trusted_proxies is None
+            else trusted_proxies
+        )
+        self.trusted_proxies = _parse_trusted_proxies(raw_proxies)
+        self.reader = StateReader(self.db_path, cfg, hub)
+        self._httpd: _SadocHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> str:
+        host = self.cfg.service.ui_host
+        port = self.cfg.service.ui_port
+        if not is_loopback_host(host) and not self.auth_token:
+            raise ValueError(
+                f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
+            )
+        self._httpd = _SadocHTTPServer(
+            (host, port),
+            self.reader,
+            self.hub,
+            auth_token=self.auth_token,
+            trusted_proxies=self.trusted_proxies,
+        )
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            kwargs={"poll_interval": 0.2},
+            name="sadoc-ui",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.url
+
+    @property
+    def port(self) -> int:
+        if self._httpd is None:
+            return self.cfg.service.ui_port
+        return int(self._httpd.server_address[1])
+
+    @property
+    def host(self) -> str:
+        if self._httpd is None:
+            return self.cfg.service.ui_host
+        return str(self._httpd.server_address[0])
+
+    @property
+    def url(self) -> str:
+        host = self.host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
+
+    def stop(self) -> None:
+        self.hub.close()
+        httpd = self._httpd
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None

@@ -44,6 +44,13 @@ timezone = "UTC"  # IANA zone, e.g. "Europe/Warsaw"
 # Bounds on each repository's planned interval between dependency scans.
 min_interval_hours = 12
 max_interval_hours = 720
+# Live status UI served alongside `sadoc serve`. Binding to a non-loopback
+# address such as "0.0.0.0" requires setting `SADOC_UI_TOKEN` in the service
+# environment (e.g. ~/.sadoc/secrets.env). Set `ui = false` (or `--no-ui`) to
+# disable the UI completely.
+ui = true
+ui_host = "127.0.0.1"
+ui_port = 8765
 
 [timeouts]
 # Optional overrides in seconds for all pi prompts. Omitted keys keep each

@@ -6,12 +6,14 @@ import fcntl
 import hashlib
 import json
 import signal
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from threading import Event
 
 from . import detect, planner, workspaces
 from .jobqueue import Queue
+from .ui import ActivityHub, UIServer
 
 _PRIORITY = {"A": 30, "B": 40, "C": 90}
 
@@ -31,11 +33,12 @@ def _pending_groups(groups):
 
 
 class Service:
-    def __init__(self, worker, queue):
+    def __init__(self, worker, queue, *, hub: ActivityHub | None = None):
         self.worker = worker
         self.cfg = worker.cfg
         self.state = worker.state
         self.queue = queue
+        self.hub = hub
         self.entries = {}
         self.refresh_at = 0
         self.sync_prs = True
@@ -194,12 +197,18 @@ class Service:
         if self._remind_if_due(now):
             return True
         if not planner.remaining_window(self.cfg, now):
+            if self.hub is not None:
+                self.hub.set_phase("sleeping")
             return False
         if now >= self.refresh_at:
+            if self.hub is not None:
+                self.hub.set_phase("refreshing")
             entries = detect.resolve_scope(self.cfg, self.worker.gh, self.state, all_repos=True)
             self.entries = {e["repo"]: e for e in entries}
             self.refresh_at = time.time() + 900
             self.sync_prs = True
+            if self.hub is not None:
+                self.hub.record_refresh(now, self.refresh_at)
         if self.sync_prs:
             prs = [
                 (p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries
@@ -215,6 +224,8 @@ class Service:
         now = time.time()
         remaining = planner.remaining_window(self.cfg, now)
         if not remaining:
+            if self.hub is not None:
+                self.hub.set_phase("sleeping")
             return False
         job = self.queue.claim(
             now,
@@ -223,14 +234,28 @@ class Service:
             window_seconds=planner.window_seconds(self.cfg),
         )
         if job is None:
+            if self.hub is not None:
+                self.hub.set_phase("idle")
             return False
+        started = time.monotonic()
+        if self.hub is not None:
+            self.hub.job_started(job)
         try:
             self.worker.log(f"{job['kind']} {job['repo']}")
             self.execute(job)
         except Exception as exc:
-            self.queue.failed(job, time.time())
+            try:
+                self.queue.failed(job, time.time())
+            finally:
+                if self.hub is not None:
+                    self.hub.job_finished(
+                        job, status="failed", duration=time.monotonic() - started, error=str(exc)
+                    )
             self.worker.log(f"{job['kind']} failed: {exc}", repo=job["repo"], level="error")
             self.sync_prs = True
+        else:
+            if self.hub is not None:
+                self.hub.job_finished(job, status="ok", duration=time.monotonic() - started)
         return True
 
 
@@ -242,10 +267,53 @@ def serve(worker):
         except BlockingIOError:
             worker.log("another service owns this queue", level="error")
             return 1
+        try:
+            state.conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         workspaces.recover(worker.cfg.workdir)
         queue = Queue(state.conn)
         queue.recover()
-        daemon = Service(worker, queue)
+        hub: ActivityHub | None = None
+        ui_server: UIServer | None = None
+        original_log = worker.log
+        if worker.cfg.service.ui:
+            hub = ActivityHub()
+            ui_server = UIServer(worker.cfg, state.path, hub)
+            try:
+                url = ui_server.start()
+            except (OSError, ValueError) as exc:
+                hub.close()
+                worker.log(
+                    f"could not start UI on {worker.cfg.service.ui_host}:"
+                    f"{worker.cfg.service.ui_port}: {exc}",
+                    level="error",
+                )
+                return 1
+
+            def tee_log(msg: str, *args, **kwargs) -> None:
+                hub.record_log(
+                    msg,
+                    repo=kwargs.get("repo"),
+                    level=kwargs.get("level", "info"),
+                    data=kwargs.get("data"),
+                )
+                original_log(msg, *args, **kwargs)
+
+            worker.log = tee_log
+            if worker.cfg.service.ui_host.strip("[]").lower() not in (
+                "127.0.0.1",
+                "localhost",
+                "::1",
+            ):
+                worker.log(
+                    f"UI bound to non-loopback address {worker.cfg.service.ui_host}; "
+                    "restrict network access or place behind an authenticated proxy",
+                    level="warning",
+                )
+            worker.log(f"UI listening on {url}")
+
+        daemon = Service(worker, queue, hub=hub)
         stopped = Event()
 
         def stop(signum, frame):
@@ -259,9 +327,14 @@ def serve(worker):
                         worker.reset_discovery()
                         continue
                 except Exception as exc:
+                    if hub is not None:
+                        hub.set_phase("idle", last_error=f"service refresh failed: {exc}")
                     worker.log(f"service refresh failed: {exc}", level="error")
                 stopped.wait(30)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
+            worker.log = original_log
+            if ui_server is not None:
+                ui_server.stop()
     return 0

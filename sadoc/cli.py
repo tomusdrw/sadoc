@@ -654,6 +654,23 @@ def cmd_selfupdate(args, cfg, gh, state) -> int:
 def cmd_serve(args, cfg, gh, state) -> int:
     from sadoc.service import serve
 
+    svc = cfg.service
+    if getattr(args, "no_ui", False):
+        svc = replace(svc, ui=False)
+    if getattr(args, "host", None) is not None:
+        host = args.host.strip()
+        if not host:
+            _log("--host must be a non-empty address", level="error")
+            return 2
+        svc = replace(svc, ui_host=host)
+    if getattr(args, "port", None) is not None:
+        if not 0 <= args.port <= 65535:
+            _log("--port must be between 0 and 65535", level="error")
+            return 2
+        svc = replace(svc, ui_port=args.port)
+    if svc != cfg.service:
+        cfg = replace(cfg, service=svc)
+
     notifier = _make_notifier(cfg, state, cfg.dry_run)
     return serve(pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
 
@@ -721,7 +738,24 @@ def main() -> int:
     p_scope.add_argument("--verbose", action="store_true")
     p_scope.set_defaults(func=cmd_scope)
 
-    sub.add_parser("serve", help="process the persistent work queue").set_defaults(func=cmd_serve)
+    p_serve = sub.add_parser("serve", help="process the persistent work queue and serve the UI")
+    p_serve.add_argument(
+        "--host",
+        default=None,
+        help="address to bind the status UI (overrides [service].ui_host)",
+    )
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="port for the status UI, 0 for an ephemeral port (overrides [service].ui_port)",
+    )
+    p_serve.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="run the service queue without starting the web UI",
+    )
+    p_serve.set_defaults(func=cmd_serve)
 
     p_run = sub.add_parser("run", help="run the pipeline")
     p_run.add_argument("--repo", default=None)

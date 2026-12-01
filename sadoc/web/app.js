@@ -1,0 +1,1529 @@
+(() => {
+  "use strict";
+
+  const state = {
+    view: "overview",
+    overview: null,
+    queue: null,
+    prs: null,
+    repos: null,
+    events: null,
+    attempts: null,
+    notifications: null,
+    logs: [],
+    lastLogSeq: 0,
+    autoscroll: true,
+    filters: {
+      queueStatus: "all",
+      queueKind: "all",
+      queueSearch: "",
+      prState: "open",
+      prSearch: "",
+      repoScope: "in",
+      repoSort: "outdated",
+      repoSearch: "",
+      activityTab: "console",
+      logLevel: "all",
+      attemptStatus: "all",
+      activitySearch: "",
+    },
+    expandedAttempts: new Set(),
+    drawer: null,
+    eventSource: null,
+    refreshTimer: null,
+    lastSyncAt: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeUrl(url) {
+    if (typeof url !== "string") return "";
+    return /^https?:\/\//i.test(url) ? url : "";
+  }
+
+  function fmtDuration(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    if (h < 24) return rm ? `${h}h ${rm}m` : `${h}h`;
+    const d = Math.floor(h / 24);
+    const rh = h % 24;
+    return rh ? `${d}d ${rh}h` : `${d}d`;
+  }
+
+  function fmtRelative(epochSec) {
+    if (!epochSec) return "—";
+    const diff = epochSec - Date.now() / 1000;
+    const abs = Math.abs(diff);
+    if (abs < 45) return diff >= 0 ? "now" : "just now";
+    const span = fmtDuration(abs);
+    return diff >= 0 ? `in ${span}` : `${span} ago`;
+  }
+
+  function fmtClock(epochSec) {
+    if (!epochSec) return "—";
+    const d = new Date(epochSec * 1000);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  }
+
+  function fmtDateTime(epochSec) {
+    if (!epochSec) return "—";
+    const d = new Date(epochSec * 1000);
+    return d.toLocaleString([], {
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+
+  function badge(text, tone = "muted") {
+    return `<span class="badge badge-${tone}">${esc(text)}</span>`;
+  }
+
+  function tierBadge(tier) {
+    const t = String(tier || "?").toUpperCase();
+    const map = {
+      A: ["Tier A · Patch/Minor", "ok"],
+      B: ["Tier B · Major", "warn"],
+      C: ["Tier C · Security", "danger"],
+      D: ["Tier D · Doctor", "violet"],
+    };
+    const [label, tone] = map[t] || [`Tier ${t}`, "muted"];
+    return badge(label, tone);
+  }
+
+  function kindBadge(kind, priorityLabel) {
+    if (kind === "monitor") return badge("monitor", "info");
+    if (kind === "scan") return badge("scan", "muted");
+    if (priorityLabel === "security") return badge("security", "danger");
+    if (priorityLabel === "toolchain") return badge("toolchain", "violet");
+    if (priorityLabel === "major") return badge("major", "warn");
+    return badge("update", "ok");
+  }
+
+  function jobStatusBadge(status) {
+    const map = {
+      running: ["running", "ok"],
+      overdue: ["overdue", "warn"],
+      ready: ["ready", "gold"],
+      scheduled: ["scheduled", "muted"],
+      retrying: ["retrying", "danger"],
+      blocked: ["blocked", "violet"],
+    };
+    const [label, tone] = map[status] || [status || "unknown", "muted"];
+    return badge(label, tone);
+  }
+
+  function ciBadge(ci) {
+    const raw = String(ci || "").toLowerCase();
+    if (!raw) return badge("CI: pending", "muted");
+    if (["success", "pass", "green"].includes(raw)) return badge("CI: passing", "ok");
+    if (["failure", "fail", "error", "red"].includes(raw)) return badge("CI: failing", "danger");
+    return badge(`CI: ${ci}`, "warn");
+  }
+
+  function attemptBadge(status) {
+    const map = {
+      pr_opened: ["PR opened", "ok"],
+      running: ["running", "info"],
+      failed: ["failed", "danger"],
+      skipped: ["skipped", "muted"],
+      "dry-run": ["dry-run", "gold"],
+    };
+    const [label, tone] = map[status] || [status || "unknown", "muted"];
+    return badge(label, tone);
+  }
+
+  function setupBadge(status) {
+    if (!status) return badge("No recipe", "muted");
+    if (status === "ok") return badge("Recipe OK", "ok");
+    if (status === "stale") return badge("Recipe stale", "warn");
+    return badge(status, "danger");
+  }
+
+  function repoButton(repo) {
+    return `<button class="repo-link" data-open-repo="${esc(repo)}" type="button">${esc(repo)}</button>`;
+  }
+
+  function payloadChips(payload) {
+    if (!payload || typeof payload !== "object") return "";
+    const parts = [];
+    if (payload.number !== undefined) {
+      parts.push(`<span class="payload-chip">PR #${esc(payload.number)}</span>`);
+    }
+    if (payload.toolchain) {
+      parts.push(`<span class="payload-chip">toolchain:${esc(payload.toolchain)}</span>`);
+    }
+    if (Array.isArray(payload.touch)) {
+      payload.touch.slice(0, 4).forEach((f) => {
+        parts.push(`<span class="payload-chip">${esc(f)}</span>`);
+      });
+      if (payload.touch.length > 4) {
+        parts.push(`<span class="payload-chip">+${payload.touch.length - 4} more</span>`);
+      }
+    }
+    return parts.length ? `<div class="payload-chips">${parts.join("")}</div>` : "";
+  }
+
+  // ---- THEME ----
+  function initTheme() {
+    const saved = localStorage.getItem("sadoc-theme") || "parchment";
+    applyTheme(saved === "light" ? "parchment" : saved);
+    $("theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "parchment" : "dark";
+      localStorage.setItem("sadoc-theme", next);
+      applyTheme(next);
+    });
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    const isDark = theme === "dark";
+    $("theme-icon").textContent = isDark ? "☀" : "☾";
+    const lbl = $("theme-label");
+    if (lbl) lbl.textContent = isDark ? "Parchment" : "Night Watch";
+  }
+
+  // ---- API ----
+  const reqSeq = {
+    overview: 0,
+    queue: 0,
+    prs: 0,
+    repos: 0,
+    events: 0,
+    attempts: 0,
+    notifications: 0,
+    drawer: 0,
+  };
+
+  function showAuthGate(message = "") {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    const errEl = $("auth-error");
+    if (message) {
+      errEl.textContent = message;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+    $("auth-backdrop").classList.remove("hidden");
+    const input = $("auth-token-input");
+    if (input) input.focus();
+  }
+
+  function hideAuthGate() {
+    $("auth-backdrop").classList.add("hidden");
+    $("auth-error").classList.add("hidden");
+    $("auth-token-input").value = "";
+  }
+
+  async function apiGet(path, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+    try {
+      const resp = await fetch(path, { cache: "no-store", signal: controller.signal });
+      if (resp.status === 401) {
+        showAuthGate();
+        throw new Error("Authentication required");
+      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return await resp.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function refreshOverview() {
+    const token = ++reqSeq.overview;
+    const data = await apiGet("/api/overview");
+    if (token !== reqSeq.overview) return;
+    state.overview = data;
+    state.lastSyncAt = Date.now() / 1000;
+    renderChrome(data);
+    renderOverview(data);
+  }
+
+  async function refreshActiveView() {
+    try {
+      await refreshOverview();
+      if (state.view === "queue") await refreshQueue();
+      else if (state.view === "prs") await refreshPrs();
+      else if (state.view === "repos") await refreshRepos();
+      else if (state.view === "logs") await refreshActivitySubtab();
+      if (state.lastSyncAt) {
+        $("last-sync").textContent = `Updated ${fmtClock(state.lastSyncAt)}`;
+      }
+    } catch (err) {
+      $("last-sync").textContent = `Sync error: ${err.message}`;
+    }
+  }
+
+  async function refreshQueue() {
+    const token = ++reqSeq.queue;
+    const f = state.filters;
+    const params = new URLSearchParams({
+      status: f.queueStatus,
+      kind: f.queueKind,
+      q: f.queueSearch,
+      limit: "250",
+    });
+    const data = await apiGet(`/api/queue?${params}`);
+    if (token !== reqSeq.queue) return;
+    state.queue = data;
+    renderQueue(data);
+  }
+
+  async function refreshPrs() {
+    const token = ++reqSeq.prs;
+    const f = state.filters;
+    const params = new URLSearchParams({
+      state: f.prState,
+      q: f.prSearch,
+      limit: "150",
+    });
+    const data = await apiGet(`/api/prs?${params}`);
+    if (token !== reqSeq.prs) return;
+    state.prs = data;
+    renderPrs(data);
+  }
+
+  async function refreshRepos() {
+    const token = ++reqSeq.repos;
+    const f = state.filters;
+    const params = new URLSearchParams({
+      scope: f.repoScope,
+      q: f.repoSearch,
+    });
+    const data = await apiGet(`/api/repos?${params}`);
+    if (token !== reqSeq.repos) return;
+    state.repos = data;
+    renderRepos(data);
+  }
+
+  async function refreshActivitySubtab() {
+    const tab = state.filters.activityTab;
+    if (tab === "console") {
+      renderConsole();
+      return;
+    }
+    if (tab === "events") {
+      const token = ++reqSeq.events;
+      const params = new URLSearchParams({
+        level: state.filters.logLevel,
+        repo: state.filters.activitySearch,
+        limit: "200",
+      });
+      const data = await apiGet(`/api/events?${params}`);
+      if (token !== reqSeq.events) return;
+      state.events = data;
+      renderEvents(state.events);
+    } else if (tab === "attempts") {
+      const token = ++reqSeq.attempts;
+      const params = new URLSearchParams({
+        status: state.filters.attemptStatus,
+        repo: state.filters.activitySearch,
+        limit: "120",
+      });
+      const data = await apiGet(`/api/attempts?${params}`);
+      if (token !== reqSeq.attempts) return;
+      state.attempts = data;
+      renderAttempts(state.attempts);
+    } else if (tab === "notifications") {
+      const token = ++reqSeq.notifications;
+      const data = await apiGet("/api/notifications?limit=120");
+      if (token !== reqSeq.notifications) return;
+      state.notifications = data;
+      renderNotifications(state.notifications);
+    }
+  }
+
+  // ---- RENDER CHROME ----
+  function renderChrome(data) {
+    const svc = data.service || {};
+    $("brand-name").textContent = svc.persona_name || "Sadoc";
+    $("brand-tagline").textContent = svc.persona_tagline || "reading the signs, and the stars";
+    $("dry-run-badge").classList.toggle("hidden", !svc.dry_run);
+
+    const phase = svc.phase || "idle";
+    const labels = {
+      starting: "Charting the sky",
+      refreshing: "Charting scope",
+      working: "On the trail",
+      idle: "Keeping watch",
+      sleeping: "Window closed",
+      stopping: "Closing the book",
+    };
+    $("service-pill").dataset.phase = phase;
+    $("service-phase-label").textContent = labels[phase] || phase;
+    $("service-uptime").textContent = fmtDuration(svc.uptime_seconds);
+
+    $("meta-window").textContent = svc.window || "24/7";
+    $("meta-tz").textContent = svc.timezone || "UTC";
+    const baseModel = svc.models?.base?.model || "—";
+    $("meta-model").textContent = baseModel;
+    $("meta-model").title = baseModel;
+
+    const c = data.counts || {};
+    $("nav-count-queue").textContent = c.queue_total ?? 0;
+    $("nav-count-prs").textContent = c.prs_open ?? 0;
+    $("nav-count-repos").textContent = c.repos_in_scope ?? 0;
+    $("nav-count-logs").textContent = state.logs.length;
+
+    const subMap = {
+      overview: svc.window_open
+        ? `The Star-book Ledger · Window open (${svc.window} ${svc.timezone})`
+        : `The Star-book Ledger · Window closed (${svc.window} ${svc.timezone})`,
+      queue: `Trail Schedule · ${c.queue_ready ?? 0} ready, ${c.queue_scheduled ?? 0} scheduled`,
+      prs: `Dispatches · ${c.prs_open ?? 0} open, ${c.prs_merged ?? 0} merged`,
+      repos: `The Havens · ${c.repos_in_scope ?? 0} in scope, ${c.repos_excluded ?? 0} excluded`,
+      logs: "Star-watch Chronicle · Live stream & history",
+    };
+    $("topbar-sub").textContent = subMap[state.view] || "";
+  }
+
+  // ---- RENDER OVERVIEW ----
+  function renderOverview(data) {
+    renderHero(data);
+    const c = data.counts || {};
+    const b = data.budget || { used: 0, limit: 0, remaining: 0, day: "—" };
+
+    // KPI 1: Budget
+    $("kpi-budget-day").textContent = b.day;
+    $("kpi-budget-val").textContent = `${b.used} / ${b.limit}`;
+    const pct = b.limit > 0 ? Math.min(100, Math.round((b.used / b.limit) * 100)) : 0;
+    $("kpi-budget-bar").style.width = `${pct}%`;
+    $("kpi-budget-foot").textContent = b.remaining > 0
+      ? `${b.remaining} PR slot${b.remaining === 1 ? "" : "s"} remaining today`
+      : "Daily PR cap reached — monitoring & scans continue";
+
+    // KPI 2: Open PRs
+    $("kpi-prs-val").textContent = c.prs_open ?? 0;
+    $("kpi-prs-merged").textContent = `${c.prs_merged ?? 0} merged (${c.prs_auto_merged ?? 0} auto)`;
+    const prTotal = Math.max(1, c.prs_open || 0);
+    $("kpi-prs-bar").innerHTML = c.prs_open
+      ? `<span style="width:${(c.prs_ci_green / prTotal) * 100}%;background:var(--ok)"></span>
+         <span style="width:${(c.prs_ci_pending / prTotal) * 100}%;background:var(--warn)"></span>
+         <span style="width:${(c.prs_ci_red / prTotal) * 100}%;background:var(--danger)"></span>`
+      : "";
+    $("kpi-prs-foot").innerHTML =
+      `<span>${c.prs_ci_green ?? 0} passing</span><span>${c.prs_ci_pending ?? 0} pending</span><span>${c.prs_ci_red ?? 0} failing</span>`;
+
+    // KPI 3: Outdated deps
+    $("kpi-deps-val").textContent = c.outdated_total ?? 0;
+    $("kpi-deps-repos").textContent = `${c.repos_in_scope ?? 0} repos in scope`;
+    const depTotal = Math.max(1, c.outdated_total || 0);
+    $("kpi-deps-bar").innerHTML = c.outdated_total
+      ? `<span style="width:${(c.outdated_major / depTotal) * 100}%;background:var(--warn)"></span>
+         <span style="width:${(c.outdated_minor / depTotal) * 100}%;background:var(--info)"></span>
+         <span style="width:${(c.outdated_patch / depTotal) * 100}%;background:var(--ok)"></span>`
+      : "";
+    $("kpi-deps-foot").innerHTML =
+      `<span>${c.outdated_major ?? 0} major</span><span>${c.outdated_minor ?? 0} minor</span><span>${c.outdated_patch ?? 0} patch</span>`;
+
+    // KPI 4: Queue
+    $("kpi-queue-val").textContent = c.queue_total ?? 0;
+    const att = c.attempts_24h || {};
+    $("kpi-queue-24h").textContent = `${att.total ?? 0} attempts (24h)`;
+    const qTotal = Math.max(1, c.queue_total || 0);
+    $("kpi-queue-bar").innerHTML = c.queue_total
+      ? `<span style="width:${((c.queue_running || 0) / qTotal) * 100}%;background:var(--ok)"></span>
+         <span style="width:${((c.queue_ready || 0) / qTotal) * 100}%;background:var(--gold)"></span>
+         <span style="width:${((c.queue_scheduled || 0) / qTotal) * 100}%;background:var(--info)"></span>`
+      : "";
+    $("kpi-queue-foot").innerHTML =
+      `<span>${c.queue_ready ?? 0} ready</span><span>${c.queue_overdue ?? 0} overdue</span><span>${att.failed ?? 0} failed (24h)</span>`;
+
+    // Overview Queue list
+    const nextJobs = data.next_jobs || [];
+    $("overview-queue").innerHTML = nextJobs.length
+      ? nextJobs.map((j) => `
+          <div class="list-row clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
+            <div class="list-main">
+              <div class="list-title">
+                ${kindBadge(j.kind, j.priority_label)}
+                <span class="truncate">${esc(j.repo)}</span>
+                ${jobStatusBadge(j.status)}
+              </div>
+              <div class="list-sub">${esc(j.reason || "scheduled")} · est ${esc(fmtDuration(j.estimate))}</div>
+            </div>
+            <div class="list-right mono">${esc(j.status === "running" ? fmtDuration(j.elapsed_seconds) : fmtRelative(j.due))}</div>
+          </div>
+        `).join("")
+      : `<div class="empty-state">No jobs currently queued.</div>`;
+
+    // Overview Open PRs
+    const prs = data.open_prs || [];
+    $("overview-prs").innerHTML = prs.length
+      ? prs.map((p) => `
+          <div class="list-row clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
+            <div class="list-main">
+              <div class="list-title">
+                ${tierBadge(p.tier)}
+                <span class="mono">#${esc(p.number)}</span>
+                <span class="truncate">${esc(p.title || "(untitled)")}</span>
+              </div>
+              <div class="list-sub">${esc(p.repo)} · updated ${esc(fmtRelative(p.updated_at || p.created_at))}</div>
+            </div>
+            <div class="list-right">${ciBadge(p.checks_state)}</div>
+          </div>
+        `).join("")
+      : `<div class="empty-state">No open pull requests tracked.</div>`;
+
+    // Overview Attempts
+    const attempts = data.recent_attempts || [];
+    $("overview-attempts").innerHTML = attempts.length
+      ? attempts.slice(0, 8).map((a) => {
+          const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
+          return `
+            <div class="list-row clickable" data-open-repo="${esc(a.repo || "")}" role="button" tabindex="0">
+              <div class="list-main">
+                <div class="list-title">
+                  ${attemptBadge(a.status)}
+                  <span class="truncate">${esc(a.repo || "—")}</span>
+                  <span class="badge badge-muted">${esc(a.stage || "")}</span>
+                </div>
+                <div class="list-sub">${esc((a.detail || "").split("\n")[0] || fmtDateTime(a.started_at))}</div>
+              </div>
+              <div class="list-right mono">${esc(dur)}</div>
+            </div>
+          `;
+        }).join("")
+      : `<div class="empty-state">No attempts recorded yet.</div>`;
+
+    renderOverviewLogs();
+  }
+
+  const HERO_CONSTELLATION = `
+    <svg class="hero-constellation" viewBox="0 0 340 160" fill="none" aria-hidden="true">
+      <path d="M24 138 Q 112 44, 198 68 T 322 22" stroke="currentColor" stroke-width="1.2" stroke-dasharray="4 6"/>
+      <path d="M90 128 Q 176 92, 278 118" stroke="currentColor" stroke-width="0.9" stroke-dasharray="2 6" opacity="0.65"/>
+      <path d="M198 58 L201 66 L209 69 L201 72 L198 80 L195 72 L187 69 L195 66 Z" fill="currentColor"/>
+      <path d="M294 24 L296 30 L302 32 L296 34 L294 40 L292 34 L286 32 L292 30 Z" fill="currentColor" opacity="0.85"/>
+      <path d="M114 48 L116 53 L121 55 L116 57 L114 62 L112 57 L107 55 L112 53 Z" fill="currentColor" opacity="0.7"/>
+      <circle cx="246" cy="96" r="2.2" fill="currentColor" opacity="0.75"/>
+      <circle cx="156" cy="98" r="1.8" fill="currentColor" opacity="0.6"/>
+      <circle cx="310" cy="76" r="1.6" fill="currentColor" opacity="0.55"/>
+    </svg>
+  `;
+
+  function renderHero(data) {
+    const hero = $("hero-card");
+    const svc = data.service || {};
+    const active = data.active_job;
+    const last = svc.last_job;
+
+    hero.dataset.active = active ? "true" : "false";
+    hero.dataset.error = !active && svc.last_error ? "true" : "false";
+
+    if (active) {
+      const elapsed = active.started_at
+        ? Math.max(0, Date.now() / 1000 - active.started_at)
+        : (active.elapsed_seconds || 0);
+      const est = active.estimate || 0;
+      const pct = est > 0 ? Math.min(96, Math.max(8, Math.round((elapsed / est) * 100))) : 25;
+      hero.innerHTML = `
+        ${HERO_CONSTELLATION}
+        <div class="hero-top">
+          <div>
+            <div class="hero-eyebrow"><span class="pulse-dot" style="background:#6ee0a1"></span>✦ On the Trail · Active Job in Progress</div>
+            <h2 class="hero-headline">
+              ${kindBadge(active.kind, active.priority_label)}
+              ${repoButton(active.repo)}
+              ${active.attempts ? badge(`attempt #${active.attempts + 1}`, "warn") : ""}
+            </h2>
+            <p class="hero-step mono">${esc(active.step || active.reason || "Running…")}</p>
+            ${payloadChips(active.payload)}
+          </div>
+          <div>
+            <button class="btn btn-gold-outline" data-jump="logs" type="button">Watch Star-watch Stream →</button>
+          </div>
+        </div>
+        <div class="hero-progress-wrap">
+          <div class="star-track"><div class="star-fill" style="width:${pct}%"><span class="star-marker" aria-hidden="true">✦</span></div></div>
+          <div class="hero-progress-meta mono">
+            <span>Elapsed: <strong id="hero-elapsed">${esc(fmtDuration(elapsed))}</strong></span>
+            <span>Estimated: ${esc(est ? fmtDuration(est) : "learning")}</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const phase = svc.phase || "idle";
+    let eyebrow = "Keeping Watch Over the Stars";
+    let headline = "The trail is clear — awaiting the next due mark";
+    if (phase === "sleeping") {
+      eyebrow = "Camped Outside the Watch Window";
+      headline = `At rest outside ${svc.window} (${svc.timezone})`;
+    } else if (phase === "refreshing") {
+      eyebrow = "Charting the Havens";
+      headline = "Refreshing GitHub repositories and open dispatches…";
+    }
+
+    const nextText = data.next_due_at
+      ? `Next scheduled mark ${fmtRelative(data.next_due_at)} (${fmtDateTime(data.next_due_at)})`
+      : "No upcoming marks in the Star-book";
+
+    const lastHtml = last
+      ? `<span>Last dispatch: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? badge("ok", "ok") : badge("failed", "danger")} (${esc(fmtDuration(last.duration_seconds))}, ${esc(fmtRelative(last.finished_at))})</span>`
+      : `<span>${svc.last_refresh_at ? `Last scope charting ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope charting"}</span>`;
+
+    const errHtml = svc.last_error
+      ? `<p class="hero-step" style="color:var(--danger)">Last error: ${esc(svc.last_error)}</p>`
+      : `<p class="hero-step">${esc(nextText)}</p>`;
+
+    hero.innerHTML = `
+      ${HERO_CONSTELLATION}
+      <div class="hero-top">
+        <div>
+          <div class="hero-eyebrow">✦ ${esc(eyebrow)}</div>
+          <h2 class="hero-headline">${esc(headline)}</h2>
+          ${errHtml}
+        </div>
+        <div>
+          <button class="btn btn-subtle" data-jump="queue" type="button">Inspect Trail Schedule →</button>
+        </div>
+      </div>
+      <div class="hero-footer">
+        ${lastHtml}
+        <span class="mono">Window: ${esc(svc.window || "24/7")} ${esc(svc.timezone || "UTC")}</span>
+      </div>
+    `;
+  }
+
+  // ---- RENDER QUEUE ----
+  function renderQueue(data) {
+    const s = data.summary || {};
+    document.querySelectorAll("#queue-status-chips [data-count]").forEach((el) => {
+      el.textContent = s[el.dataset.count] ?? 0;
+    });
+    const items = data.items || [];
+    if (!items.length) {
+      $("queue-table-wrap").innerHTML = `<div class="empty-state">No queued jobs match the current filters.</div>`;
+      return;
+    }
+    $("queue-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th>Kind</th>
+            <th>Repository &amp; Target</th>
+            <th>Score</th>
+            <th>Due</th>
+            <th>Est.</th>
+            <th>Reason</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map((j) => `
+            <tr class="clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
+              <td>${jobStatusBadge(j.status)}</td>
+              <td>${kindBadge(j.kind, j.priority_label)}</td>
+              <td>
+                <div>${repoButton(j.repo)}</div>
+                ${payloadChips(j.payload)}
+              </td>
+              <td class="mono" title="base ${j.priority} + repo ${j.repo_priority}">${esc(j.score.toFixed(1))}</td>
+              <td>
+                <div class="mono">${esc(j.status === "running" ? `running ${fmtDuration(j.elapsed_seconds)}` : fmtRelative(j.due))}</div>
+                <div class="list-sub mono">${esc(fmtDateTime(j.due))}</div>
+              </td>
+              <td class="mono">${esc(fmtDuration(j.estimate))}</td>
+              <td>
+                <div>${esc(j.reason)}</div>
+                ${j.attempts ? `<div class="list-sub">${esc(j.attempts)} failed attempt${j.attempts === 1 ? "" : "s"}</div>` : ""}
+              </td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // ---- RENDER PRS ----
+  function renderPrs(data) {
+    const c = data.counts || {};
+    document.querySelectorAll("#pr-state-chips [data-count]").forEach((el) => {
+      el.textContent = c[el.dataset.count] ?? 0;
+    });
+    const items = data.items || [];
+    if (!items.length) {
+      $("prs-table-wrap").innerHTML = `<div class="empty-state">No pull requests match the current filters.</div>`;
+      return;
+    }
+    $("prs-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>PR</th>
+            <th>Tier</th>
+            <th>Checks &amp; Review</th>
+            <th>State</th>
+            <th>Updated</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map((p) => {
+            const url = safeUrl(p.url);
+            const stateTone = p.state === "open" ? "ok" : p.state === "merged" ? "violet" : "muted";
+            return `
+              <tr class="clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
+                <td>
+                  <div class="list-title">
+                    <span class="mono">#${esc(p.number)}</span>
+                    <span>${esc(p.title || "(untitled)")}</span>
+                  </div>
+                  <div class="list-sub">
+                    ${esc(p.repo)} · <span class="mono">${esc(p.branch || "")}</span>
+                    ${p.has_details ? " · ✦ transcript saved" : ""}
+                  </div>
+                </td>
+                <td>${tierBadge(p.tier)}</td>
+                <td>
+                  <div style="display:flex;gap:5px;flex-wrap:wrap">
+                    ${ciBadge(p.checks_state)}
+                    ${p.review_decision ? badge(p.review_decision, "info") : ""}
+                    ${p.mergeable && p.mergeable !== "MERGEABLE" ? badge(p.mergeable, "warn") : ""}
+                    ${p.ci_attempts ? badge(`CI fixes: ${p.ci_attempts}`, "muted") : ""}
+                  </div>
+                </td>
+                <td>
+                  ${badge(p.auto_merged ? "auto-merged" : (p.state || "open"), stateTone)}
+                </td>
+                <td class="mono">${esc(fmtRelative(p.updated_at || p.created_at))}</td>
+                <td style="text-align:right;white-space:nowrap">
+                  ${url ? `<a class="ext-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" data-stop="1">GitHub ↗</a>` : ""}
+                </td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // ---- RENDER REPOS ----
+  function renderRepos(data) {
+    const c = data.counts || {};
+    document.querySelectorAll("#repo-scope-chips [data-count]").forEach((el) => {
+      el.textContent = c[el.dataset.count] ?? 0;
+    });
+    const items = [...(data.items || [])];
+    const sortBy = state.filters.repoSort;
+    if (sortBy === "name") {
+      items.sort((a, b) => a.repo.localeCompare(b.repo));
+    } else if (sortBy === "scanned") {
+      items.sort((a, b) => (b.last_scan_at || 0) - (a.last_scan_at || 0));
+    }
+    if (!items.length) {
+      $("repos-table-wrap").innerHTML = `<div class="empty-state">No repositories match the current filters.</div>`;
+      return;
+    }
+    $("repos-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Repository</th>
+            <th>Outdated</th>
+            <th>Open PRs</th>
+            <th>Build Recipe</th>
+            <th>Last Scan</th>
+            <th>Scope / Next Job</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.map((r) => `
+            <tr class="clickable" data-open-repo="${esc(r.repo)}" role="button" tabindex="0">
+              <td>
+                <div class="list-title">
+                  ${r.is_running ? '<span class="pulse-dot" style="background:var(--ok)"></span>' : ""}
+                  <strong>${esc(r.repo)}</strong>
+                </div>
+                <div class="list-sub mono">${esc(r.default_branch || "—")} ${r.pushed_at ? `· pushed ${esc(r.pushed_at.slice(0, 10))}` : ""}</div>
+              </td>
+              <td>
+                ${r.outdated_total
+                  ? `<div style="display:flex;gap:5px;flex-wrap:wrap">
+                      ${r.major ? badge(`${r.major} major`, "warn") : ""}
+                      ${r.minor ? badge(`${r.minor} minor`, "info") : ""}
+                      ${r.patch ? badge(`${r.patch} patch`, "ok") : ""}
+                     </div>`
+                  : `<span class="list-sub">Up to date</span>`}
+              </td>
+              <td class="mono">${r.open_prs ? badge(`${r.open_prs} open`, "gold") : "0"}</td>
+              <td>${setupBadge(r.setup_status)}</td>
+              <td class="mono">${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never")}</td>
+              <td>
+                ${r.in_scope
+                  ? `<span class="mono">${r.next_due ? `next ${esc(fmtRelative(r.next_due))}` : "—"}</span>`
+                  : `<span class="list-sub">${esc(r.scope_reason || "excluded")}</span>`}
+              </td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // ---- RENDER LOGS & ACTIVITY ----
+  function formatLogLine(entry) {
+    const lvl = (entry.level || "info").toLowerCase();
+    const repoTag = entry.repo ? `<span class="log-repo">${esc(entry.repo)}</span>` : "";
+    return `
+      <div class="log-line">
+        <span class="log-ts">${esc(fmtClock(entry.ts))}</span>
+        <span class="log-lvl ${esc(lvl)}">${esc(lvl)}</span>
+        <span class="log-msg">${repoTag}${esc(entry.message)}</span>
+      </div>
+    `;
+  }
+
+  function renderOverviewLogs() {
+    const el = $("overview-logs");
+    const tail = state.logs.slice(-40);
+    if (!tail.length) {
+      el.innerHTML = `<div class="empty-state" style="color:#718177">Waiting for live service output…</div>`;
+      return;
+    }
+    el.innerHTML = tail.map(formatLogLine).join("");
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function renderConsole() {
+    const el = $("console-output");
+    const lvl = state.filters.logLevel;
+    const q = state.filters.activitySearch.trim().toLowerCase();
+    const filtered = state.logs.filter((e) => {
+      if (lvl !== "all" && (e.level || "info").toLowerCase() !== lvl) return false;
+      if (q && !(`${e.repo || ""} ${e.message || ""}`).toLowerCase().includes(q)) return false;
+      return true;
+    });
+    if (!filtered.length) {
+      el.innerHTML = `<div class="empty-state" style="color:#718177">No live log lines match the current filter.</div>`;
+      return;
+    }
+    el.innerHTML = filtered.map(formatLogLine).join("");
+    if (state.autoscroll) el.scrollTop = el.scrollHeight;
+  }
+
+  function renderEvents(data) {
+    const items = data.items || [];
+    if (!items.length) {
+      $("events-table-wrap").innerHTML = `<div class="empty-state">No persisted events match the filter.</div>`;
+      return;
+    }
+    $("events-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Time</th><th>Level</th><th>Repository</th><th>Message</th></tr></thead>
+        <tbody>
+          ${items.map((e) => {
+            const lvl = (e.level || "info").toLowerCase();
+            const tone = lvl === "error" ? "danger" : lvl === "warning" ? "warn" : "info";
+            return `
+              <tr>
+                <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(e.ts))}</td>
+                <td>${badge(lvl, tone)}</td>
+                <td>${e.repo ? repoButton(e.repo) : "—"}</td>
+                <td class="mono" style="font-size:12px;overflow-wrap:anywhere">${esc(e.message)}</td>
+              </tr>
+            `;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderAttempts(data) {
+    const items = data.items || [];
+    if (!items.length) {
+      $("attempts-table-wrap").innerHTML = `<div class="empty-state">No pipeline attempts recorded.</div>`;
+      return;
+    }
+    $("attempts-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Status</th><th>Repository</th><th>Stage</th><th>Duration</th><th>Started</th><th>Detail</th></tr></thead>
+        <tbody>
+          ${items.map((a) => {
+            const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
+            const expanded = state.expandedAttempts.has(a.id);
+            const firstLine = (a.detail || "").split("\n")[0];
+            return `
+              <tr class="clickable" data-toggle-attempt="${esc(a.id)}" role="button" tabindex="0">
+                <td>${attemptBadge(a.status)}</td>
+                <td>${a.repo ? repoButton(a.repo) : "—"}</td>
+                <td><span class="badge badge-muted">${esc(a.stage || "—")}</span></td>
+                <td class="mono">${esc(dur)}</td>
+                <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(a.started_at))}</td>
+                <td class="truncate" style="max-width:340px">${esc(firstLine || "—")}</td>
+              </tr>
+              ${expanded && a.detail ? `
+                <tr class="detail-row">
+                  <td colspan="6"><pre class="code-block">${esc(a.detail)}</pre></td>
+                </tr>
+              ` : ""}
+            `;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderNotifications(data) {
+    const items = data.items || [];
+    if (!items.length) {
+      $("notifications-table-wrap").innerHTML = `<div class="empty-state">No notifications sent yet.</div>`;
+      return;
+    }
+    $("notifications-table-wrap").innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Time</th><th>Status</th><th>Kind</th><th>Repository</th><th>Subject</th></tr></thead>
+        <tbody>
+          ${items.map((n) => `
+            <tr>
+              <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(n.ts))}</td>
+              <td>${n.ok ? badge("sent", "ok") : badge("failed", "danger")}</td>
+              <td>${badge(n.kind || "alert", "muted")}</td>
+              <td>${n.repo ? repoButton(n.repo) : "—"}${n.pr_number ? ` <span class="mono">#${esc(n.pr_number)}</span>` : ""}</td>
+              <td>${esc(n.subject || "")}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  // ---- DRAWER ----
+  function closeDrawer() {
+    reqSeq.drawer += 1;
+    state.drawer = null;
+    $("drawer-backdrop").classList.add("hidden");
+    $("detail-drawer").classList.add("hidden");
+  }
+
+  function openDrawerShell(eyebrow, title, extUrl = "") {
+    $("drawer-eyebrow").textContent = eyebrow;
+    $("drawer-title").textContent = title;
+    const link = $("drawer-ext-link");
+    const safe = safeUrl(extUrl);
+    if (safe) {
+      link.href = safe;
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+    $("drawer-tabs").innerHTML = "";
+    $("drawer-body").innerHTML = `<div class="empty-state">Loading details…</div>`;
+    $("drawer-backdrop").classList.remove("hidden");
+    $("detail-drawer").classList.remove("hidden");
+  }
+
+  async function openPrDrawer(repo, number) {
+    const token = ++reqSeq.drawer;
+    openDrawerShell(`Pull Request · ${repo}`, `#${number}`);
+    try {
+      const [owner, name] = repo.split("/");
+      const data = await apiGet(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(number)}`);
+      if (token !== reqSeq.drawer) return;
+      state.drawer = { type: "pr", data, tab: "summary" };
+      $("drawer-title").textContent = `#${data.pr.number} ${data.pr.title || ""}`;
+      const link = $("drawer-ext-link");
+      const safe = safeUrl(data.pr.url);
+      if (safe) { link.href = safe; link.classList.remove("hidden"); }
+      renderPrDrawer();
+    } catch (err) {
+      if (token !== reqSeq.drawer) return;
+      $("drawer-body").innerHTML = `<div class="empty-state">Could not load PR details: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderPrDrawer() {
+    const { data, tab } = state.drawer;
+    const pr = data.pr;
+    const d = data.details;
+    const tabs = [
+      { id: "summary", label: "Summary & Packages" },
+      { id: "verify", label: "Verify Output" },
+      { id: "transcript", label: "Agent Transcript" },
+      { id: "activity", label: `Comments & Attempts (${(data.comments || []).length + (data.attempts || []).length})` },
+    ];
+    $("drawer-tabs").innerHTML = tabs.map((t) =>
+      `<button class="drawer-tab ${tab === t.id ? "active" : ""}" data-dtab="${t.id}" type="button">${esc(t.label)}</button>`
+    ).join("");
+
+    if (tab === "summary") {
+      const updates = Array.isArray(d?.updates) ? d.updates : [];
+      $("drawer-body").innerHTML = `
+        <div class="kv-grid">
+          <div class="kv-card"><div class="kv-label">Status</div><div class="kv-value">${tierBadge(pr.tier)} ${ciBadge(pr.checks_state)}</div></div>
+          <div class="kv-card"><div class="kv-label">Branch</div><div class="kv-value mono">${esc(pr.branch || "—")}</div></div>
+          <div class="kv-card"><div class="kv-label">Model</div><div class="kv-value mono">${esc(d?.model || "not recorded")}</div></div>
+          <div class="kv-card"><div class="kv-label">Reference / Mergeable</div><div class="kv-value mono">${esc(d?.ref_id || "—")} · ${esc(pr.mergeable || "?")}</div></div>
+        </div>
+        ${d?.agent_notes ? `<div><h3 class="section-label">Agent Notes</h3><div class="prose-box">${esc(d.agent_notes)}</div></div>` : ""}
+        <div>
+          <h3 class="section-label">Updated Packages (${updates.length})</h3>
+          ${updates.length ? `
+            <div class="panel"><div class="table-wrap"><table class="data-table">
+              <thead><tr><th>Package</th><th>Manifest</th><th>Change</th></tr></thead>
+              <tbody>
+                ${updates.map((u) => {
+                  const text = typeof u === "string" ? u : `${u.name || ""}`;
+                  const manifest = typeof u === "object" ? (u.manifest || "") : "";
+                  const change = typeof u === "object" ? `${u.current || "?"} → ${u.latest || "?"}` : "";
+                  return `<tr><td class="mono">${esc(text)}</td><td class="mono">${esc(manifest)}</td><td class="mono">${esc(change)}</td></tr>`;
+                }).join("")}
+              </tbody>
+            </table></div></div>
+          ` : `<div class="empty-state">No package metadata stored for this PR.</div>`}
+        </div>
+      `;
+    } else if (tab === "verify") {
+      $("drawer-body").innerHTML = d?.verify_output
+        ? `<h3 class="section-label">Local Verification Output</h3><pre class="code-block">${esc(d.verify_output)}</pre>`
+        : `<div class="empty-state">No verification output stored for this PR.</div>`;
+    } else if (tab === "transcript") {
+      $("drawer-body").innerHTML = d?.transcript
+        ? `<h3 class="section-label">Agent Transcript</h3><pre class="code-block">${esc(d.transcript)}</pre>`
+        : `<div class="empty-state">No agent transcript stored for this PR.</div>`;
+    } else {
+      const comments = data.comments || [];
+      const attempts = data.attempts || [];
+      $("drawer-body").innerHTML = `
+        <div>
+          <h3 class="section-label">Processed Review Comments (${comments.length})</h3>
+          ${comments.length ? comments.map((c) => `
+            <div class="kv-card" style="margin-bottom:8px">
+              <div class="kv-label mono">Comment ${esc(c.comment_id)} · ${esc(fmtDateTime(c.processed_at || c.created_at))}</div>
+              <div class="kv-value">${esc(c.outcome || "processed")}</div>
+            </div>
+          `).join("") : `<div class="empty-state">No review comments handled yet.</div>`}
+        </div>
+        <div>
+          <h3 class="section-label">Related Attempts (${attempts.length})</h3>
+          ${attempts.length ? attempts.map((a) => `
+            <div class="kv-card" style="margin-bottom:8px">
+              <div class="kv-label">${attemptBadge(a.status)} <span class="mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="kv-value mono" style="font-size:12px;margin-top:6px">${esc(a.detail || "—")}</div>
+            </div>
+          `).join("") : `<div class="empty-state">No related attempts recorded.</div>`}
+        </div>
+      `;
+    }
+  }
+
+  async function openRepoDrawer(repo) {
+    if (!repo || !repo.includes("/")) return;
+    const token = ++reqSeq.drawer;
+    openDrawerShell("Repository", repo, `https://github.com/${repo}`);
+    try {
+      const [owner, name] = repo.split("/");
+      const data = await apiGet(`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
+      if (token !== reqSeq.drawer) return;
+      state.drawer = { type: "repo", data, tab: "deps" };
+      renderRepoDrawer();
+    } catch (err) {
+      if (token !== reqSeq.drawer) return;
+      $("drawer-body").innerHTML = `<div class="empty-state">Could not load repository details: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderRepoDrawer() {
+    const { data, tab } = state.drawer;
+    const r = data.repo;
+    const deps = data.deps || [];
+    const setup = data.setup;
+    const jobs = data.jobs || [];
+    const prs = data.prs || [];
+    const attempts = data.attempts || [];
+    const events = data.events || [];
+
+    const tabs = [
+      { id: "deps", label: `Outdated Deps (${deps.length})` },
+      { id: "setup", label: "Build Recipe" },
+      { id: "work", label: `Queue & PRs (${jobs.length + prs.length})` },
+      { id: "history", label: `History (${attempts.length})` },
+    ];
+    $("drawer-tabs").innerHTML = tabs.map((t) =>
+      `<button class="drawer-tab ${tab === t.id ? "active" : ""}" data-dtab="${t.id}" type="button">${esc(t.label)}</button>`
+    ).join("");
+
+    if (tab === "deps") {
+      $("drawer-body").innerHTML = `
+        <div class="kv-grid">
+          <div class="kv-card"><div class="kv-label">Scope</div><div class="kv-value">${r.in_scope ? badge("In scope", "ok") : badge("Excluded", "muted")} ${esc(r.scope_reason || "")}</div></div>
+          <div class="kv-card"><div class="kv-label">Default Branch / Scan</div><div class="kv-value mono">${esc(r.default_branch || "—")} · ${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never scanned")}</div></div>
+        </div>
+        <div>
+          <h3 class="section-label">Outdated Dependencies (${deps.length})</h3>
+          ${deps.length ? `
+            <div class="panel"><div class="table-wrap"><table class="data-table">
+              <thead><tr><th>Package</th><th>Manifest</th><th>Current → Latest</th><th>Kind</th></tr></thead>
+              <tbody>
+                ${deps.map((d) => {
+                  const tone = d.bump_kind === "major" ? "warn" : d.bump_kind === "minor" ? "info" : "ok";
+                  return `
+                    <tr>
+                      <td>
+                        <div class="mono" style="font-weight:500">${esc(d.name)}</div>
+                        <div class="list-sub">${esc(d.ecosystem)} · ${esc(d.action || "manifest")}</div>
+                      </td>
+                      <td class="mono" style="font-size:12px">${esc(d.manifest)}</td>
+                      <td class="mono" style="font-size:12px">${esc(d.current || "?")} → <strong>${esc(d.latest || "?")}</strong></td>
+                      <td>${badge(d.bump_kind || "update", tone)}</td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table></div></div>
+          ` : `<div class="empty-state">No outdated dependencies detected.</div>`}
+        </div>
+      `;
+    } else if (tab === "setup") {
+      $("drawer-body").innerHTML = setup ? `
+        <div class="kv-grid">
+          <div class="kv-card"><div class="kv-label">Status</div><div class="kv-value">${setupBadge(setup.status)}</div></div>
+          <div class="kv-card"><div class="kv-label">Updated</div><div class="kv-value mono">${esc(fmtDateTime(setup.updated_at))}</div></div>
+        </div>
+        ${setup.setup_command ? `<div><h3 class="section-label">Setup Command</h3><pre class="code-block">${esc(setup.setup_command)}</pre></div>` : ""}
+        ${setup.verify_command ? `<div><h3 class="section-label">Verify Command</h3><pre class="code-block">${esc(setup.verify_command)}</pre></div>` : ""}
+        ${setup.notes ? `<div><h3 class="section-label">Notes</h3><div class="prose-box">${esc(setup.notes)}</div></div>` : ""}
+        ${setup.diagnostics ? `<div><h3 class="section-label">Diagnostics</h3><pre class="code-block">${esc(setup.diagnostics)}</pre></div>` : ""}
+        ${setup.verify_output ? `<div><h3 class="section-label">Last Verify Output</h3><pre class="code-block">${esc(setup.verify_output)}</pre></div>` : ""}
+      ` : `<div class="empty-state">No build recipe discovered yet for this repository.</div>`;
+    } else if (tab === "work") {
+      $("drawer-body").innerHTML = `
+        <div>
+          <h3 class="section-label">Queued Jobs (${jobs.length})</h3>
+          ${jobs.length ? jobs.map((j) => `
+            <div class="kv-card" style="margin-bottom:8px">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+                <div>${kindBadge(j.kind, j.priority_label)} ${jobStatusBadge(j.status)}</div>
+                <span class="mono" style="font-size:12px">due ${esc(fmtRelative(j.due))} · est ${esc(fmtDuration(j.estimate))}</span>
+              </div>
+              <div class="list-sub" style="margin-top:6px">${esc(j.reason)}</div>
+              ${payloadChips(j.payload)}
+            </div>
+          `).join("") : `<div class="empty-state">No jobs queued for this repository.</div>`}
+        </div>
+        <div>
+          <h3 class="section-label">Pull Requests (${prs.length})</h3>
+          ${prs.length ? prs.map((p) => `
+            <div class="kv-card clickable" style="margin-bottom:8px;cursor:pointer" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
+              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+                <div>${tierBadge(p.tier)} <strong class="mono">#${esc(p.number)}</strong> ${esc(p.title || "")}</div>
+                ${ciBadge(p.checks_state)}
+              </div>
+            </div>
+          `).join("") : `<div class="empty-state">No pull requests recorded for this repository.</div>`}
+        </div>
+      `;
+    } else {
+      $("drawer-body").innerHTML = `
+        <div>
+          <h3 class="section-label">Recent Attempts (${attempts.length})</h3>
+          ${attempts.length ? attempts.map((a) => `
+            <div class="kv-card" style="margin-bottom:8px">
+              <div class="kv-label">${attemptBadge(a.status)} <span class="mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="kv-value mono" style="font-size:12px;margin-top:5px">${esc(a.detail || "—")}</div>
+            </div>
+          `).join("") : `<div class="empty-state">No attempts yet.</div>`}
+        </div>
+        <div>
+          <h3 class="section-label">Recent Events (${events.length})</h3>
+          ${events.length ? events.map((e) => `
+            <div class="kv-card" style="margin-bottom:6px">
+              <div class="kv-label mono">${esc(fmtDateTime(e.ts))} · ${esc(e.level || "info")}</div>
+              <div class="kv-value mono" style="font-size:12px">${esc(e.message)}</div>
+            </div>
+          `).join("") : `<div class="empty-state">No events recorded.</div>`}
+        </div>
+      `;
+    }
+  }
+
+  // ---- SSE LIVE STREAM ----
+  function recordStreamError(kind, err) {
+    const detail = err && err.message ? `${err.name || "Error"}: ${err.message}` : "invalid event payload";
+    console.warn(`SSE ${kind} message dropped:`, detail);
+    state.logs.push({
+      ts: Date.now() / 1000,
+      level: "error",
+      message: `SSE ${kind} message dropped (${detail})`,
+    });
+    if (state.logs.length > 600) state.logs.splice(0, state.logs.length - 600);
+    $("nav-count-logs").textContent = state.logs.length;
+    renderOverviewLogs();
+    if (state.view === "logs" && state.filters.activityTab === "console") {
+      renderConsole();
+    }
+  }
+
+  function connectSSE() {
+    if (state.eventSource) state.eventSource.close();
+    const conn = $("conn-indicator");
+    conn.dataset.state = "connecting";
+    $("conn-label").textContent = "Connecting";
+
+    const es = new EventSource(`/api/stream?since=${state.lastLogSeq}`);
+    state.eventSource = es;
+
+    es.onopen = () => {
+      conn.dataset.state = "live";
+      $("conn-label").textContent = "Live · SSE";
+    };
+
+    es.addEventListener("state", (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        if (state.overview) {
+          state.overview.service = { ...state.overview.service, ...snap };
+          state.overview.active_job = snap.active_job;
+          renderChrome(state.overview);
+          renderHero(state.overview);
+        }
+        scheduleRefresh(350);
+      } catch (err) {
+        recordStreamError("state", err);
+      }
+    });
+
+    es.addEventListener("log", (ev) => {
+      try {
+        const entry = JSON.parse(ev.data);
+        if (entry.seq && entry.seq <= state.lastLogSeq) return;
+        state.lastLogSeq = Math.max(state.lastLogSeq, entry.seq || 0);
+        state.logs.push(entry);
+        if (state.logs.length > 600) state.logs.splice(0, state.logs.length - 600);
+        $("nav-count-logs").textContent = state.logs.length;
+        if (state.overview && state.overview.active_job && entry.message) {
+          state.overview.active_job.step = entry.message.split("\n")[0].slice(0, 200);
+          const stepEl = document.querySelector(".hero-step");
+          if (stepEl && state.overview.active_job) stepEl.textContent = state.overview.active_job.step;
+        }
+        renderOverviewLogs();
+        if (state.view === "logs" && state.filters.activityTab === "console") {
+          renderConsole();
+        }
+      } catch (err) {
+        recordStreamError("log", err);
+      }
+    });
+
+    es.onerror = () => {
+      conn.dataset.state = "reconnecting";
+      $("conn-label").textContent = "Reconnecting…";
+    };
+  }
+
+  function debounce(fn, ms = 200) {
+    let timer = null;
+    return () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn();
+      }, ms);
+    };
+  }
+
+  let debounceTimer = null;
+  function scheduleRefresh(ms = 400) {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      refreshActiveView();
+    }, ms);
+  }
+
+  // ---- VIEW SWITCHING & EVENTS ----
+  const VIEW_TITLES = {
+    overview: "Overview",
+    queue: "Work Queue",
+    prs: "Pull Requests",
+    repos: "Repositories",
+    logs: "Activity & Logs",
+  };
+
+  function switchView(view, subtab = null) {
+    state.view = view;
+    document.querySelectorAll(".nav-item").forEach((b) =>
+      b.classList.toggle("active", b.dataset.view === view)
+    );
+    document.querySelectorAll(".view").forEach((s) =>
+      s.classList.toggle("active", s.id === `view-${view}`)
+    );
+    $("view-title").textContent = VIEW_TITLES[view] || view;
+    if (view === "logs" && subtab) setActivityTab(subtab);
+    refreshActiveView();
+  }
+
+  function setActivityTab(tab) {
+    state.filters.activityTab = tab;
+    document.querySelectorAll("#activity-tabs .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.atab === tab)
+    );
+    ["console", "events", "attempts", "notifications"].forEach((t) => {
+      $(`panel-${t}`).classList.toggle("hidden", t !== tab);
+    });
+    $("log-level-filter").classList.toggle("hidden", !["console", "events"].includes(tab));
+    $("attempt-status-filter").classList.toggle("hidden", tab !== "attempts");
+    $("log-autoscroll-btn").classList.toggle("hidden", tab !== "console");
+    $("activity-search").classList.toggle("hidden", tab === "notifications");
+    refreshActivitySubtab();
+  }
+
+  function bindEvents() {
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    $("refresh-btn").addEventListener("click", () => refreshActiveView());
+    $("drawer-close").addEventListener("click", closeDrawer);
+    $("drawer-backdrop").addEventListener("click", closeDrawer);
+
+    const authForm = $("auth-form");
+    if (authForm) {
+      let authPending = false;
+      let authSeq = 0;
+      const tokenInput = $("auth-token-input");
+      const submitBtn = authForm.querySelector('button[type="submit"]');
+      authForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (authPending) return;
+        const token = tokenInput.value.trim();
+        if (!token) return;
+        authPending = true;
+        const seq = ++authSeq;
+        tokenInput.disabled = true;
+        if (submitBtn) submitBtn.disabled = true;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error("Auth timed out")), 15000);
+        try {
+          const resp = await fetch("/api/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+            signal: controller.signal,
+          });
+          if (seq !== authSeq) return;
+          if (!resp.ok) {
+            if (resp.status === 401 || resp.status === 403) {
+              showAuthGate("Invalid access token.");
+            } else if (resp.status === 429) {
+              showAuthGate("Too many failed attempts. Wait a minute and try again.");
+            } else {
+              showAuthGate(`Sign-in failed: server returned HTTP ${resp.status}.`);
+            }
+            return;
+          }
+          hideAuthGate();
+          await refreshActiveView();
+          connectSSE();
+        } catch (err) {
+          if (seq !== authSeq) return;
+          showAuthGate(`Sign-in failed: ${err.message}`);
+        } finally {
+          clearTimeout(timer);
+          authPending = false;
+          tokenInput.disabled = false;
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+    }
+
+    function activateElement(target) {
+      if (target.closest("[data-stop]")) return;
+
+      const jump = target.closest("[data-jump]");
+      if (jump) {
+        const dest = jump.dataset.jump;
+        if (dest === "attempts") switchView("logs", "attempts");
+        else switchView(dest);
+        return;
+      }
+
+      const dtab = target.closest("[data-dtab]");
+      if (dtab && state.drawer) {
+        state.drawer.tab = dtab.dataset.dtab;
+        if (state.drawer.type === "pr") renderPrDrawer();
+        else renderRepoDrawer();
+        return;
+      }
+
+      const prEl = target.closest("[data-open-pr]");
+      if (prEl) {
+        openPrDrawer(prEl.dataset.openPr, Number(prEl.dataset.prNum));
+        return;
+      }
+
+      const repoEl = target.closest("[data-open-repo]");
+      if (repoEl && repoEl.dataset.openRepo) {
+        openRepoDrawer(repoEl.dataset.openRepo);
+        return;
+      }
+
+      const attEl = target.closest("[data-toggle-attempt]");
+      if (attEl) {
+        const id = Number(attEl.dataset.toggleAttempt);
+        if (state.expandedAttempts.has(id)) state.expandedAttempts.delete(id);
+        else state.expandedAttempts.add(id);
+        if (state.attempts) renderAttempts(state.attempts);
+      }
+    }
+
+    // Delegated clicks & keyboard activation for jump links, drawers, expandable rows
+    document.body.addEventListener("click", (ev) => activateElement(ev.target));
+    document.body.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const interactive = ev.target.closest('.clickable[role="button"]');
+      if (!interactive || ev.target !== interactive) return;
+      ev.preventDefault();
+      activateElement(interactive);
+    });
+
+    const debouncedQueue = debounce(refreshQueue, 200);
+    const debouncedPrs = debounce(refreshPrs, 200);
+    const debouncedRepos = debounce(refreshRepos, 200);
+    const debouncedActivity = debounce(refreshActivitySubtab, 200);
+
+    // Queue filters
+    $("queue-status-chips").addEventListener("click", (ev) => {
+      const chip = ev.target.closest("[data-qstatus]");
+      if (!chip) return;
+      state.filters.queueStatus = chip.dataset.qstatus;
+      $("queue-status-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      refreshQueue();
+    });
+    $("queue-kind-seg").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-qkind]");
+      if (!btn) return;
+      state.filters.queueKind = btn.dataset.qkind;
+      $("queue-kind-seg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      refreshQueue();
+    });
+    $("queue-search").addEventListener("input", (ev) => {
+      state.filters.queueSearch = ev.target.value;
+      debouncedQueue();
+    });
+
+    // PR filters
+    $("pr-state-chips").addEventListener("click", (ev) => {
+      const chip = ev.target.closest("[data-prstate]");
+      if (!chip) return;
+      state.filters.prState = chip.dataset.prstate;
+      $("pr-state-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      refreshPrs();
+    });
+    $("pr-search").addEventListener("input", (ev) => {
+      state.filters.prSearch = ev.target.value;
+      debouncedPrs();
+    });
+
+    // Repo filters
+    $("repo-scope-chips").addEventListener("click", (ev) => {
+      const chip = ev.target.closest("[data-rscope]");
+      if (!chip) return;
+      state.filters.repoScope = chip.dataset.rscope;
+      $("repo-scope-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      refreshRepos();
+    });
+    $("repo-sort").addEventListener("change", (ev) => {
+      state.filters.repoSort = ev.target.value;
+      if (state.repos) renderRepos(state.repos);
+    });
+    $("repo-search").addEventListener("input", (ev) => {
+      state.filters.repoSearch = ev.target.value;
+      debouncedRepos();
+    });
+
+    // Activity filters
+    $("activity-tabs").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-atab]");
+      if (btn) setActivityTab(btn.dataset.atab);
+    });
+    $("log-level-filter").addEventListener("change", (ev) => {
+      state.filters.logLevel = ev.target.value;
+      refreshActivitySubtab();
+    });
+    $("attempt-status-filter").addEventListener("change", (ev) => {
+      state.filters.attemptStatus = ev.target.value;
+      refreshActivitySubtab();
+    });
+    $("activity-search").addEventListener("input", (ev) => {
+      state.filters.activitySearch = ev.target.value;
+      debouncedActivity();
+    });
+    $("log-autoscroll-btn").addEventListener("click", () => {
+      state.autoscroll = !state.autoscroll;
+      $("log-autoscroll-btn").textContent = `Auto-scroll: ${state.autoscroll ? "On" : "Off"}`;
+      if (state.autoscroll) renderConsole();
+    });
+
+    // Keyboard shortcuts
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        closeDrawer();
+        return;
+      }
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+      if (ev.key === "/") {
+        ev.preventDefault();
+        const searchMap = { queue: "queue-search", prs: "pr-search", repos: "repo-search", logs: "activity-search" };
+        const el = $(searchMap[state.view]);
+        if (el && !el.classList.contains("hidden")) el.focus();
+      } else if (ev.key === "r") {
+        refreshActiveView();
+      }
+    });
+  }
+
+  // Live 1s elapsed timer tick for active job & uptime
+  function startTicker() {
+    setInterval(() => {
+      const active = state.overview?.active_job;
+      if (active && active.started_at) {
+        const el = $("hero-elapsed");
+        if (el) el.textContent = fmtDuration(Date.now() / 1000 - active.started_at);
+      }
+      const started = state.overview?.service?.started_at;
+      if (started) {
+        $("service-uptime").textContent = fmtDuration(Date.now() / 1000 - started);
+      }
+    }, 1000);
+
+    // Periodic background refresh for SQLite state (queue due times, attempts, PRs)
+    state.refreshTimer = setInterval(() => {
+      if (!document.hidden) refreshActiveView();
+    }, 10000);
+  }
+
+  async function boot() {
+    initTheme();
+    bindEvents();
+    await refreshActiveView();
+    connectSSE();
+    startTicker();
+  }
+
+  boot();
+})();
