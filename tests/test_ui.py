@@ -1,0 +1,497 @@
+"""Tests for the ``sadoc serve`` live status UI, API, and SSE stream."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from datetime import time as dt_time
+from unittest.mock import Mock
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from sadoc import cli, service
+from sadoc import config as config_mod
+from sadoc.config import Config, Service
+from sadoc.jobqueue import Queue
+from sadoc.state import State
+from sadoc.ui import ActivityHub, UIServer
+
+
+def _get_json(url: str) -> tuple[int, dict]:
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _get_raw(url: str) -> tuple[int, dict[str, str], bytes]:
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        return resp.status, dict(resp.headers.items()), resp.read()
+
+
+def _seed_state(db_path):
+    now = time.time()
+    state = State(db_path)
+    state.record_scope(
+        [
+            ("acme", "web", "main", 0, 0, "2026-11-28T10:00:00Z", 1, "in scope"),
+            ("acme", "api", "main", 0, 0, "2026-11-20T10:00:00Z", 1, "in scope"),
+            ("acme", "old-fork", "main", 1, 0, "2024-01-01T00:00:00Z", 0, "fork"),
+        ]
+    )
+    state.conn.execute(
+        "UPDATE repos SET last_scan_at=? WHERE owner='acme' AND name='web'", (now - 1800,)
+    )
+    state.record_dep(
+        "acme/web",
+        {
+            "manifest": "package.json",
+            "ecosystem": "npm",
+            "name": "vite",
+            "section": "devDependencies",
+            "kind": "dev",
+            "current": "5.4.0",
+            "latest": "6.0.0",
+            "bump_kind": "major",
+            "action": "manifest",
+            "installed": "5.4.0",
+            "constraint": "^5.4.0",
+        },
+    )
+    state.record_dep(
+        "acme/web",
+        {
+            "manifest": "package.json",
+            "ecosystem": "npm",
+            "name": "lodash",
+            "section": "dependencies",
+            "kind": "runtime",
+            "current": "4.17.20",
+            "latest": "4.17.21",
+            "bump_kind": "patch",
+            "action": "manifest",
+            "installed": "4.17.20",
+            "constraint": "^4.17.20",
+        },
+    )
+    state.record_setup(
+        "acme/web",
+        verify_command="npm test",
+        setup_command="npm ci",
+        prerequisites="node 22",
+        notes="All green locally.",
+        status="ok",
+        verify_output="PASS 42 tests",
+    )
+    state.record_pr(
+        "acme/web",
+        17,
+        tier="A",
+        title="chore(deps): update 2 dependencies",
+        url="https://github.com/acme/web/pull/17",
+        branch="sadoc/deps-a",
+        state="open",
+        checks_state="success",
+        mergeable="MERGEABLE",
+        review_decision="APPROVED",
+        ci_attempts=1,
+    )
+    state.record_pr(
+        "acme/api",
+        9,
+        tier="B",
+        title="feat(deps)!: update major",
+        url="https://github.com/acme/api/pull/9",
+        branch="sadoc/deps-b",
+        state="merged",
+        auto_merged=1,
+        checks_state="success",
+    )
+    state.record_pr_details(
+        "acme/web",
+        17,
+        ref_id="ref-17",
+        tier="A",
+        model="qwen-local",
+        base_url="http://secret-host:8080/v1",
+        branch="sadoc/deps-a",
+        updates=json.dumps(
+            [
+                {
+                    "name": "lodash",
+                    "manifest": "package.json",
+                    "current": "4.17.20",
+                    "latest": "4.17.21",
+                }
+            ]
+        ),
+        agent_notes="Updated lodash cleanly.",
+        verify_output="npm test -> OK",
+        transcript="user: bump deps\nassistant: done",
+    )
+    state.mark_comment_processed("acme/web", 17, "c-101", "replied with clarification")
+    att = state.start_attempt("acme/web", "tier_a", pr_number=17)
+    state.end_attempt(att, "pr_opened", "https://github.com/acme/web/pull/17")
+    att2 = state.start_attempt("acme/api", "tier_b")
+    state.end_attempt(att2, "failed", "tests failed on line 42")
+    state.log("opened PR #17", repo="acme/web", level="info")
+    state.log("verification failed", repo="acme/api", level="error")
+    state.record_notification(
+        "k-1", "acme/web", 17, "pr_opened", "[Sadoc] Opened PR #17", sent_id="msg-1", ok=True
+    )
+
+    queue = Queue(state.conn)
+    queue.sync(["acme/web", "acme/api"], [("acme/web", 17)], now - 120)
+    scan = queue.claim(now - 120, None, True)
+    queue.scanned(
+        scan,
+        [
+            ("sec", 90, {"touch": ["package.json"], "toolchain": None}),
+            ("tool", 50, {"touch": ["mise.toml"], "toolchain": "node"}),
+        ],
+        now + 3600,
+        12.0,
+        "updates detected",
+    )
+    state.conn.execute(
+        "CREATE TABLE IF NOT EXISTS service_budget (day TEXT PRIMARY KEY, submissions INTEGER)"
+    )
+    state.conn.execute("INSERT INTO service_budget VALUES (date('now'), 2)")
+    state.conn.commit()
+    return state
+
+
+def test_service_ui_config_defaults_and_validation(tmp_path):
+    default_cfg = config_mod.load(tmp_path / "missing.toml")
+    assert default_cfg.service.ui is True
+    assert default_cfg.service.ui_host == "127.0.0.1"
+    assert default_cfg.service.ui_port == 8765
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        textwrap.dedent(
+            """
+            [service]
+            window = "22:00-06:00"
+            timezone = "Europe/Warsaw"
+            ui = false
+            ui_host = "0.0.0.0"
+            ui_port = 9100
+            """
+        )
+    )
+    cfg = config_mod.load(cfg_path)
+    assert cfg.service.ui is False
+    assert cfg.service.ui_host == "0.0.0.0"
+    assert cfg.service.ui_port == 9100
+
+    for bad in ("ui = 'yes'", "ui_host = ''", "ui_port = -1", "ui_port = 70000", "ui_port = true"):
+        cfg_path.write_text(f"[service]\n{bad}\n")
+        with pytest.raises(config_mod.ConfigError):
+            config_mod.load(cfg_path)
+
+
+def test_ui_serves_assets_healthz_and_security_headers(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    hub = ActivityHub()
+    server = UIServer(cfg, tmp_path / "missing.db", hub)
+    url = server.start()
+    try:
+        for path, ctype_prefix in (
+            ("/", "text/html"),
+            ("/assets/app.css", "text/css"),
+            ("/assets/app.js", "application/javascript"),
+            ("/assets/logo.png", "image/png"),
+        ):
+            status, headers, body = _get_raw(f"{url}{path}")
+            assert status == 200
+            assert headers["Content-Type"].startswith(ctype_prefix)
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert headers["X-Frame-Options"] == "DENY"
+            assert "Content-Security-Policy" in headers
+            assert len(body) > 0
+
+        # Empty/missing DB should still return clean JSON across endpoints.
+        for endpoint in (
+            "/healthz",
+            "/api/overview",
+            "/api/queue",
+            "/api/prs",
+            "/api/repos",
+            "/api/attempts",
+            "/api/events",
+            "/api/notifications",
+            "/api/logs",
+        ):
+            status, data = _get_json(f"{url}{endpoint}")
+            assert status == 200
+            assert isinstance(data, dict)
+
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{url}/api/does-not-exist", timeout=5)
+        assert exc.value.code == 404
+    finally:
+        server.stop()
+
+
+def test_ui_api_projections_for_populated_database(tmp_path):
+    db_path = tmp_path / "state.db"
+    state = _seed_state(db_path)
+    state.close()
+
+    cfg = Config(
+        max_prs_per_night=5,
+        service=Service(
+            start=dt_time(0, 0),
+            end=dt_time(23, 59),
+            timezone=ZoneInfo("UTC"),
+            ui=True,
+            ui_host="127.0.0.1",
+            ui_port=0,
+        ),
+    )
+    hub = ActivityHub()
+    hub.set_phase("idle")
+    hub.record_log("\x1b[32mgreen build\x1b[0m", repo="acme/web", level="info")
+    server = UIServer(cfg, db_path, hub)
+    url = server.start()
+    try:
+        _, overview = _get_json(f"{url}/api/overview")
+        assert overview["service"]["phase"] == "idle"
+        assert overview["service"]["window"] == "00:00-23:59"
+        assert overview["counts"]["repos_in_scope"] == 2
+        assert overview["counts"]["repos_excluded"] == 1
+        assert overview["counts"]["outdated_total"] == 2
+        assert overview["counts"]["outdated_major"] == 1
+        assert overview["counts"]["outdated_patch"] == 1
+        assert overview["counts"]["prs_open"] == 1
+        assert overview["counts"]["prs_merged"] == 1
+        assert overview["counts"]["prs_auto_merged"] == 1
+        assert overview["budget"]["used"] == 2
+        assert overview["budget"]["limit"] == 5
+
+        _, queue_data = _get_json(f"{url}/api/queue?kind=update")
+        labels = {item["priority_label"] for item in queue_data["items"]}
+        assert labels == {"security", "toolchain"}
+
+        _, prs_data = _get_json(f"{url}/api/prs?state=all")
+        assert prs_data["counts"]["open"] == 1
+        assert prs_data["counts"]["merged"] == 1
+
+        _, pr_detail = _get_json(f"{url}/api/prs/acme/web/17")
+        assert pr_detail["pr"]["number"] == 17
+        assert pr_detail["details"]["model"] == "qwen-local"
+        assert "base_url" not in pr_detail["details"]
+        assert pr_detail["details"]["verify_output"] == "npm test -> OK"
+        assert pr_detail["details"]["transcript"] == "user: bump deps\nassistant: done"
+        assert len(pr_detail["details"]["updates"]) == 1
+        assert len(pr_detail["comments"]) == 1
+
+        _, repos_in = _get_json(f"{url}/api/repos?scope=in")
+        assert [r["repo"] for r in repos_in["items"]] == ["acme/web", "acme/api"]
+        assert repos_in["items"][0]["setup_status"] == "ok"
+
+        _, repos_out = _get_json(f"{url}/api/repos?scope=out")
+        assert [r["repo"] for r in repos_out["items"]] == ["acme/old-fork"]
+
+        _, repo_detail = _get_json(f"{url}/api/repos/acme/web")
+        assert len(repo_detail["deps"]) == 2
+        assert repo_detail["setup"]["verify_command"] == "npm test"
+        assert len(repo_detail["prs"]) == 1
+
+        _, logs_data = _get_json(f"{url}/api/logs")
+        assert logs_data["items"][0]["message"] == "green build"
+
+        _, attempts_data = _get_json(f"{url}/api/attempts?status=failed")
+        assert len(attempts_data["items"]) == 1
+        assert attempts_data["items"][0]["repo"] == "acme/api"
+
+        _, events_data = _get_json(f"{url}/api/events?level=error")
+        assert len(events_data["items"]) == 1
+
+        _, notifs_data = _get_json(f"{url}/api/notifications")
+        assert len(notifs_data["items"]) == 1
+
+        with pytest.raises(urllib.error.HTTPError) as bad_pr:
+            urllib.request.urlopen(f"{url}/api/prs/acme/web/notanint", timeout=5)
+        assert bad_pr.value.code == 400
+    finally:
+        server.stop()
+
+
+def test_sse_stream_delivers_live_events_and_closes_cleanly(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    hub = ActivityHub()
+    server = UIServer(cfg, tmp_path / "empty.db", hub)
+    url = server.start()
+    parsed = urlparse(url)
+
+    received: list[tuple[str, dict]] = []
+    ready = threading.Event()
+
+    def reader():
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request("GET", "/api/stream")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        event_name = ""
+        while True:
+            raw = resp.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8").strip()
+            if line.startswith("event: "):
+                event_name = line[7:]
+            elif line.startswith("data: "):
+                received.append((event_name, json.loads(line[6:])))
+                if len(received) >= 3:
+                    ready.set()
+        conn.close()
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        time.sleep(0.1)
+        hub.job_started(
+            {
+                "key": "scan:acme/web",
+                "kind": "scan",
+                "repo": "acme/web",
+                "priority": 20,
+                "estimate": 30.0,
+                "reason": "new repository",
+                "attempts": 0,
+                "payload": "{}",
+            }
+        )
+        hub.record_log("scanning manifests", repo="acme/web", level="info")
+        assert ready.wait(timeout=3)
+    finally:
+        server.stop()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+
+    events = [name for name, _ in received]
+    assert "state" in events
+    assert "log" in events
+    log_payloads = [payload for name, payload in received if name == "log"]
+    assert any(
+        p["message"] == "scanning manifests" and p["repo"] == "acme/web" for p in log_payloads
+    )
+
+
+def test_serve_runs_ui_captures_logs_and_cleans_up(tmp_path, monkeypatch):
+    cfg = Config(
+        state_db=tmp_path / "state.db",
+        workdir=tmp_path / "work",
+        service=Service(ui=True, ui_host="127.0.0.1", ui_port=0),
+    )
+    cfg.workdir.mkdir(parents=True, exist_ok=True)
+
+    seen_url: list[str] = []
+    started = threading.Event()
+    stop_event = threading.Event()
+    worker_holder: list[Mock] = []
+
+    def fake_log(msg, *args, **kwargs):
+        if isinstance(msg, str) and msg.startswith("UI listening on "):
+            seen_url.append(msg.removeprefix("UI listening on ").strip())
+            started.set()
+
+    # Avoid real signal installation in background thread and stop cleanly on demand.
+    monkeypatch.setattr(service.signal, "signal", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "Event", lambda: stop_event)
+    monkeypatch.setattr(service.Service, "tick", lambda self: False)
+
+    rc_holder: list[int] = []
+
+    def run_serve():
+        state = State(cfg.state_db)
+        try:
+            worker = Mock(cfg=cfg, state=state)
+            worker.log = fake_log
+            worker_holder.append(worker)
+            rc_holder.append(service.serve(worker))
+        finally:
+            state.close()
+
+    t = threading.Thread(target=run_serve, daemon=True)
+    t.start()
+    try:
+        assert started.wait(timeout=5), "UI server did not announce its listening URL"
+        url = seen_url[0]
+        status, health = _get_json(f"{url}/healthz")
+        assert status == 200
+        assert health["status"] == "ok"
+
+        worker_holder[0].log("custom pipeline step", repo="acme/web")
+        _, logs = _get_json(f"{url}/api/logs")
+        assert any(entry["message"] == "custom pipeline step" for entry in logs["items"])
+    finally:
+        stop_event.set()
+        t.join(timeout=5)
+
+    assert rc_holder == [0]
+    assert worker_holder[0].log is fake_log
+
+
+def test_serve_returns_error_when_ui_port_is_busy(tmp_path, monkeypatch):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    busy_port = sock.getsockname()[1]
+    try:
+        cfg = Config(
+            state_db=tmp_path / "state.db",
+            workdir=tmp_path / "work",
+            service=Service(ui=True, ui_host="127.0.0.1", ui_port=busy_port),
+        )
+        cfg.workdir.mkdir(parents=True, exist_ok=True)
+        state = State(cfg.state_db)
+        messages: list[str] = []
+        worker = Mock(cfg=cfg, state=state)
+        worker.log = lambda msg, *a, **kw: messages.append(msg)
+        try:
+            assert service.serve(worker) == 1
+            assert any("could not start UI" in m for m in messages)
+        finally:
+            state.close()
+    finally:
+        sock.close()
+
+
+def test_cli_cmd_serve_forwards_ui_flags(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_serve(worker):
+        captured["service"] = worker.cfg.service
+        return 0
+
+    monkeypatch.setattr(service, "serve", fake_serve)
+    cfg = Config(state_db=tmp_path / "state.db")
+    state = State(cfg.state_db)
+    try:
+        args = Mock(host="0.0.0.0", port=9090, no_ui=False)
+        assert cli.cmd_serve(args, cfg, Mock(), state) == 0
+        assert captured["service"].ui is True
+        assert captured["service"].ui_host == "0.0.0.0"
+        assert captured["service"].ui_port == 9090
+
+        args_disabled = Mock(host=None, port=None, no_ui=True)
+        assert cli.cmd_serve(args_disabled, cfg, Mock(), state) == 0
+        assert captured["service"].ui is False
+
+        args_bad_port = Mock(host=None, port=70000, no_ui=False)
+        assert cli.cmd_serve(args_bad_port, cfg, Mock(), state) == 2
+
+        cfg_untouched = replace(cfg)
+        assert cfg_untouched.service.ui_port == 8765
+    finally:
+        state.close()

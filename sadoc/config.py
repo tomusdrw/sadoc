@@ -34,6 +34,9 @@ class Service:
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     min_interval_hours: int = 12
     max_interval_hours: int = 720
+    ui: bool = True
+    ui_host: str = "127.0.0.1"
+    ui_port: int = 8765
 
 
 def _service_from(data: object) -> Service:
@@ -64,7 +67,16 @@ def _service_from(data: object) -> Service:
         raise ConfigError(
             "service interval bounds must be positive whole hours, minimum <= maximum"
         )
-    return Service(start, end, zone, minimum, maximum)
+    ui = data.get("ui", Service.ui)
+    if type(ui) is not bool:
+        raise ConfigError("service.ui must be a boolean")
+    ui_host = data.get("ui_host", Service.ui_host)
+    if not isinstance(ui_host, str) or not ui_host.strip():
+        raise ConfigError("service.ui_host must be a non-empty string")
+    ui_port = data.get("ui_port", Service.ui_port)
+    if type(ui_port) is not int or not 0 <= ui_port <= 65535:
+        raise ConfigError("service.ui_port must be an integer from 0 to 65535")
+    return Service(start, end, zone, minimum, maximum, ui, ui_host.strip(), ui_port)
 
 
 @dataclass

@@ -38,10 +38,11 @@ Homepage = "https://github.com/tomusdrw/sadoc"
 Issues = "https://github.com/tomusdrw/sadoc/issues"
 
 [tool.setuptools]
-packages = ["sadoc"]
+packages = ["sadoc", "sadoc.web"]
 
 [tool.setuptools.package-data]
 sadoc = ["logo.png"]
+"sadoc.web" = ["*.html", "*.css", "*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

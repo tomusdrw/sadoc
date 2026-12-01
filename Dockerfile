@@ -30,6 +30,7 @@ COPY bin/sadoc bin/sadoc
 COPY deploy/pi /usr/local/bin/pi
 COPY deploy/image-smoke.py /opt/sadoc/image-smoke.py
 ENV PATH="/opt/sadoc/bin:${PATH}" HOME=/home/node PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EXPOSE 8765
 USER node
 ENTRYPOINT ["sadoc"]
 CMD ["serve"]
