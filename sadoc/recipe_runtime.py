@@ -335,19 +335,38 @@ class RecipeRuntime:
             return result
 
     def postgres_pipe(self, name: str, stream: socket.socket) -> subprocess.Popen:
-        """A byte stream through the named job database container, independent of host ports."""
+        """Relay to the private loopback mapping of this session's live database."""
         with self._lock:
             if self._closing.is_set() or not name or name != self._db_alias:
                 raise ValueError("unowned database container")
             self._pipes = [p for p in self._pipes if p.poll() is None]
             if len(self._pipes) >= 64:
                 raise ValueError("too many database connections")
-            pipe = self._spawn(
-                ["exec", "-i", self._database, "busybox", "nc", "127.0.0.1", "5432"],
-                stream,
-                stream,
-                subprocess.DEVNULL,
-            )
+
+            def current_port():
+                mapping = self._podman(["port", self._database, "5432/tcp"], 5)
+                match = re.fullmatch(r"127[.]0[.]0[.]1:([0-9]{1,5})", mapping["stdout"].strip())
+                if mapping["code"] or not match or not 1 <= int(match[1]) <= 65535:
+                    raise ValueError("missing loopback port for the job database")
+                return int(match[1])
+
+            port = current_port()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as database:
+                # The container could exit and release its port during connect.
+                # Verify ownership before giving the relay either byte stream.
+                if current_port() != port:
+                    raise ValueError("job database port changed during connect")
+                database.settimeout(None)
+                pipe = subprocess.Popen(
+                    ["/usr/bin/socat", "STDIO", f"FD:{database.fileno()}"],
+                    pass_fds=(database.fileno(),),
+                    stdin=stream,
+                    stdout=stream,
+                    stderr=subprocess.DEVNULL,
+                    cwd="/",
+                    env={},
+                    start_new_session=True,
+                )
             self._pipes.append(pipe)
             return pipe
 

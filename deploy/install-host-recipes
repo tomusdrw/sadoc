@@ -16,7 +16,7 @@ base=/var/lib/sadoc-shared
 code=/usr/local/lib/sadoc-host
 key=/etc/sadoc/github-app.pem
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
-for cmd in podman openssl python3 runuser getsubids setfacl loginctl systemctl newuidmap newgidmap; do
+for cmd in podman socat openssl python3 runuser getsubids setfacl loginctl systemctl newuidmap newgidmap; do
     command -v "$cmd" >/dev/null || fail "Missing host command: $cmd"
 done
 /usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newer required"'

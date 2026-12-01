@@ -208,26 +208,43 @@ def test_database_stream_is_bound_to_session_container(runner, monkeypatch):
     assert rt.run(["network", "create", "--disable-dns", NETWORK], root, 1)["code"] == 0
     assert rt.run(PG, root, 1)["code"] == 0
     host_name = calls[-1][calls[-1].index("--name") + 1]
-    result = subprocess.Popen(["true"], start_new_session=True)
-    observed = []
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
 
-    def spawn(args, stdin, stdout, stderr):
-        observed.append((args, stdin, stdout, stderr))
-        return result
+        def mapping(args, timeout, **kwargs):
+            assert args == ["port", host_name, "5432/tcp"]
+            return {"code": 0, "stdout": f"127.0.0.1:{port}\n"}
 
-    monkeypatch.setattr(rt, "_spawn", spawn)
-    client, server = socket.socketpair()
-    with client, server:
-        assert rt.postgres_pipe(DATABASE, server) is result
-        assert observed == [
-            (
-                ["exec", "-i", host_name, "busybox", "nc", "127.0.0.1", "5432"],
-                server,
-                server,
-                subprocess.DEVNULL,
-            )
-        ]
+        monkeypatch.setattr(rt, "_podman", mapping)
+        observed = []
+
+        def spawn(args, **kw):
+            observed.append((args, kw))
+            return result
+
+        result = subprocess.Popen(["true"], start_new_session=True)
+        monkeypatch.setattr(subprocess, "Popen", spawn)
+        client, server = socket.socketpair()
+        with client, server:
+            assert rt.postgres_pipe(DATABASE, server) is result
+            args, kw = observed[0]
+            assert args == ["/usr/bin/socat", "STDIO", f"FD:{kw['pass_fds'][0]}"]
+            assert kw["stdin"] is server and kw["stdout"] is server
+    monkeypatch.setattr(rt, "_podman", lambda *a, **k: {"code": 0})
     assert result.wait(timeout=3) == 0
+
+
+@pytest.mark.parametrize("published", ["0.0.0.0:1234", "127.0.0.1:0", "127.0.0.1:65536", ""])
+def test_database_relay_refuses_unexpected_port(runner, monkeypatch, published):
+    rt, root, _ = runner
+    assert rt.run(["network", "create", "--disable-dns", NETWORK], root, 1)["code"] == 0
+    assert rt.run(PG, root, 1)["code"] == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "_podman", lambda *a: {"code": 0, "stdout": published})
+        with pytest.raises(ValueError, match="missing loopback port"):
+            rt.postgres_pipe(DATABASE, None)
 
 
 def test_runtime_launch_uses_clean_fixed_environment(tmp_path, monkeypatch):
