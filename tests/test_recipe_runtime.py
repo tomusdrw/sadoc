@@ -213,7 +213,10 @@ def test_database_stream_is_bound_to_session_container(runner, monkeypatch):
         listener.listen()
         port = listener.getsockname()[1]
 
+        lookups = []
+
         def mapping(args, timeout, **kwargs):
+            lookups.append(args)
             assert args == ["port", host_name, "5432/tcp"]
             return {"code": 0, "stdout": f"127.0.0.1:{port}\n"}
 
@@ -232,6 +235,8 @@ def test_database_stream_is_bound_to_session_container(runner, monkeypatch):
             args, kw = observed[0]
             assert args == ["/usr/bin/socat", "STDIO", f"FD:{kw['pass_fds'][0]}"]
             assert kw["stdin"] is server and kw["stdout"] is server
+            assert rt.postgres_pipe(DATABASE, server) is result
+            assert len(lookups) == 3
     monkeypatch.setattr(rt, "_podman", lambda *a, **k: {"code": 0})
     assert result.wait(timeout=3) == 0
 
@@ -245,6 +250,22 @@ def test_database_relay_refuses_unexpected_port(runner, monkeypatch, published):
         patch.setattr(rt, "_podman", lambda *a: {"code": 0, "stdout": published})
         with pytest.raises(ValueError, match="missing loopback port"):
             rt.postgres_pipe(DATABASE, None)
+
+
+def test_database_relay_refuses_changed_mapping_before_forwarding(runner, monkeypatch):
+    import socket
+
+    rt, root, _ = runner
+    assert rt.run(["network", "create", "--disable-dns", NETWORK], root, 1)["code"] == 0
+    assert rt.run(PG, root, 1)["code"] == 0
+    with socket.socket() as listener, monkeypatch.context() as patch:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        ports = iter([listener.getsockname()[1], 1])
+        patch.setattr(rt, "_podman", lambda *a: {"code": 0, "stdout": f"127.0.0.1:{next(ports)}"})
+        with pytest.raises(ValueError, match="port changed"):
+            rt.postgres_pipe(DATABASE, None)
+        assert not rt._pipes and not rt._db_port
 
 
 def test_runtime_launch_uses_clean_fixed_environment(tmp_path, monkeypatch):

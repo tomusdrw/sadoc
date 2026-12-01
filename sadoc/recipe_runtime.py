@@ -69,6 +69,7 @@ class RecipeRuntime:
         self._browser = self._prefix + "-browser"
         self._tag = "localhost/" + self._prefix + ":visual"
         self._network_alias = self._db_alias = self._image_id = ""
+        self._db_port = 0
         self._pg_user = self._pg_db = ""
         self._build_attempted = self._browser_attempted = False
         self._lock = threading.Lock()
@@ -195,6 +196,7 @@ class RecipeRuntime:
                 result = self._podman(["rm", "-fv", self._database], timeout)
                 if result["code"] == 0:
                     self._db_alias = ""
+                    self._db_port = 0
                 return result
             case [
                 "run",
@@ -350,12 +352,14 @@ class RecipeRuntime:
                     raise ValueError("missing loopback port for the job database")
                 return int(match[1])
 
-            port = current_port()
+            port = self._db_port or current_port()
+            self._db_port = 0
             with socket.create_connection(("127.0.0.1", port), timeout=5) as database:
                 # The container could exit and release its port during connect.
                 # Verify ownership before giving the relay either byte stream.
                 if current_port() != port:
                     raise ValueError("job database port changed during connect")
+                self._db_port = port
                 database.settimeout(None)
                 pipe = subprocess.Popen(
                     ["/usr/bin/socat", "STDIO", f"FD:{database.fileno()}"],
