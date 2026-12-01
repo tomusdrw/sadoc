@@ -183,10 +183,10 @@
 
   // ---- THEME ----
   function initTheme() {
-    const saved = localStorage.getItem("sadoc-theme") || "dark";
-    applyTheme(saved);
+    const saved = localStorage.getItem("sadoc-theme") || "parchment";
+    applyTheme(saved === "light" ? "parchment" : saved);
     $("theme-toggle").addEventListener("click", () => {
-      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "parchment" : "dark";
       localStorage.setItem("sadoc-theme", next);
       applyTheme(next);
     });
@@ -194,7 +194,10 @@
 
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    $("theme-icon").textContent = theme === "dark" ? "☀" : "☾";
+    const isDark = theme === "dark";
+    $("theme-icon").textContent = isDark ? "☀" : "☾";
+    const lbl = $("theme-label");
+    if (lbl) lbl.textContent = isDark ? "Parchment" : "Night Watch";
   }
 
   // ---- API ----
@@ -298,12 +301,12 @@
 
     const phase = svc.phase || "idle";
     const labels = {
-      starting: "Starting",
-      refreshing: "Refreshing scope",
-      working: "Working",
-      idle: "Idle · Watching",
+      starting: "Charting the sky",
+      refreshing: "Charting scope",
+      working: "On the trail",
+      idle: "Keeping watch",
       sleeping: "Window closed",
-      stopping: "Stopping",
+      stopping: "Closing the book",
     };
     $("service-pill").dataset.phase = phase;
     $("service-phase-label").textContent = labels[phase] || phase;
@@ -323,12 +326,12 @@
 
     const subMap = {
       overview: svc.window_open
-        ? `Window open (${svc.window} ${svc.timezone})`
-        : `Window closed (${svc.window} ${svc.timezone})`,
-      queue: `${c.queue_ready ?? 0} ready · ${c.queue_scheduled ?? 0} scheduled`,
-      prs: `${c.prs_open ?? 0} open · ${c.prs_merged ?? 0} merged`,
-      repos: `${c.repos_in_scope ?? 0} in scope · ${c.repos_excluded ?? 0} excluded`,
-      logs: "Real-time service stream & history",
+        ? `The Star-book Ledger · Window open (${svc.window} ${svc.timezone})`
+        : `The Star-book Ledger · Window closed (${svc.window} ${svc.timezone})`,
+      queue: `Trail Schedule · ${c.queue_ready ?? 0} ready, ${c.queue_scheduled ?? 0} scheduled`,
+      prs: `Dispatches · ${c.prs_open ?? 0} open, ${c.prs_merged ?? 0} merged`,
+      repos: `The Havens · ${c.repos_in_scope ?? 0} in scope, ${c.repos_excluded ?? 0} excluded`,
+      logs: "Star-watch Chronicle · Live stream & history",
     };
     $("topbar-sub").textContent = subMap[state.view] || "";
   }
@@ -445,6 +448,19 @@
     renderOverviewLogs();
   }
 
+  const HERO_CONSTELLATION = `
+    <svg class="hero-constellation" viewBox="0 0 340 160" fill="none" aria-hidden="true">
+      <path d="M24 138 Q 112 44, 198 68 T 322 22" stroke="currentColor" stroke-width="1.2" stroke-dasharray="4 6"/>
+      <path d="M90 128 Q 176 92, 278 118" stroke="currentColor" stroke-width="0.9" stroke-dasharray="2 6" opacity="0.65"/>
+      <path d="M198 58 L201 66 L209 69 L201 72 L198 80 L195 72 L187 69 L195 66 Z" fill="currentColor"/>
+      <path d="M294 24 L296 30 L302 32 L296 34 L294 40 L292 34 L286 32 L292 30 Z" fill="currentColor" opacity="0.85"/>
+      <path d="M114 48 L116 53 L121 55 L116 57 L114 62 L112 57 L107 55 L112 53 Z" fill="currentColor" opacity="0.7"/>
+      <circle cx="246" cy="96" r="2.2" fill="currentColor" opacity="0.75"/>
+      <circle cx="156" cy="98" r="1.8" fill="currentColor" opacity="0.6"/>
+      <circle cx="310" cy="76" r="1.6" fill="currentColor" opacity="0.55"/>
+    </svg>
+  `;
+
   function renderHero(data) {
     const hero = $("hero-card");
     const svc = data.service || {};
@@ -459,11 +475,12 @@
         ? Math.max(0, Date.now() / 1000 - active.started_at)
         : (active.elapsed_seconds || 0);
       const est = active.estimate || 0;
-      const pct = est > 0 ? Math.min(98, Math.round((elapsed / est) * 100)) : 25;
+      const pct = est > 0 ? Math.min(96, Math.max(8, Math.round((elapsed / est) * 100))) : 25;
       hero.innerHTML = `
+        ${HERO_CONSTELLATION}
         <div class="hero-top">
           <div>
-            <div class="hero-eyebrow"><span class="pulse-dot" style="background:var(--ok)"></span>Active Job in Progress</div>
+            <div class="hero-eyebrow"><span class="pulse-dot" style="background:#6ee0a1"></span>✦ On the Trail · Active Job in Progress</div>
             <h2 class="hero-headline">
               ${kindBadge(active.kind, active.priority_label)}
               ${repoButton(active.repo)}
@@ -473,11 +490,11 @@
             ${payloadChips(active.payload)}
           </div>
           <div>
-            <button class="btn" data-jump="logs" type="button">Watch Live Console →</button>
+            <button class="btn btn-gold-outline" data-jump="logs" type="button">Watch Star-watch Stream →</button>
           </div>
         </div>
         <div class="hero-progress-wrap">
-          <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+          <div class="star-track"><div class="star-fill" style="width:${pct}%"><span class="star-marker" aria-hidden="true">✦</span></div></div>
           <div class="hero-progress-meta mono">
             <span>Elapsed: <strong id="hero-elapsed">${esc(fmtDuration(elapsed))}</strong></span>
             <span>Estimated: ${esc(est ? fmtDuration(est) : "learning")}</span>
@@ -488,29 +505,30 @@
     }
 
     const phase = svc.phase || "idle";
-    let eyebrow = "Service Standing Watch";
-    let headline = "Waiting for next scheduled job";
+    let eyebrow = "Keeping Watch Over the Stars";
+    let headline = "The trail is clear — awaiting the next due mark";
     if (phase === "sleeping") {
-      eyebrow = "Service Window Closed";
-      headline = `Sleeping outside ${svc.window} (${svc.timezone})`;
+      eyebrow = "Camped Outside the Watch Window";
+      headline = `At rest outside ${svc.window} (${svc.timezone})`;
     } else if (phase === "refreshing") {
-      eyebrow = "Scope Refresh";
-      headline = "Refreshing GitHub repositories and open pull requests…";
+      eyebrow = "Charting the Havens";
+      headline = "Refreshing GitHub repositories and open dispatches…";
     }
 
     const nextText = data.next_due_at
-      ? `Next due ${fmtRelative(data.next_due_at)} (${fmtDateTime(data.next_due_at)})`
-      : "No upcoming jobs in queue";
+      ? `Next scheduled mark ${fmtRelative(data.next_due_at)} (${fmtDateTime(data.next_due_at)})`
+      : "No upcoming marks in the Star-book";
 
     const lastHtml = last
-      ? `<span>Last job: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? badge("ok", "ok") : badge("failed", "danger")} (${esc(fmtDuration(last.duration_seconds))}, ${esc(fmtRelative(last.finished_at))})</span>`
-      : `<span>${svc.last_refresh_at ? `Last scope refresh ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope refresh"}</span>`;
+      ? `<span>Last dispatch: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? badge("ok", "ok") : badge("failed", "danger")} (${esc(fmtDuration(last.duration_seconds))}, ${esc(fmtRelative(last.finished_at))})</span>`
+      : `<span>${svc.last_refresh_at ? `Last scope charting ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope charting"}</span>`;
 
     const errHtml = svc.last_error
       ? `<p class="hero-step" style="color:var(--danger)">Last error: ${esc(svc.last_error)}</p>`
       : `<p class="hero-step">${esc(nextText)}</p>`;
 
     hero.innerHTML = `
+      ${HERO_CONSTELLATION}
       <div class="hero-top">
         <div>
           <div class="hero-eyebrow">✦ ${esc(eyebrow)}</div>
@@ -518,7 +536,7 @@
           ${errHtml}
         </div>
         <div>
-          <button class="btn btn-subtle" data-jump="queue" type="button">Inspect Queue →</button>
+          <button class="btn btn-subtle" data-jump="queue" type="button">Inspect Trail Schedule →</button>
         </div>
       </div>
       <div class="hero-footer">
