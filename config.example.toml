@@ -32,6 +32,15 @@ max_attempts      = 3
 # 0 = bounded by max_prs_per_night
 max_repos_per_night = 0
 
+[service]
+# Hours for the persistent scheduler, independent of the nightly run window.
+# "24/7" or a daily local-time range such as "22:00-06:00".
+window = "24/7"
+timezone = "UTC"  # IANA zone, e.g. "Europe/Warsaw"
+# Bounds on each repository's planned interval between dependency scans.
+min_interval_hours = 12
+max_interval_hours = 720
+
 [timeouts]
 # Optional overrides in seconds for all pi prompts. Omitted keys keep each
 # prompt's built-in limits. Inactivity must be less than prompt_wall_clock.
@@ -108,6 +117,7 @@ reasoning  = true
 # Set reasoning_effort in a task table to override the global value.
 # Leaving it unset globally and for the task uses the server's default.
 # Optional "prepare" discovers project setup; when omitted it uses "bump".
+# Optional "planner" sets repository scan intervals; its default is the base model.
 # Optional "diagnose" analyzes failure emails; when omitted it uses the base model.
 [models.bump]
 model    = "local-model"
@@ -172,6 +182,7 @@ comment_signoff = "\n\n— Sadoc"
 # Owner-qualified overrides take precedence over legacy repository-name keys.
 #
 # [repos."my-owner/my-repo"]
+# priority = 5  # Queue priority adjustment, -10 to 10 (default 0).
 # verify = "npm ci --no-audit && npm run typecheck && npm test"
 # hold_major = ["npm:typescript"]  # Defer an incompatible major upgrade.
 #

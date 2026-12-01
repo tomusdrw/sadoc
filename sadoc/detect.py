@@ -111,7 +111,7 @@ class Update:
 
 
 # --------------------------------------------------------------------- scope
-def resolve_scope(cfg, gh, state) -> list[dict]:
+def resolve_scope(cfg, gh, state, *, all_repos: bool = False) -> list[dict]:
     """Work out which repos the bot is allowed to touch, and why.
 
     `cfg.owners` lists the GitHub accounts to sweep: an empty list means the
@@ -119,29 +119,22 @@ def resolve_scope(cfg, gh, state) -> list[dict]:
     organisations work the same way).
     """
     owners = [o for o in (getattr(cfg, "owners", None) or []) if o]
+    limits = {"limit": None} if all_repos else {}
     if not owners:
-        repos = gh.my_repos()
+        repos = gh.my_repos(**limits)
     else:
         repos = []
         for owner in owners:
-            repos.extend(gh.my_repos(owner=owner))
+            repos.extend(gh.my_repos(owner=owner, **limits))
 
     result = []
+    snapshot = []
     for repo in repos:
         name = repo["name"]
         owner = repo.get("owner", {}).get("login", cfg.owner)
         is_fork = bool(repo.get("isFork"))
         archived = bool(repo.get("isArchived"))
         pushed = repo.get("pushedAt") or ""
-
-        state.upsert_repo(
-            owner,
-            name,
-            default_branch=(repo.get("defaultBranchRef") or {}).get("name") or "main",
-            is_fork=int(is_fork),
-            is_archived=int(archived),
-            pushed_at=pushed,
-        )
 
         reason = None
         if archived:
@@ -166,11 +159,23 @@ def resolve_scope(cfg, gh, state) -> list[dict]:
                     reason = f"inactive for {int(age_days)} days"
 
         in_scope = reason is None
-        state.set_scope(owner, name, in_scope, reason or "in scope")
+        snapshot.append(
+            (
+                owner,
+                name,
+                (repo.get("defaultBranchRef") or {}).get("name") or "main",
+                int(is_fork),
+                int(archived),
+                pushed,
+                int(in_scope),
+                reason or "in scope",
+            )
+        )
         if in_scope:
             result.append(
                 {"owner": owner, "name": name, "repo": f"{owner}/{name}", "pushed_at": pushed}
             )
+    state.record_scope(snapshot)
     return result
 
 

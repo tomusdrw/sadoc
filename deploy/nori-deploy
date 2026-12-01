@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${SERVICE:?}" "${TARGET_IMAGE:?}" "${ENV_FILE:?}"
+docker pull "$TARGET_IMAGE"
+sandbox=(--cap-drop ALL --security-opt no-new-privileges
+         --security-opt "seccomp=${SADOC_SECCOMP_PROFILE:-/config/sadoc-seccomp.json}"
+         --security-opt systempaths=unconfined)
+if [[ -n ${SADOC_APPARMOR_PROFILE:-} ]]; then
+    sandbox+=(--security-opt "apparmor=$SADOC_APPARMOR_PROFILE")
+fi
+docker run --rm --network none "${sandbox[@]}" --entrypoint python3 \
+    "$TARGET_IMAGE" /opt/sadoc/image-smoke.py
+
+data=/home/node/.sadoc
+config_dir=${SADOC_CONFIG_DIR:-/etc/sadoc}
+settings=(--mount "type=bind,src=$config_dir/config.toml,dst=$data/config.toml,readonly"
+          --mount "type=bind,src=$config_dir/github-app,dst=$data/github-app,readonly")
+# Check the mounted configuration before interrupting the old worker.
+docker run --rm --network none "${sandbox[@]}" "${settings[@]}" --entrypoint python3 "$TARGET_IMAGE" -c '
+from sadoc.config import load
+from sadoc.github_app import GitHubApp
+
+cfg = load()
+if not cfg.github_app_id or cfg.allow_containers:
+    raise SystemExit("The Nori image requires GitHub App mode and sandbox.allow_containers=false.")
+GitHubApp(cfg.github_app_id, cfg.owner)._jwt()  # Check that the UID can sign using this key.
+'
+previous=
+if docker container inspect "$SERVICE" >/dev/null 2>&1; then
+    owner=$(docker inspect --format '{{index .Config.Labels "nori.service"}}' "$SERVICE")
+    [[ "$owner" == "$SERVICE" ]] || { echo "Container name is already in use." >&2; exit 1; }
+    previous=$(docker inspect --format '{{.Id}}' "$SERVICE")
+fi
+
+# Create with all final mounts and options while the current worker is running.
+candidate=$(docker create --label "nori.service=$SERVICE" --restart unless-stopped \
+    "${sandbox[@]}" --env-file "$ENV_FILE" \
+    --add-host host.docker.internal:host-gateway \
+    --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE")
+restore() {
+    docker rm -f "$candidate" >/dev/null || true
+    if [[ -n "$previous" ]]; then
+        docker rename "$previous" "$SERVICE" 2>/dev/null || true
+        docker start "$previous" >/dev/null
+    fi
+}
+trap restore ERR
+if [[ -n "$previous" ]]; then
+    docker stop --time 60 "$previous"
+    docker rename "$previous" "$SERVICE-previous-${previous:0:12}"
+fi
+docker rename "$candidate" "$SERVICE"
+docker start "$candidate"
+trap - ERR
+if [[ -n "$previous" ]]; then
+    docker rm "$previous"
+fi

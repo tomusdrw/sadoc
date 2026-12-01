@@ -1,0 +1,16 @@
+abi <abi/4.0>,
+
+# The outer container drops every capability. Bubblewrap mounts filesystems
+# using capabilities scoped to the nested user namespace.
+profile sadoc-worker flags=(attach_disconnected,mediate_deleted) {
+    userns,
+    capability,
+    file,
+    network,
+    unix,
+    mount,
+    umount,
+    pivot_root,
+    signal,
+    ptrace peer=sadoc-worker,
+}

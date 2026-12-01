@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
+from datetime import time
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Everything sadoc owns lives under one root: the configuration, the secrets,
 # the state database, the logs, the reports, the repository checkouts and the
@@ -22,6 +25,46 @@ MAX_PROMPT_INACTIVITY = (2**31 - 1) // 1000
 
 class ConfigError(Exception):
     """The configuration says something that cannot be honoured."""
+
+
+@dataclass(frozen=True)
+class Service:
+    start: time | None = None
+    end: time | None = None
+    timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
+    min_interval_hours: int = 12
+    max_interval_hours: int = 720
+
+
+def _service_from(data: object) -> Service:
+    if not isinstance(data, dict):
+        raise ConfigError("service must be a TOML table")
+    try:
+        zone = ZoneInfo(data.get("timezone", "UTC"))
+    except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+        raise ConfigError("service.timezone must name an IANA time zone, e.g. UTC") from exc
+
+    start = end = None
+    window = data.get("window", "24/7")
+    if window != "24/7":
+        if not isinstance(window, str) or not re.fullmatch(
+            r"[0-2][0-9]:[0-5][0-9]-[0-2][0-9]:[0-5][0-9]", window
+        ):
+            raise ConfigError('service.window must be "24/7" or "HH:MM-HH:MM"')
+        try:
+            start, end = (time.fromisoformat(value) for value in window.split("-"))
+        except ValueError as exc:
+            raise ConfigError("invalid clock time in service.window") from exc
+        if start == end:
+            raise ConfigError('service.window needs distinct times; use "24/7" for all day')
+
+    minimum = data.get("min_interval_hours", Service.min_interval_hours)
+    maximum = data.get("max_interval_hours", Service.max_interval_hours)
+    if type(minimum) is not int or type(maximum) is not int or not 1 <= minimum <= maximum:
+        raise ConfigError(
+            "service interval bounds must be positive whole hours, minimum <= maximum"
+        )
+    return Service(start, end, zone, minimum, maximum)
 
 
 @dataclass
@@ -120,6 +163,7 @@ class Config:
     # per-repo overrides: {"repo": {"verify": "...", "skip": bool, ...}}
     repos: dict[str, dict] = field(default_factory=dict)
     timeouts: Timeouts = field(default_factory=Timeouts)
+    service: Service = field(default_factory=Service)
 
     @property
     def base_model(self) -> ModelSpec:
@@ -186,6 +230,7 @@ def load(path: str | Path | None = None) -> Config:
         raise ConfigError(f"invalid TOML: {exc}") from exc
 
     cfg.timeouts = _timeouts_from(raw.get("timeouts", {}))
+    cfg.service = _service_from(raw.get("service", {}))
     cfg.owner = raw.get("owner", cfg.owner)
     cfg.owners = list(raw.get("owners", []) or [])
     github = raw.get("github", {})
@@ -283,4 +328,12 @@ def load(path: str | Path | None = None) -> Config:
     cfg.models.setdefault("base", cfg.default_model)
 
     cfg.repos = raw.get("repos", {}) or {}
+    if not isinstance(cfg.repos, dict):
+        raise ConfigError("repos must be a table")
+    for name, overrides in cfg.repos.items():
+        if not isinstance(overrides, dict):
+            raise ConfigError(f"repos.{name} must be a table")
+        priority = overrides.get("priority", 0)
+        if type(priority) is not int or not -10 <= priority <= 10:
+            raise ConfigError(f"repos.{name}.priority must be an integer from -10 to 10")
     return cfg

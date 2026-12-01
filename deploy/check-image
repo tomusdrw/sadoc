@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Build and exercise the same release artifact that will be published.
+set -euo pipefail
+engine=${ENGINE:-docker}
+image=${1:-sadoc:ci}
+trial=$(mktemp -d)
+cleanup() {
+    if [[ -f "$trial/cid" ]]; then
+        "$engine" rm -f "$(cat "$trial/cid")" >/dev/null
+    fi
+    rm -rf "$trial"
+}
+trap cleanup EXIT
+
+"$engine" build -t "$image" .
+python3 deploy/seccomp.py >"$trial/seccomp.json"
+sandbox=(--cap-drop ALL --security-opt no-new-privileges
+         --security-opt "seccomp=$trial/seccomp.json" --security-opt systempaths=unconfined)
+if [[ -n ${SADOC_APPARMOR_PROFILE:-} ]]; then
+    sandbox+=(--security-opt "apparmor=$SADOC_APPARMOR_PROFILE")
+fi
+"$engine" run --rm "$image" serve --help
+"$engine" run --rm --network none "${sandbox[@]}" --entrypoint python3 \
+    "$image" /opt/sadoc/image-smoke.py
+# Network isolation makes this an offline service start even inside its window.
+"$engine" run -d --cidfile "$trial/cid" --network none "${sandbox[@]}" "$image"
+cid=$(cat "$trial/cid")
+for _ in {1..30}; do
+    if "$engine" exec "$cid" test -f /home/node/.sadoc/state.db.serve.lock; then
+        break
+    fi
+    sleep 1
+done
+"$engine" exec "$cid" test -f /home/node/.sadoc/state.db.serve.lock
+"$engine" exec "$cid" sadoc status
+"$engine" stop --time 15 "$cid"
+test "$("$engine" inspect --format '{{.State.ExitCode}}' "$cid")" = 0

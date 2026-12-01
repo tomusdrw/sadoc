@@ -109,3 +109,15 @@ jobs:
           sadoc --db "$RUNNER_TEMP/state.db" report --out "$RUNNER_TEMP/report.md" --note "Run at 000000."
           test -s "$RUNNER_TEMP/report.md"
           grep -q "Run at 000000." "$RUNNER_TEMP/report.md"
+
+  image:
+    name: service image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Load the service's AppArmor profile
+        run: sudo apparmor_parser -r deploy/sadoc-worker.apparmor
+      - name: Build and exercise the offline worker
+        env:
+          SADOC_APPARMOR_PROFILE: sadoc-worker
+        run: deploy/check-image

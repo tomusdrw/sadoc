@@ -265,6 +265,11 @@ class Worker:
         # The repositories whose recipe was worked out during this run.
         self._discovered_repos: set[str] = set()
 
+    def reset_discovery(self) -> None:
+        """Start a new service job with fresh build-recipe discovery state."""
+        self._setup_attempts.clear()
+        self._discovered_repos.clear()
+
     def _prompt(
         self, session: PiSession, message: str, *, note: bool = False, **options
     ) -> TurnResult:
@@ -1530,6 +1535,9 @@ class Worker:
         updates: list[Update],
         dry_run: bool | None = None,
         group: PrGroup | None = None,
+        *,
+        defer_ci: bool = False,
+        before_publish=None,
     ) -> JobResult:
         dry_run = self.cfg.dry_run if dry_run is None else dry_run
         result = JobResult(repo=f"{owner}/{repo}", tier=tier)
@@ -1952,6 +1960,8 @@ class Worker:
                     body = self.pr_body(
                         updates, f"{owner}/{repo}", tier, public_note, ref_id, impact
                     )
+                    if before_publish is not None:
+                        before_publish()
                     if self._job_progress is not None:
                         self._job_progress.pr_submitted = True
                     stage = "pull request creation"
@@ -2012,7 +2022,7 @@ class Worker:
                         )
                     )
 
-                    if not number:
+                    if not number or defer_ci:
                         return result
 
                     # --- drive CI to green ----------------------------------

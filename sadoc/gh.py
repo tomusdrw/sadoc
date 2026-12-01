@@ -160,13 +160,14 @@ class Gh:
         return login, f"{user_id}+{login}@users.noreply.github.com"
 
     # ------------------------------------------------------------- repos
-    def my_repos(self, limit: int = 500, owner: str | None = None) -> list[dict]:
+    def my_repos(self, limit: int | None = 500, owner: str | None = None) -> list[dict]:
         """Repos visible to the authenticated user, or an owner's repos."""
         if self.app:
             if owner and owner.casefold() != self.app.owner.casefold():
                 return []
             repos = []
-            for page in range(1, (limit + 99) // 100 + 1):
+            page = 1
+            while limit is None or len(repos) < limit:
                 batch = self.api("installation/repositories", per_page=100, page=page)
                 for repo in batch["repositories"]:
                     repos.append(
@@ -181,19 +182,22 @@ class Gh:
                     )
                 if len(batch["repositories"]) < 100:
                     break
+                page += 1
             return repos[:limit]
         args = ["repo", "list"]
         if owner:
             args.append(owner)
         args += [
-            "--limit",
-            str(limit),
             "--json",
             "name,isArchived,isFork,visibility,pushedAt,updatedAt,"
             "defaultBranchRef,primaryLanguage,owner,url",
         ]
-        out = self.run(*args)
-        return json.loads(out)
+        batch_limit = 500 if limit is None else limit
+        while True:
+            repos = json.loads(self.run(*args, "--limit", str(batch_limit)))
+            if limit is not None or len(repos) < batch_limit:
+                return repos
+            batch_limit *= 2
 
     def repo_info(self, owner: str, repo: str) -> dict:
         return self.api(f"repos/{owner}/{repo}")

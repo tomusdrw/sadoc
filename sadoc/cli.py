@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from copy import copy
 from dataclasses import replace
+from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -648,7 +650,36 @@ def cmd_selfupdate(args, cfg, gh, state) -> int:
 
 
 # ----------------------------------------------------------------- status
+def cmd_serve(args, cfg, gh, state) -> int:
+    from sadoc.service import serve
+
+    notifier = _make_notifier(cfg, state, cfg.dry_run)
+    return serve(pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
+
+
 def cmd_status(args, cfg, gh, state) -> int:
+    from sadoc.jobqueue import Queue
+
+    now = time.time()
+    if not 1 <= args.queue_page <= 2**31:
+        _log("--queue-page must be a positive page number")
+        return 2
+    jobs = Queue(state.conn).status(now, args.queue_page, after=args.queue_after)
+    for job in jobs:
+        due = datetime.fromtimestamp(job["due"], cfg.service.timezone).strftime("%Y-%m-%d %H:%M %Z")
+        late = max(0, int((now - job["due"]) / 60))
+        status = "running" if job["claimed"] is not None else "queued"
+        _log(
+            f"{job['repo']} {job['kind']} {status}, due {due}, overdue {late}m, "
+            f"estimate {job['estimate']:.0f}s {job['reason']}"
+        )
+    if (
+        jobs
+        and state.conn.execute(
+            "SELECT 1 FROM service_jobs WHERE key > ? LIMIT 1", (jobs[-1]["key"],)
+        ).fetchone()
+    ):
+        _log(f"Continue with status --queue-after {shlex.quote(jobs[-1]['key'])}")
     rows = state.conn.execute(
         "SELECT repo, COUNT(*) n FROM deps WHERE bump_kind IS NOT NULL "
         "GROUP BY repo ORDER BY n DESC"
@@ -688,6 +719,8 @@ def main() -> int:
     p_scope = sub.add_parser("scope", help="show scope decisions")
     p_scope.add_argument("--verbose", action="store_true")
     p_scope.set_defaults(func=cmd_scope)
+
+    sub.add_parser("serve", help="process the persistent work queue").set_defaults(func=cmd_serve)
 
     p_run = sub.add_parser("run", help="run the pipeline")
     p_run.add_argument("--repo", default=None)
@@ -736,7 +769,13 @@ def main() -> int:
     p_rep.add_argument("--note", default="", help="a line to put at the top of the digest")
     p_rep.set_defaults(func=cmd_report)
 
-    sub.add_parser("status", help="queue and PR status").set_defaults(func=cmd_status)
+    p_status = sub.add_parser("status", help="queue and PR status")
+    paging = p_status.add_mutually_exclusive_group()
+    paging.add_argument(
+        "--queue-after", default="", metavar="KEY", help="continue after this job key"
+    )
+    paging.add_argument("--queue-page", type=int, default=1, help="page of 100 jobs (default: 1)")
+    p_status.set_defaults(func=cmd_status)
 
     args = parser.parse_args()
 
@@ -758,7 +797,7 @@ def main() -> int:
         if (
             cfg.github_app_id
             and cfg.allow_containers
-            and args.command in {"run", "monitor", "doctor", "remind"}
+            and args.command in {"run", "monitor", "doctor", "remind", "serve"}
             and len(container_runtime_command(cfg.container_runtime)) == 1
         ):
             raise PiError("GitHub App jobs with containers require SADOC_PODMAN_USER")
