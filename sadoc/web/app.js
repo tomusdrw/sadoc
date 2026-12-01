@@ -1135,6 +1135,22 @@
   }
 
   // ---- SSE LIVE STREAM ----
+  function recordStreamError(kind, err) {
+    const detail = err && err.message ? `${err.name || "Error"}: ${err.message}` : "invalid event payload";
+    console.warn(`SSE ${kind} message dropped:`, detail);
+    state.logs.push({
+      ts: Date.now() / 1000,
+      level: "error",
+      message: `SSE ${kind} message dropped (${detail})`,
+    });
+    if (state.logs.length > 600) state.logs.splice(0, state.logs.length - 600);
+    $("nav-count-logs").textContent = state.logs.length;
+    renderOverviewLogs();
+    if (state.view === "logs" && state.filters.activityTab === "console") {
+      renderConsole();
+    }
+  }
+
   function connectSSE() {
     if (state.eventSource) state.eventSource.close();
     const conn = $("conn-indicator");
@@ -1159,7 +1175,9 @@
           renderHero(state.overview);
         }
         scheduleRefresh(350);
-      } catch (_) {}
+      } catch (err) {
+        recordStreamError("state", err);
+      }
     });
 
     es.addEventListener("log", (ev) => {
@@ -1179,12 +1197,25 @@
         if (state.view === "logs" && state.filters.activityTab === "console") {
           renderConsole();
         }
-      } catch (_) {}
+      } catch (err) {
+        recordStreamError("log", err);
+      }
     });
 
     es.onerror = () => {
       conn.dataset.state = "reconnecting";
       $("conn-label").textContent = "Reconnecting…";
+    };
+  }
+
+  function debounce(fn, ms = 200) {
+    let timer = null;
+    return () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn();
+      }, ms);
     };
   }
 
@@ -1284,6 +1315,11 @@
       }
     });
 
+    const debouncedQueue = debounce(refreshQueue, 200);
+    const debouncedPrs = debounce(refreshPrs, 200);
+    const debouncedRepos = debounce(refreshRepos, 200);
+    const debouncedActivity = debounce(refreshActivitySubtab, 200);
+
     // Queue filters
     $("queue-status-chips").addEventListener("click", (ev) => {
       const chip = ev.target.closest("[data-qstatus]");
@@ -1301,7 +1337,7 @@
     });
     $("queue-search").addEventListener("input", (ev) => {
       state.filters.queueSearch = ev.target.value;
-      refreshQueue();
+      debouncedQueue();
     });
 
     // PR filters
@@ -1314,7 +1350,7 @@
     });
     $("pr-search").addEventListener("input", (ev) => {
       state.filters.prSearch = ev.target.value;
-      refreshPrs();
+      debouncedPrs();
     });
 
     // Repo filters
@@ -1331,7 +1367,7 @@
     });
     $("repo-search").addEventListener("input", (ev) => {
       state.filters.repoSearch = ev.target.value;
-      refreshRepos();
+      debouncedRepos();
     });
 
     // Activity filters
@@ -1349,7 +1385,7 @@
     });
     $("activity-search").addEventListener("input", (ev) => {
       state.filters.activitySearch = ev.target.value;
-      refreshActivitySubtab();
+      debouncedActivity();
     });
     $("log-autoscroll-btn").addEventListener("click", () => {
       state.autoscroll = !state.autoscroll;
