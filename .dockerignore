@@ -12,3 +12,5 @@
 !deploy/
 !deploy/pi
 !deploy/image-smoke.py
+!deploy/recipe-client.py
+!deploy/replay-recipes

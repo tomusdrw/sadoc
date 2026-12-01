@@ -37,6 +37,10 @@ max_repos_per_night = 0
 # "24/7" or a daily local-time range such as "22:00-06:00".
 window = "24/7"
 timezone = "UTC"  # IANA zone, e.g. "Europe/Warsaw"
+# Optional daily `sadoc remind` sweep in this time zone, including outside
+# the work window. Enable notifications and disable the old reminder timer
+# when handing the schedule to this service.
+# reminder_time = "09:00"
 # Bounds on each repository's planned interval between dependency scans.
 min_interval_hours = 12
 max_interval_hours = 720

@@ -34,6 +34,7 @@ class Service:
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     min_interval_hours: int = 12
     max_interval_hours: int = 720
+    reminder_time: time | None = None
     ui: bool = True
     ui_host: str = "127.0.0.1"
     ui_port: int = 8765
@@ -67,6 +68,14 @@ def _service_from(data: object) -> Service:
         raise ConfigError(
             "service interval bounds must be positive whole hours, minimum <= maximum"
         )
+    reminder = None
+    if "reminder_time" in data:
+        value = data["reminder_time"]
+        if not isinstance(value, str) or not re.fullmatch(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value
+        ):
+            raise ConfigError('service.reminder_time must be a local time in "HH:MM" format')
+        reminder = time.fromisoformat(value)
     ui = data.get("ui", Service.ui)
     if type(ui) is not bool:
         raise ConfigError("service.ui must be a boolean")
@@ -76,7 +85,7 @@ def _service_from(data: object) -> Service:
     ui_port = data.get("ui_port", Service.ui_port)
     if type(ui_port) is not int or not 0 <= ui_port <= 65535:
         raise ConfigError("service.ui_port must be an integer from 0 to 65535")
-    return Service(start, end, zone, minimum, maximum, ui, ui_host.strip(), ui_port)
+    return Service(start, end, zone, minimum, maximum, reminder, ui, ui_host.strip(), ui_port)
 
 
 @dataclass

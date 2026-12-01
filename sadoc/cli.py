@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 import time
@@ -832,6 +833,7 @@ def main() -> int:
             cfg.github_app_id
             and cfg.allow_containers
             and args.command in {"run", "monitor", "doctor", "remind", "serve"}
+            and os.environ.get("SADOC_HOST_RECIPES") != "1"
             and len(container_runtime_command(cfg.container_runtime)) == 1
         ):
             raise PiError("GitHub App jobs with containers require SADOC_PODMAN_USER")

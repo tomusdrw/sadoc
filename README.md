@@ -124,6 +124,15 @@ per calendar day in the service time zone. A submission with an unknown
 GitHub outcome consumes a slot. Use a dedicated database and work directory
 when also running a separate nightly installation.
 
+To move the daily `sadoc remind` sweep into the service, enable notifications
+and set `reminder_time = "09:00"` under `[service]`. Set `timezone` to the
+old timer's local time zone and disable that timer when switching over.
+Omitting `reminder_time` leaves scheduling to the existing timer. The service
+uses the same review and merge age thresholds and auto-merge policy as
+`sadoc remind`. Reminders can run outside the work window. An active job
+finishes first. Each day's sweep runs once, and a service started after the
+scheduled time waits until the next day.
+
 ## Install
 
 ```bash

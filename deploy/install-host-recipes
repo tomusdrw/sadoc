@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Install the two socket-activated helpers on the rootless Podman host.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+fail() { echo "$*" >&2; exit 1; }
+[[ $# == 2 && $1 =~ ^[a-z_][a-z0-9_-]*$ && $2 =~ ^[1-9][0-9]*$ ]] ||
+    fail "Usage: sudo deploy/install-host-recipes ORCHESTRATOR_USER GITHUB_APP_ID"
+(( EUID == 0 )) || fail "Installation requires root."
+operator=$1
+app_id=$2
+worker=sadoc-podman
+uid=$(id -u "$operator")
+[[ $uid != 0 && $operator != "$worker" ]] || fail "Choose an unprivileged orchestration account."
+base=/var/lib/sadoc-shared
+code=/usr/local/lib/sadoc-host
+key=/etc/sadoc/github-app.pem
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+for cmd in podman openssl python3 runuser getsubids setfacl loginctl systemctl newuidmap newgidmap; do
+    command -v "$cmd" >/dev/null || fail "Missing host command: $cmd"
+done
+/usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11 or newer required"'
+[[ -f $repo/sadoc/recipe_host.py && -f $repo/sadoc/recipe_signer.py ]] ||
+    fail "Run the installer from a checkout containing both host helpers."
+
+# Refuse to follow symlinks or place privileged code under writable parents.
+root_path() {
+    local p=$1
+    while [[ $p != / ]]; do
+        [[ ! -L $p && $(stat -c %u "$p") == 0 && $(( 8#$(stat -c %a "$p") & 022 )) == 0 ]] ||
+            fail "Expected a root-owned path protected from group and other writes: $p"
+        p=${p%/*}
+        [[ -n $p ]] || break
+    done
+}
+root_path "$key"
+[[ -f $key && $(( 8#$(stat -c %a "$key") & 077 )) == 0 ]] ||
+    fail "Expected a private root-owned regular file at $key."
+openssl rsa -in "$key" -passin pass: -check -noout >/dev/null
+root_path /var/lib
+root_path /usr/local/lib
+root_path /etc/systemd/system
+if [[ -e $code || -L $code ]]; then root_path "$code"; else install -d -m 0755 "$code"; fi
+if [[ -e /run/sadoc-host || -L /run/sadoc-host ]]; then root_path /run/sadoc-host; fi
+
+worker_home=/var/lib/sadoc-podman
+if ! getent passwd "$worker" >/dev/null; then
+    [[ ! -e $worker_home && ! -L $worker_home ]] || fail "$worker_home is already in use."
+    # A regular locked account with a non-login shell gets subordinate IDs
+    # allocated by shadow according to the host's configured ranges.
+    useradd --create-home --home-dir "$worker_home" --user-group --shell "$(command -v nologin)" "$worker"
+fi
+IFS=: read -r _ _ worker_uid worker_gid _ assigned_home shell < <(getent passwd "$worker")
+[[ $worker_uid != 0 && $worker_gid != 0 && $(id -gn "$worker") == "$worker" && $worker_uid != "$uid" && $assigned_home == "$worker_home" &&
+   ${shell##*/} == nologin && $(id -G "$worker") == "$worker_gid" &&
+   ! -L $worker_home && -d $worker_home && $(stat -c %u "$worker_home") == "$worker_uid" &&
+   $(( 8#$(stat -c %a "$worker_home") & 022 )) == 0 ]] ||
+    fail "Existing $worker must be an isolated non-login account with its own home and group."
+# Existing installations normally have their own ranges. Never replace them.
+if [[ -z $(getsubids "$worker") || -z $(getsubids -g "$worker") ]]; then
+    if usermod --help | grep -q -- '--add-subids '; then
+        usermod --add-subids "$worker"
+    else
+        fail "Allocate unused subordinate UID/GID ranges for $worker with usermod, then rerun."
+    fi
+fi
+getsubids "$worker" | awk '{n+=$NF} END {exit n < 65536}'
+getsubids -g "$worker" | awk '{n+=$NF} END {exit n < 65536}'
+loginctl enable-linger "$worker"
+systemctl start "user@$worker_uid.service"
+
+if [[ ! -e $base && ! -L $base ]]; then
+    install -d -o "$operator" -g "$(id -gn "$operator")" -m 0700 "$base"
+fi
+[[ ! -L $base && -d $base && $(stat -c %u "$base") == "$uid" ]] ||
+    fail "Expected an orchestration-owned directory at $base."
+# Make changes below this user-owned parent with that user's privileges.
+runuser -u "$operator" -- bash -seu -- "$base" "$worker" <<'ACL'
+    umask 077
+    base=$1; worker=$2
+    for dir in "$base/work" "$base/work/.sadoc-checkouts" "$base/cache"; do
+        [[ ! -L $dir ]] || exit 1
+        mkdir -p -- "$dir"
+        [[ -O $dir ]] || exit 1
+    done
+    setfacl -m "u:$worker:--x" -- "$base" "$base/work" "$base/work/.sadoc-checkouts"
+    setfacl -m "d:u:$worker:r-x,d:o::---" -- "$base/work/.sadoc-checkouts"
+ACL
+for dir in "$base" "$base/work" "$base/work/.sadoc-checkouts"; do
+    runuser -u "$worker" -- test ! -w "$dir" || fail "Worker must not own or modify $dir"
+done
+runuser -u "$worker" -- test ! -r "$key"
+runuser -u "$operator" -- test ! -r "$key"
+
+# Publish a complete, root-owned module tree. Existing service instances may
+# keep importing from their old revision while the socket unit accepts new ones.
+staging=$(mktemp -d "$code/.install-XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+install -d -m 0755 "$staging/modules/sadoc"
+install -m 0644 "$repo"/sadoc/*.py "$staging/modules/sadoc/"
+digest=$(cd "$staging/modules" && sha256sum sadoc/*.py | sha256sum | cut -d' ' -f1)
+modules=$code/$digest
+if [[ -e $modules || -L $modules ]]; then
+    root_path "$modules"
+    unsafe=$(find "$modules" \( -type l -o ! -user root -o -perm /022 \) -print -quit)
+    [[ -z $unsafe ]] || fail "Insecure file in the installed host package: $unsafe"
+    diff -qr "$modules" "$staging/modules"
+else
+    mv -T "$staging/modules" "$modules"
+fi
+root_path "$modules/sadoc/recipe_signer.py"
+
+for helper in recipes sign; do
+    unit="sadoc-host-$helper"
+    cat >"$staging/$unit.socket" <<UNIT
+# Managed by Sadoc deploy/install-host-recipes
+[Unit]
+Description=Sadoc $helper request socket
+[Socket]
+ListenStream=/run/sadoc-host/$helper.sock
+Accept=yes
+SocketUser=$operator
+SocketMode=0600
+DirectoryMode=0711
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+UNIT
+    if [[ $helper == recipes ]]; then
+        cat >"$staging/$unit@.service" <<UNIT
+# Managed by Sadoc deploy/install-host-recipes
+[Unit]
+Description=Sadoc host recipe request
+Requires=user@$worker_uid.service
+After=user@$worker_uid.service
+[Service]
+User=$worker
+Group=$worker_gid
+Delegate=yes
+UMask=0077
+InaccessiblePaths=-/etc/sadoc -/run/sadoc-host -/run/user/$uid -/var/run/docker.sock
+ExecStart=/usr/bin/env -i HOME=$worker_home USER=$worker LOGNAME=$worker PATH=/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/$worker_uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$worker_uid/bus PYTHONPATH=$modules /usr/bin/python3 -BsSP -m sadoc.recipe_host $base/work $base/cache
+UNIT
+    else
+        cat >"$staging/$unit@.service" <<UNIT
+# Managed by Sadoc deploy/install-host-recipes
+[Unit]
+Description=Sadoc fixed GitHub App signer
+[Service]
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH=$modules /usr/bin/python3 -BsSP -m sadoc.recipe_signer $app_id $key
+UNIT
+    fi
+    cat >>"$staging/$unit@.service" <<'UNIT'
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UNIT
+done
+systemd-analyze verify "$staging"/*.socket "$staging"/*@.service
+for unit in "$staging"/*.socket "$staging"/*@.service; do
+    target=/etc/systemd/system/${unit##*/}
+    [[ ! -L $target ]] || fail "Unexpected symlink at $target"
+    if [[ -e $target ]]; then
+        root_path "$target"
+        grep -Fxq '# Managed by Sadoc deploy/install-host-recipes' "$target" ||
+            fail "Unmanaged systemd unit already exists: $target"
+    fi
+done
+for unit in "$staging"/*.socket "$staging"/*@.service; do
+    target=/etc/systemd/system/${unit##*/}
+    install -m 0644 "$unit" "$target"
+done
+systemctl daemon-reload
+systemctl enable --now sadoc-host-{recipes,sign}.socket
+for socket in /run/sadoc-host/{recipes,sign}.sock; do
+    [[ -S $socket && ! -L $socket && $(stat -c '%u:%a' "$socket") == "$uid:600" ]] ||
+        fail "Incorrect ownership or permissions on $socket"
+done

@@ -3,15 +3,28 @@
 The service image runs one continuous `sadoc serve` process as UID 1000. It
 includes Python, Node.js, pi, Git, GitHub CLI, OpenSSL, bubblewrap, the prompts
 and the sandbox extension. The model runs on a separate OpenAI-compatible
-endpoint. The GitHub release workflow publishes Linux amd64 images to
-`ghcr.io/tomusdrw/sadoc:vX.Y.Z` on matching version tags, and moves
-`ghcr.io/tomusdrw/sadoc:latest` on stable releases.
+endpoint.
+
+## Choose an image channel
+
+Set Nori's watched image to one of these Linux amd64 references.
+
+| Watched image | When it changes |
+|---|---|
+| `ghcr.io/tomusdrw/sadoc:main` | Follows the head of `main` after the Python, lint, shell, CLI and service-image checks pass. |
+| `ghcr.io/tomusdrw/sadoc:latest` | Follows stable tagged releases. |
+| `ghcr.io/tomusdrw/sadoc:vX.Y.Z` | Selects a specific published release. Replace `vX.Y.Z` with its tag. |
+
+Each successful main publication also tags its tested image as
+`ghcr.io/tomusdrw/sadoc:sha-<full-commit-SHA>`. Use this reference to select
+a source revision. Nori deploys the digest it resolves for the watched image.
 
 ## Configure the worker
 
-The deployment supports GitHub App authentication. Use a dedicated App
-installation and a Docker host that allows
-unprivileged user namespaces. Install the App's private key and configuration
+The deployment supports GitHub App authentication and needs unprivileged user
+namespaces. Choose the [host recipe setup](#run-host-recipes-with-rootless-podman)
+for Sadoc's PostgreSQL and Playwright verification recipes. For the default
+worker with image-local tools, use a dedicated App installation. Install the App's private key and configuration
 on the **Docker daemon host**. For a standard rootful Docker daemon the owner
 inside the container maps to host UID 1000. With user namespace remapping,
 use the host UID corresponding to container UID 1000.
@@ -75,10 +88,92 @@ sudo install -m 0644 deploy/sadoc-worker.apparmor /etc/apparmor.d/sadoc-worker
 sudo apparmor_parser -r /etc/apparmor.d/sadoc-worker
 ```
 
+## Run host recipes with rootless Podman
+
+This mode supports Sadoc's disposable PostgreSQL 16 Alpine database and its
+validated Playwright browser recipe. Two host services handle requests over
+separate Unix sockets. A dedicated `sadoc-podman` account owns recipe
+containers, networks and images. A root service signs short-lived JWTs for one
+GitHub App using the host PEM. Pi receives a per-session recipe connection.
+The orchestrator alone can connect to the signing and recipe control sockets.
+
+On the Linux host, install Python 3.11+, Podman, shadow's subordinate ID
+helpers, ACL tools, systemd and OpenSSL. Configure Nori to manage **the
+orchestration account's rootless Podman engine**. Enable `podman.socket` in
+that user's systemd manager and mount its socket into Nori at
+`/var/run/docker.sock`. Choose a dedicated orchestration account for a new
+installation. Inside the image it maps to UID 1000 using Podman's `keep-id`;
+the separate `sadoc-podman` account runs the recipe helper. Only Nori receives
+the engine socket.
+
+From a trusted checkout of the matching image revision, prepare the fixed App
+key at `/etc/sadoc/github-app.pem` (root-owned, mode 0600) and install the
+helpers. Reuse an existing protected App key at that path.
+
+```bash
+sudo deploy/install-host-recipes ORCHESTRATOR_USER GITHUB_APP_ID
+sudo install -d -m 0755 /var/lib/sadoc-nori
+sudo install -m 0644 config.toml /var/lib/sadoc-nori/config.toml
+```
+
+The installer reuses a dedicated non-login worker account and its existing
+subordinate IDs, or provisions one for a fresh host. It enables linger,
+installs a root-owned revision of the Python modules and enables
+`sadoc-host-recipes.socket` and `sadoc-host-sign.socket`. Both sockets use
+mode 0600 and belong to the orchestration account. Rerun the installer when
+upgrading the host protocol. The shared work and cache roots belong to the
+orchestration user. The managed checkout directory grants the recipe worker
+read/traverse access through inherited ACLs.
+
+Keep the sample's owner, App, model and service settings. Add the following
+top-level path **before any TOML table**, and replace the sample sandbox table.
+
+```toml
+workdir = "/var/lib/sadoc-shared/work"
+
+[sandbox]
+allow_network = true
+scrub_env = true
+allow_containers = true
+container_runtime = "podman"
+```
+
+Set `SADOC_HOST_RECIPES=1` in Nori's service environment. The script mounts
+the non-secret config, both sockets, and `/var/lib/sadoc-shared/{work,cache}`
+at their matching container paths. The PEM stays on the host. Keep private
+state, reports and the pi agent configuration under `/home/node/.sadoc`.
+When migrating from a nightly installation, finish its active job and stop
+its timers before pointing both installations at the same work directory.
+For a rehearsal, use a separate engine account, state volume and host work
+and cache directories on a staging host. Copy any baseline data with its
+worker stopped.
+
+Nori uses Docker's compatible API for image pulls and lifecycle operations.
+The Docker CLI rejects `--userns=keep-id`, so put a matching Linux
+`podman-remote` executable at `/config/podman-remote` inside Nori. It uses
+the same Unix socket. For example, on a Linux amd64 host running Podman 6.1.4:
+
+```bash
+curl -fsSLo podman-remote.tar.gz https://github.com/containers/podman/releases/download/v6.1.4/podman-remote-static-linux_amd64.tar.gz
+echo 'af1f85c22214088a0a9986b9c82b4c9b5b74eda8ecaa6c8cca82b1a63f339b4a  podman-remote.tar.gz' | sha256sum -c -
+tar -xzf podman-remote.tar.gz bin/podman-remote-static-linux_amd64
+docker cp bin/podman-remote-static-linux_amd64 nori:/config/podman-remote
+docker exec nori /config/podman-remote --url unix:///var/run/docker.sock info --format '{{.Host.Security.Rootless}}'
+```
+
+Use the preconfigured seccomp profile in Nori's `/config` as described above.
+The rootless check should print `true`. Before replacing the old service,
+deployment verifies both socket owners, obtains a JWT, and opens an isolated
+recipe session on a temporary checkout. It creates and cleans up a disposable
+Podman network through the broker. A failed preflight leaves the running
+worker in place. If a candidate fails to acquire the queue after startup,
+the script restores the previous container. For a full rehearsal against saved repository recipes,
+use the [recipe replay guide](recipe-replay.md).
+
 ## Create the Nori service
 
-1. Select **Custom deployment script**. Set the watched image to the published
-   release tag or to `ghcr.io/tomusdrw/sadoc:latest` to follow stable releases.
+1. Select **Custom deployment script** and set the watched image to the
+   [channel you chose](#choose-an-image-channel).
 2. Paste the contents of [deploy/nori-deploy](../deploy/nori-deploy) into the
    script editor. Nori supplies the exact image digest and the service name.
    Set notification secrets, if used, in Nori's encrypted environment editor.
@@ -92,15 +187,17 @@ sudo apparmor_parser -r /etc/apparmor.d/sadoc-worker
 4. Inspect the queue with `docker exec SERVICE sadoc status`, substituting your
    service name. To change the configuration, edit the host TOML and redeploy.
 
-Nori keeps the queue, state database, disposable checkouts and tool caches on
-the named volume `SERVICE-state` at `/home/node/.sadoc`. Keep one service per
-volume and back up the volume with the worker stopped. Configuration and the
-App key are separate read-only bind mounts. The private key stays in the
-orchestrator. Pi starts with a fresh environment and filesystem that expose
-the current checkout, package cache, generated model settings and image
-tools. The image supports verification recipes using the tools installed in
-the image or its cache. Nested container recipes require the native Sadoc
-installation. Keep the worker free of Docker socket mounts.
+Nori keeps the queue, state database and reports on the named volume
+`SERVICE-state` at `/home/node/.sadoc`. The default worker also stores its
+disposable checkouts and tool cache there. Host recipe mode uses the shared
+host work and cache directories for those two paths. Keep one service per
+volume and back it up with the worker stopped.
+
+Configuration is a read-only bind mount. The default profile mounts the App
+key for the orchestrator. Host recipe mode mounts the signer socket. Pi starts
+with a fresh environment and filesystem containing the current checkout,
+package cache, generated model settings and image tools. Keep the worker free
+of Docker and Podman engine socket mounts.
 
 To test a local checkout with the same offline sandbox and service startup
 checks, run `deploy/check-image` from the repository root. Use
