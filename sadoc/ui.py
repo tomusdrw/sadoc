@@ -7,9 +7,11 @@ Events (SSE) stream fed directly by the running service loop.
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import math
+import os
 import queue
 import socket
 import sqlite3
@@ -20,6 +22,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -63,6 +66,17 @@ ORDER BY
 """
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+UI_TOKEN_ENV = "SADOC_UI_TOKEN"
+_AUTH_COOKIE = "sadoc_ui_token"
+_MAX_AUTH_BODY = 4096
+
+
+def _session_cookie_value(token: str) -> str:
+    return hmac.new(token.encode("utf-8"), b"sadoc-ui-session", "sha256").hexdigest()
+
+
+def is_loopback_host(host: str) -> bool:
+    return _extract_host(host) in _LOOPBACK_HOSTS
 
 
 def _extract_host(raw: str | None) -> str:
@@ -975,18 +989,19 @@ class StateReader:
         }
 
     def attempts_list(
-        self, *, status: str = "", repo: str = "", limit: int = 100
+        self, *, status: str = "", repo: str = "", limit: int = 100, days: int = 30
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 300))
-        clauses = []
-        params: list[Any] = []
+        days = max(1, min(days, 365))
+        clauses = ["started_at >= ?"]
+        params: list[Any] = [time.time() - days * 86400]
         if status and status != "all":
             clauses.append("status = ?")
             params.append(status)
         if repo.strip():
             clauses.append("lower(coalesce(repo,'')) LIKE ?")
             params.append(f"%{repo.strip().casefold()}%")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         with self._connect() as conn:
             rows = self._fetchall(
                 conn,
@@ -996,17 +1011,20 @@ class StateReader:
             )
         return {"items": [dict(r) for r in rows]}
 
-    def events_list(self, *, level: str = "", repo: str = "", limit: int = 150) -> dict[str, Any]:
+    def events_list(
+        self, *, level: str = "", repo: str = "", limit: int = 150, days: int = 30
+    ) -> dict[str, Any]:
         limit = max(1, min(limit, 400))
-        clauses = []
-        params: list[Any] = []
+        days = max(1, min(days, 365))
+        clauses = ["ts >= ?"]
+        params: list[Any] = [time.time() - days * 86400]
         if level and level != "all":
             clauses.append("lower(coalesce(level,'info')) = ?")
             params.append(level.casefold())
         if repo.strip():
             clauses.append("lower(coalesce(repo,'')) LIKE ?")
             params.append(f"%{repo.strip().casefold()}%")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         with self._connect() as conn:
             rows = self._fetchall(
                 conn,
@@ -1031,11 +1049,19 @@ class _SadocHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], reader: StateReader, hub: ActivityHub):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        reader: StateReader,
+        hub: ActivityHub,
+        *,
+        auth_token: str | None = None,
+    ):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
         self.reader = reader
         self.hub = hub
+        self.auth_token = auth_token or ""
         super().__init__(server_address, _Handler)
 
 
@@ -1065,6 +1091,27 @@ class _Handler(BaseHTTPRequestHandler):
             if origin_host and origin_host != host:
                 return False
         return True
+
+    def _authorized(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), expected):
+            return True
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:  # noqa: BLE001
+                return False
+            morsel = jar.get(_AUTH_COOKIE)
+            if morsel is not None and hmac.compare_digest(
+                morsel.value, _session_cookie_value(expected)
+            ):
+                return True
+        return False
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1200,6 +1247,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/healthz":
+            if self.server.auth_token and not self._authorized():
+                self._send_json({"status": "ok"}, head_only=head_only)
+                return
             snap = self.server.hub.snapshot()
             self._send_json(
                 {
@@ -1208,6 +1258,12 @@ class _Handler(BaseHTTPRequestHandler):
                     "uptime_seconds": snap["uptime_seconds"],
                 },
                 head_only=head_only,
+            )
+            return
+
+        if path.startswith("/api/") and not self._authorized():
+            self._send_json(
+                {"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED, head_only=head_only
             )
             return
 
@@ -1305,6 +1361,7 @@ class _Handler(BaseHTTPRequestHandler):
                     status=self._str_param(query, "status"),
                     repo=self._str_param(query, "repo"),
                     limit=self._int_param(query, "limit", 100),
+                    days=self._int_param(query, "days", 30),
                 ),
                 head_only=head_only,
             )
@@ -1316,6 +1373,7 @@ class _Handler(BaseHTTPRequestHandler):
                     level=self._str_param(query, "level"),
                     repo=self._str_param(query, "repo"),
                     limit=self._int_param(query, "limit", 150),
+                    days=self._int_param(query, "days", 30),
                 ),
                 head_only=head_only,
             )
@@ -1345,14 +1403,62 @@ class _Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._dispatch(head_only=True)
 
+    def do_POST(self) -> None:
+        if not self._host_allowed():
+            self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
+            return
+        path = urlparse(self.path).path
+        if path != "/api/auth":
+            self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        expected = self.server.auth_token
+        if not expected:
+            self._send_json({"authenticated": True})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json({"error": "invalid content length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if not 0 < length <= _MAX_AUTH_BODY:
+            self._send_json({"error": "invalid payload size"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        raw = self.rfile.read(length)
+        payload = _parse_json(raw.decode("utf-8", errors="replace"), {})
+        candidate = payload.get("token") if isinstance(payload, dict) else ""
+        if not isinstance(candidate, str) or not hmac.compare_digest(candidate, expected):
+            self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+            return
+        body = b'{"authenticated":true}'
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Set-Cookie",
+            f"{_AUTH_COOKIE}={_session_cookie_value(expected)}; Path=/; HttpOnly; SameSite=Strict",
+        )
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
 
 class UIServer:
     """Background HTTP server bound to ``cfg.service.ui_host:ui_port``."""
 
-    def __init__(self, cfg: Config, db_path: Path, hub: ActivityHub):
+    def __init__(
+        self,
+        cfg: Config,
+        db_path: Path,
+        hub: ActivityHub,
+        *,
+        auth_token: str | None = None,
+    ):
         self.cfg = cfg
         self.db_path = Path(db_path)
         self.hub = hub
+        token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
+        self.auth_token = token.strip()
         self.reader = StateReader(self.db_path, cfg, hub)
         self._httpd: _SadocHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1360,7 +1466,13 @@ class UIServer:
     def start(self) -> str:
         host = self.cfg.service.ui_host
         port = self.cfg.service.ui_port
-        self._httpd = _SadocHTTPServer((host, port), self.reader, self.hub)
+        if not is_loopback_host(host) and not self.auth_token:
+            raise ValueError(
+                f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
+            )
+        self._httpd = _SadocHTTPServer(
+            (host, port), self.reader, self.hub, auth_token=self.auth_token
+        )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             kwargs={"poll_interval": 0.2},

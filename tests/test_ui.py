@@ -623,3 +623,109 @@ def test_bounded_sql_lists_preserve_counts_and_deterministic_order(tmp_path):
         assert [p["number"] for p in page["items"]] == [1, 2]
     finally:
         server.stop()
+
+
+def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
+    from sadoc import piworker
+
+    assert "SADOC_UI_TOKEN" in piworker.SECRET_PATTERNS
+
+    cfg_wild = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
+    srv_unauth = UIServer(cfg_wild, tmp_path / "empty.db", ActivityHub(), auth_token="")
+    with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
+        srv_unauth.start()
+
+    cfg_local = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(cfg_local, tmp_path / "empty.db", ActivityHub(), auth_token="top-secret")
+    url = server.start()
+    parsed = urlparse(url)
+    try:
+        # Unauthenticated /healthz returns minimal ok without phase/uptime; /api/* is 401.
+        status, health = _get_json(f"{url}/healthz")
+        assert status == 200
+        assert health == {"status": "ok"}
+
+        with pytest.raises(urllib.error.HTTPError) as unauth:
+            urllib.request.urlopen(f"{url}/api/overview", timeout=5)
+        assert unauth.value.code == 401
+
+        # Bearer token works.
+        req = urllib.request.Request(
+            f"{url}/api/overview", headers={"Authorization": "Bearer top-secret"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+
+        # POST /api/auth rejects wrong token and sets HttpOnly hashed cookie on valid token.
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        body_bad = json.dumps({"token": "wrong"}).encode()
+        conn.request(
+            "POST",
+            "/api/auth",
+            body=body_bad,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(body_bad))},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 401
+        conn.close()
+
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        body_ok = json.dumps({"token": "top-secret"}).encode()
+        conn.request(
+            "POST",
+            "/api/auth",
+            body=body_ok,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(body_ok))},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        set_cookie = resp.getheader("Set-Cookie") or ""
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Strict" in set_cookie
+        assert "top-secret" not in set_cookie
+        cookie_pair = set_cookie.split(";", 1)[0]
+        conn.close()
+
+        req_cookie = urllib.request.Request(f"{url}/api/overview", headers={"Cookie": cookie_pair})
+        with urllib.request.urlopen(req_cookie, timeout=5) as resp2:
+            assert resp2.status == 200
+    finally:
+        server.stop()
+
+
+def test_events_and_attempts_enforce_bounded_time_window(tmp_path):
+    db_path = tmp_path / "state.db"
+    state = State(db_path)
+    now = time.time()
+    old = now - 45 * 86400
+    with state.tx() as conn:
+        conn.execute(
+            "INSERT INTO events (ts, repo, level, message) VALUES (?,?,?,?)",
+            (old, "acme/old", "info", "ancient event"),
+        )
+        conn.execute(
+            "INSERT INTO events (ts, repo, level, message) VALUES (?,?,?,?)",
+            (now, "acme/new", "info", "recent event"),
+        )
+        conn.execute(
+            "INSERT INTO attempts (repo, stage, attempt, started_at, status) VALUES (?,?,?,?,?)",
+            ("acme/old", "tier_a", 1, old, "failed"),
+        )
+        conn.execute(
+            "INSERT INTO attempts (repo, stage, attempt, started_at, status) VALUES (?,?,?,?,?)",
+            ("acme/new", "tier_a", 1, now, "failed"),
+        )
+    state.close()
+
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(cfg, db_path, ActivityHub())
+    url = server.start()
+    try:
+        _, events = _get_json(f"{url}/api/events?days=30")
+        assert [e["repo"] for e in events["items"]] == ["acme/new"]
+        _, attempts = _get_json(f"{url}/api/attempts?days=30")
+        assert [a["repo"] for a in attempts["items"]] == ["acme/new"]
+    finally:
+        server.stop()

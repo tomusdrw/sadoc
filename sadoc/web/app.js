@@ -212,11 +212,38 @@
     drawer: 0,
   };
 
+  function showAuthGate(message = "") {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    const errEl = $("auth-error");
+    if (message) {
+      errEl.textContent = message;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+    $("auth-backdrop").classList.remove("hidden");
+    const input = $("auth-token-input");
+    if (input) input.focus();
+  }
+
+  function hideAuthGate() {
+    $("auth-backdrop").classList.add("hidden");
+    $("auth-error").classList.add("hidden");
+    $("auth-token-input").value = "";
+  }
+
   async function apiGet(path, timeoutMs = 15000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
     try {
       const resp = await fetch(path, { cache: "no-store", signal: controller.signal });
+      if (resp.status === 401) {
+        showAuthGate();
+        throw new Error("Authentication required");
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       return await resp.json();
     } finally {
@@ -428,7 +455,7 @@
     const nextJobs = data.next_jobs || [];
     $("overview-queue").innerHTML = nextJobs.length
       ? nextJobs.map((j) => `
-          <div class="list-row clickable" data-open-repo="${esc(j.repo)}">
+          <div class="list-row clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
             <div class="list-main">
               <div class="list-title">
                 ${kindBadge(j.kind, j.priority_label)}
@@ -446,7 +473,7 @@
     const prs = data.open_prs || [];
     $("overview-prs").innerHTML = prs.length
       ? prs.map((p) => `
-          <div class="list-row clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}">
+          <div class="list-row clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
             <div class="list-main">
               <div class="list-title">
                 ${tierBadge(p.tier)}
@@ -466,7 +493,7 @@
       ? attempts.slice(0, 8).map((a) => {
           const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
           return `
-            <div class="list-row clickable" data-open-repo="${esc(a.repo || "")}">
+            <div class="list-row clickable" data-open-repo="${esc(a.repo || "")}" role="button" tabindex="0">
               <div class="list-main">
                 <div class="list-title">
                   ${attemptBadge(a.status)}
@@ -608,7 +635,7 @@
         </thead>
         <tbody>
           ${items.map((j) => `
-            <tr class="clickable" data-open-repo="${esc(j.repo)}">
+            <tr class="clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
               <td>${jobStatusBadge(j.status)}</td>
               <td>${kindBadge(j.kind, j.priority_label)}</td>
               <td>
@@ -660,7 +687,7 @@
             const url = safeUrl(p.url);
             const stateTone = p.state === "open" ? "ok" : p.state === "merged" ? "violet" : "muted";
             return `
-              <tr class="clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}">
+              <tr class="clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
                 <td>
                   <div class="list-title">
                     <span class="mono">#${esc(p.number)}</span>
@@ -726,7 +753,7 @@
         </thead>
         <tbody>
           ${items.map((r) => `
-            <tr class="clickable" data-open-repo="${esc(r.repo)}">
+            <tr class="clickable" data-open-repo="${esc(r.repo)}" role="button" tabindex="0">
               <td>
                 <div class="list-title">
                   ${r.is_running ? '<span class="pulse-dot" style="background:var(--ok)"></span>' : ""}
@@ -841,7 +868,7 @@
             const expanded = state.expandedAttempts.has(a.id);
             const firstLine = (a.detail || "").split("\n")[0];
             return `
-              <tr class="clickable" data-toggle-attempt="${esc(a.id)}">
+              <tr class="clickable" data-toggle-attempt="${esc(a.id)}" role="button" tabindex="0">
                 <td>${attemptBadge(a.status)}</td>
                 <td>${a.repo ? repoButton(a.repo) : "—"}</td>
                 <td><span class="badge badge-muted">${esc(a.stage || "—")}</span></td>
@@ -1101,7 +1128,7 @@
         <div>
           <h3 class="section-label">Pull Requests (${prs.length})</h3>
           ${prs.length ? prs.map((p) => `
-            <div class="kv-card clickable" style="margin-bottom:8px;cursor:pointer" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}">
+            <div class="kv-card clickable" style="margin-bottom:8px;cursor:pointer" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
               <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
                 <div>${tierBadge(p.tier)} <strong class="mono">#${esc(p.number)}</strong> ${esc(p.title || "")}</div>
                 ${ciBadge(p.checks_state)}
@@ -1274,11 +1301,40 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-backdrop").addEventListener("click", closeDrawer);
 
-    // Delegated clicks for jump links, repo/PR drawers, expandable attempts, drawer tabs
-    document.body.addEventListener("click", (ev) => {
-      if (ev.target.closest("[data-stop]")) return;
+    const authForm = $("auth-form");
+    if (authForm) {
+      authForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const token = $("auth-token-input").value.trim();
+        if (!token) return;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error("Auth timed out")), 15000);
+        try {
+          const resp = await fetch("/api/auth", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+            signal: controller.signal,
+          });
+          if (!resp.ok) {
+            showAuthGate("Invalid access token.");
+            return;
+          }
+          hideAuthGate();
+          await refreshActiveView();
+          connectSSE();
+        } catch (err) {
+          showAuthGate(`Sign-in failed: ${err.message}`);
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+    }
 
-      const jump = ev.target.closest("[data-jump]");
+    function activateElement(target) {
+      if (target.closest("[data-stop]")) return;
+
+      const jump = target.closest("[data-jump]");
       if (jump) {
         const dest = jump.dataset.jump;
         if (dest === "attempts") switchView("logs", "attempts");
@@ -1286,7 +1342,7 @@
         return;
       }
 
-      const dtab = ev.target.closest("[data-dtab]");
+      const dtab = target.closest("[data-dtab]");
       if (dtab && state.drawer) {
         state.drawer.tab = dtab.dataset.dtab;
         if (state.drawer.type === "pr") renderPrDrawer();
@@ -1294,25 +1350,35 @@
         return;
       }
 
-      const prEl = ev.target.closest("[data-open-pr]");
+      const prEl = target.closest("[data-open-pr]");
       if (prEl) {
         openPrDrawer(prEl.dataset.openPr, Number(prEl.dataset.prNum));
         return;
       }
 
-      const repoEl = ev.target.closest("[data-open-repo]");
+      const repoEl = target.closest("[data-open-repo]");
       if (repoEl && repoEl.dataset.openRepo) {
         openRepoDrawer(repoEl.dataset.openRepo);
         return;
       }
 
-      const attEl = ev.target.closest("[data-toggle-attempt]");
+      const attEl = target.closest("[data-toggle-attempt]");
       if (attEl) {
         const id = Number(attEl.dataset.toggleAttempt);
         if (state.expandedAttempts.has(id)) state.expandedAttempts.delete(id);
         else state.expandedAttempts.add(id);
         if (state.attempts) renderAttempts(state.attempts);
       }
+    }
+
+    // Delegated clicks & keyboard activation for jump links, drawers, expandable rows
+    document.body.addEventListener("click", (ev) => activateElement(ev.target));
+    document.body.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const interactive = ev.target.closest('.clickable[role="button"]');
+      if (!interactive || ev.target !== interactive) return;
+      ev.preventDefault();
+      activateElement(interactive);
     });
 
     const debouncedQueue = debounce(refreshQueue, 200);

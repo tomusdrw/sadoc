@@ -178,9 +178,11 @@ use the [recipe replay guide](recipe-replay.md).
    script editor. Nori supplies the exact image digest and the service name.
    Set notification secrets, if used, in Nori's encrypted environment editor.
 3. `sadoc serve` also serves a live status UI and `/healthz` endpoint on
-   `[service].ui_host` / `[service].ui_port` (default `127.0.0.1:8765`). Set
-   `ui_host = "0.0.0.0"` in `config.toml` if you publish the port from the
-   container, or set `ui = false` to run headless without a listening port.
+   `[service].ui_host` / `[service].ui_port` (default `127.0.0.1:8765`). To
+   expose the UI from the container, set `ui_host = "0.0.0.0"` in `config.toml`
+   **and** set `SADOC_UI_TOKEN` in Nori's encrypted environment editor (non-loopback
+   binds are refused without a token). Set `ui = false` to run headless without a
+   listening port.
    Deploy the service and inspect its logs. Each deployment runs a disposable
    offline pi session through the real bubblewrap sandbox before replacing the
    running worker. A host that blocks nested namespaces fails this check.

@@ -332,6 +332,22 @@
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
 
+  <!-- AUTH GATE MODAL (shown only when SADOC_UI_TOKEN is enabled) -->
+  <div class="auth-backdrop hidden" id="auth-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form class="auth-card" id="auth-form">
+      <div class="auth-head">
+        <div class="drawer-eyebrow">✦ Protected Star-book</div>
+        <h2 class="drawer-title" id="auth-title">Enter Access Token</h2>
+      </div>
+      <div class="auth-body">
+        <p class="auth-desc">This Sadoc service requires the <code>SADOC_UI_TOKEN</code> secret to view live status and transcripts.</p>
+        <input class="search-input auth-input" id="auth-token-input" type="password" autocomplete="current-password" placeholder="SADOC_UI_TOKEN" required>
+        <div class="auth-error hidden" id="auth-error"></div>
+        <button class="btn auth-submit" type="submit">Unlock Console</button>
+      </div>
+    </form>
+  </div>
+
   <script src="/assets/app.js" defer></script>
 </body>
 </html>

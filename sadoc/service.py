@@ -282,7 +282,7 @@ def serve(worker):
             ui_server = UIServer(worker.cfg, state.path, hub)
             try:
                 url = ui_server.start()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 hub.close()
                 worker.log(
                     f"could not start UI on {worker.cfg.service.ui_host}:"

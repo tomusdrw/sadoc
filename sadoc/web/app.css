@@ -1372,6 +1372,74 @@ table.data-table {
   line-height: 1.65;
 }
 
+.clickable:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: -2px;
+}
+
+.auth-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(14, 22, 19, 0.72);
+  backdrop-filter: blur(5px);
+}
+
+.auth-card {
+  width: min(420px, 100%);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--gold-bright);
+  box-shadow: var(--shadow-drawer);
+  overflow: hidden;
+}
+
+.auth-head {
+  padding: 16px 20px;
+  background: linear-gradient(125deg, #1f3c30 0%, #284b3c 65%, #1c362b 100%);
+  border-bottom: 2px solid var(--gold-bright);
+}
+
+.auth-body {
+  padding: 18px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.auth-input {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+}
+
+.auth-error {
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.auth-submit {
+  justify-content: center;
+  background: var(--forest);
+  border-color: var(--gold-bright);
+  color: var(--parchment-pure);
+  height: 36px;
+}
+.auth-submit:hover {
+  background: var(--forest-bright);
+  color: #fff;
+}
+
 /* ==========================================================================
    RESPONSIVE
    ========================================================================== */
