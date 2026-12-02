@@ -47,6 +47,12 @@ _TONES = {
     NIGHTLY_SUMMARY: (et.ACCENT, et.ACCENT_SOFT),
 }
 
+_TONE_PALETTE = {
+    "ok": (et.OK, et.OK_SOFT),
+    "warn": (et.WARN, et.WARN_SOFT),
+    "danger": (et.DANGER, et.DANGER_SOFT),
+}
+
 
 class Alert:
     """One thing to tell the human about."""
@@ -64,6 +70,8 @@ class Alert:
         footer: str = "",
         persona: Persona | None = None,
         failure_context: tuple[str, str] | None = None,
+        attention: bool = False,
+        tone: str = "",
     ):
         self.kind = kind
         self.subject = subject
@@ -75,6 +83,12 @@ class Alert:
         self.persona = persona or Persona()
         self.footer = footer or self.persona.signature()
         self.failure_context = failure_context
+        self.attention = attention
+        self.tone = tone
+        self.headers = {
+            "X-Sadoc-Kind": kind,
+            "X-Sadoc-Attention": "true" if attention else "false",
+        }
 
     # ---------------------------------------------------------------- text
     @property
@@ -83,7 +97,8 @@ class Alert:
 
     @property
     def html(self) -> str:
-        accent, soft = _TONES.get(self.kind, (et.ACCENT, et.ACCENT_SOFT))
+        default_tone = (et.WARN, et.WARN_SOFT) if self.attention else (et.ACCENT, et.ACCENT_SOFT)
+        accent, soft = _TONE_PALETTE.get(self.tone, _TONES.get(self.kind, default_tone))
         return et.render_html(
             self.subject,
             self.blocks,
@@ -116,13 +131,21 @@ def pr_opened(
     titles: list[str],
     notes: str = "",
     persona: Persona | None = None,
+    *,
+    operator_notes: list[str] | None = None,
+    is_toolchain: bool = False,
 ) -> Alert:
     p = persona or Persona()
-    tier_text = {
-        "A": "patch and minor updates",
-        "B": "major version updates",
-        "C": "security updates",
-    }.get(tier, tier)
+    extra_notes = [item.strip() for item in (operator_notes or ()) if item and item.strip()]
+    tier_text = (
+        "toolchain updates"
+        if is_toolchain
+        else {
+            "A": "patch and minor updates",
+            "B": "major version updates",
+            "C": "security updates",
+        }.get(tier, tier)
+    )
     blocks = _rows(
         ("Repository", repo),
         ("Pull request", f"#{number}"),
@@ -133,7 +156,27 @@ def pr_opened(
         blocks.append(Block(kind="list", items=titles))
     if notes:
         blocks.append(Block(kind="paragraph", value=notes))
-    if tier == "A":
+    if extra_notes:
+        blocks.append(Block(kind="paragraph", value="**Extra notes (kept out of the PR)**"))
+        blocks.append(Block(kind="list", items=extra_notes))
+    if is_toolchain:
+        blocks.append(
+            Block(
+                kind="note",
+                tone="warn",
+                value="This one updates coordinated toolchain pins, so it waits for your review.",
+            )
+        )
+    elif tier == "A" and extra_notes:
+        blocks.append(
+            Block(
+                kind="note",
+                tone="warn",
+                value="Routine updates, with extra notes above that were kept out of the public "
+                "pull request. Take a look before or alongside CI.",
+            )
+        )
+    elif tier == "A":
         blocks.append(
             Block(
                 kind="note",
@@ -157,15 +200,34 @@ def pr_opened(
                 value="This one carries a breaking change, so it waits for your hand.",
             )
         )
+    attention = bool(extra_notes) or is_toolchain or tier != "A"
+    if is_toolchain:
+        subject_base = f"toolchain pull request for {repo}"
+    elif tier == "C":
+        subject_base = f"security pull request for {repo}"
+    elif tier == "B":
+        subject_base = f"major pull request for {repo}"
+    else:
+        subject_base = f"a pull request for {repo}"
+    subject_text = f"{subject_base} — extra notes" if extra_notes else subject_base
+    if extra_notes:
+        heading = "A pull request needs your attention"
+    elif attention:
+        heading = "A pull request is ready for your review"
+    else:
+        heading = "A pull request was opened"
+    tone = "danger" if tier == "C" else ("warn" if attention else "")
     return Alert(
         PR_OPENED,
-        p.subject(f"a pull request for {repo}"),
+        p.subject(subject_text, attention=attention),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{PR_OPENED}:{repo}#{number}",
-        heading="A pull request is ready for you",
+        heading=heading,
         persona=p,
+        attention=attention,
+        tone=tone,
     )
 
 
@@ -189,13 +251,14 @@ def ci_failed(
     )
     return Alert(
         CI_FAILED,
-        p.subject(f"the checks are failing on {repo}"),
+        p.subject(f"the checks are failing on {repo}", attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{CI_FAILED}:{repo}#{number}",
         heading="A wrong turning on the road",
         persona=p,
+        attention=True,
     )
 
 
@@ -226,15 +289,19 @@ def review_received(
             else "I could not deal with this one - it needs you.",
         )
     )
+    attention = not addressed
+    subject_text = f"a review on {repo} (handled)" if addressed else f"a review on {repo} needs you"
     return Alert(
         REVIEW_RECEIVED,
-        p.subject(f"a review on {repo}"),
+        p.subject(subject_text, attention=attention),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{REVIEW_RECEIVED}:{repo}#{number}:{author}",
         heading="Word from the trail",
         persona=p,
+        attention=attention,
+        tone="ok" if addressed else "warn",
     )
 
 
@@ -257,13 +324,14 @@ def ready_to_merge(
     )
     return Alert(
         READY_TO_MERGE,
-        p.subject(f"{repo} is green and waiting for you"),
+        p.subject(f"{repo} is green and waiting for you", attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{READY_TO_MERGE}:{repo}#{number}",
         heading="Ready for the road east",
         persona=p,
+        attention=True,
     )
 
 
@@ -287,13 +355,14 @@ def reminder_review(
     )
     return Alert(
         REMINDER_REVIEW,
-        p.subject(f"{repo} is still waiting for your review"),
+        p.subject(f"{repo} is still waiting for your review", attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{REMINDER_REVIEW}:{repo}#{number}:{int(time.time() // 86400)}",
         heading="A reminder from the trail",
         persona=p,
+        attention=True,
     )
 
 
@@ -316,13 +385,14 @@ def reminder_merge(
     )
     return Alert(
         REMINDER_MERGE,
-        p.subject(f"{repo} is green but still unmerged"),
+        p.subject(f"{repo} is green but still unmerged", attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{REMINDER_MERGE}:{repo}#{number}:{int(time.time() // 86400)}",
         heading="A reminder from the trail",
         persona=p,
+        attention=True,
     )
 
 
@@ -341,12 +411,13 @@ def blocked(repo: str, reason: str, url: str = "", persona: Persona | None = Non
     )
     return Alert(
         BLOCKED,
-        p.subject(f"I have given up on {repo}"),
+        p.subject(f"I have given up on {repo}", attention=True),
         blocks,
         repo=repo,
         dedupe_key=f"{BLOCKED}:{repo}:{int(time.time() // 86400)}",
         heading="Blocked",
         persona=p,
+        attention=True,
     )
 
 
@@ -375,6 +446,7 @@ def auto_merged(
         dedupe_key=f"{AUTO_MERGED}:{repo}#{number}",
         heading="Another season on the road",
         persona=p,
+        attention=False,
     )
 
 
@@ -399,6 +471,7 @@ def merged_by_human(
         dedupe_key=f"{MERGED}:{repo}#{number}",
         heading="Another season on the road",
         persona=p,
+        attention=False,
     )
 
 
@@ -420,13 +493,14 @@ def failure(repo: str, stage: str, detail: str, persona: Persona | None = None) 
     )
     return Alert(
         FAILURE,
-        p.subject(f"I could not finish {repo}"),
+        p.subject(f"I could not finish {repo}", attention=True),
         blocks,
         repo=repo,
         dedupe_key=f"{FAILURE}:{repo}:{stage}:{int(time.time() // 86400)}",
         heading="Something went wrong",
         persona=p,
         failure_context=(stage, detail[-12000:]) if detail.strip() else None,
+        attention=True,
     )
 
 
@@ -474,6 +548,7 @@ def unsupported_ecosystem(
         heading="A tongue beyond my lore",
         footer=p.signature(),
         persona=p,
+        attention=False,
     )
 
 
@@ -498,13 +573,14 @@ def branch_fixed(
     )
     return Alert(
         BRANCH_FIXED,
-        p.subject(f"the default branch of {repo} was broken - I have a fix"),
+        p.subject(f"the default branch of {repo} was broken - I have a fix", attention=True),
         blocks,
         repo=repo,
         dedupe_key=f"{BRANCH_FIXED}:{repo}:{url}",
         heading="A broken branch, found and mended",
         footer=p.signature(),
         persona=p,
+        attention=True,
     )
 
 
@@ -536,13 +612,14 @@ def release_due(
     )
     return Alert(
         RELEASE_DUE,
-        p.subject(f"{repo} is ready for a release"),
+        p.subject(f"{repo} is ready for a release", attention=True),
         blocks,
         repo=repo,
         dedupe_key=f"{RELEASE_DUE}:{repo}:{version}",
         heading="Ready to be let go",
         footer=p.signature(),
         persona=p,
+        attention=True,
     )
 
 
@@ -561,11 +638,17 @@ def nightly_summary(
     )
     if failures:
         blocks.append(Block(kind="paragraph", value="Needing a hand: " + ", ".join(failures[:10])))
+    attention = bool(failures)
+    subject_text = (
+        f"the night's report ({len(failures)} needing a hand)" if failures else "the night's report"
+    )
     return Alert(
         NIGHTLY_SUMMARY,
-        p.subject("the night's report"),
+        p.subject(subject_text, attention=attention),
         blocks,
         dedupe_key=f"{NIGHTLY_SUMMARY}:{time.strftime('%Y-%m-%d')}",
         heading="The night's report",
         persona=p,
+        attention=attention,
+        tone="warn" if attention else "",
     )

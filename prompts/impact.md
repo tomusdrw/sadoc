@@ -56,11 +56,37 @@ For every package in the table:
   and symbols. Do not invent source URLs, breaking changes, or usages.
 - Missing changelogs, inaccessible sources, incomplete version coverage, and
   ambiguous usages are explicit uncertainties, never proof of compatibility.
-- Return concise Markdown, one subsection per package named with the old and target
-  versions. Include **Sources**, **Codebase impact**, **Migration**, and
-  **Validation gaps**. Aim for at most 1200 words in total without omitting packages.
-- Write directly for a PR reviewer. Do not mention tools, assistants, models,
-  automation, internal environment details, or your process. Do not claim changes
-  or tests have already been performed. This assessment precedes the edits.
-- Never reply NONE. If evidence is unavailable, say what could not be assessed and
-  what needs human verification.
+- Return concise Markdown using these exact top-level headings (do not add an H1
+  title):
+
+  ## Summary
+  At most 3–6 short bullet points (under ~150 words total) with ONLY the most
+  critical reviewer-facing findings: concrete breaking changes or runtime/platform
+  requirements affecting this repository, required code/config changes, and key
+  things a reviewer should verify. If no breaking changes affect this repository,
+  say so in 1–2 short bullets.
+
+  ## Details
+  Concise per-package breakdown (one `### <package> <old> → <new>` subsection per
+  package, under ~500 words total). Keep each package brief: **Sources** (Markdown
+  links to official release notes/migration guides), **Codebase impact** (concrete
+  files/symbols), and **Migration** (only what applies here). Omit boilerplate and
+  do not repeat unchanged defaults or long YAML/code blocks.
+
+  ## Operator notes
+  Internal-only notes for the repository owner (sent by email, never published in
+  the pull request). List any assessment or verification gaps caused by the update
+  environment: disabled network/offline limits, inaccessible or excerpted upstream
+  notes, missing local test infrastructure, runner/CI environment details that
+  cannot be verified locally, or local tooling/configuration issues. Write `NONE`
+  if there are no internal gaps.
+
+- `## Summary` and `## Details` are published in the PR: write directly for a PR
+  reviewer. Do not mention tools, assistants, models, automation, sandbox, offline
+  or network restrictions, local test infrastructure, local misconfigurations, or
+  your process in `## Summary` or `## Details`. Put all internal or local-testing
+  caveats in `## Operator notes` only. Do not claim changes or tests have already
+  been performed. This assessment precedes the edits.
+- Never reply `NONE` for the entire response. If upstream evidence is unavailable,
+  state briefly in `## Summary` which updates need manual migration-guide review,
+  and put the internal reason in `## Operator notes`.

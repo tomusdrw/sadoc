@@ -296,12 +296,138 @@ def test_missing_or_unsafe_assessment_is_explicit_in_pr(project, report):
 
 
 def test_unavailable_sources_remain_visible_without_network(project):
+    sent = []
+    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
     project.worker.cfg.allow_network = False
     project.session.report = "Changelog unavailable offline. Runtime compatibility is unverified."
     result = project.run("B", [update()])
     assert result.status == "pr_opened", result.detail
-    assert project.session.report in project.gh.open_pr.call_args.args[3]
+    body = project.gh.open_pr.call_args.args[3]
+    assert "Runtime compatibility is unverified." in body
+    assert "offline" not in body.lower()
     assert "disabled" in project.session.prompts["impact"]
+    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    assert pr_alert.attention is True
+    assert "[Attention]" in pr_alert.subject
+    assert "extra notes" in pr_alert.subject
+    assert "Changelog unavailable offline." in pr_alert.text
+
+
+def test_structured_impact_folds_details_and_routes_operator_notes_to_email(project):
+    sent = []
+    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
+    project.session.report = (
+        "## Summary\n"
+        "- `actions/checkout` v7 requires Node.js 24+ (runner >= v2.327.1).\n"
+        "- `actions/upload-pages-artifact` v5 excludes dotfiles by default.\n\n"
+        "## Details\n"
+        "### actions/checkout: v4 → v7\n"
+        "- **Sources**: [v7.0.0](https://github.com/actions/checkout/releases/tag/v7.0.0)\n"
+        "- **Codebase impact**: `.github/workflows/pages-deploy.yml`\n\n"
+        "### actions/upload-pages-artifact: v3 → v5\n"
+        "- **Migration**: Add `include-hidden-files: true` if `_site` has dotfiles.\n\n"
+        "## Operator notes\n"
+        "- Runner version compatibility cannot be verified locally.\n"
+        "- No local test infrastructure to verify Node.js 24+ behavior.\n"
+    )
+    result = project.run("B", [update("actions/checkout", "4", "v7")])
+    assert result.status == "pr_opened", result.detail
+    body = project.gh.open_pr.call_args.args[3]
+
+    # Critical summary is immediately visible outside <details>.
+    summary_pos = body.index("requires Node.js 24+")
+    details_open = body.index("<details>")
+    details_close = body.index("</details>")
+    assert summary_pos < details_open < details_close
+    assert "<summary>Package-by-package impact details</summary>" in body
+    assert "### actions/checkout: v4 → v7" in body[details_open:details_close]
+    assert "include-hidden-files: true" in body[details_open:details_close]
+
+    # Operator notes stay out of the public PR and go to the email instead.
+    assert "Operator notes" not in body
+    assert "No local test infrastructure" not in body
+    assert "cannot be verified locally" not in body
+
+    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    assert pr_alert.attention is True
+    assert "[Attention]" in pr_alert.subject
+    assert "extra notes" in pr_alert.subject
+    assert "No local test infrastructure" in pr_alert.text
+    assert "Runner version compatibility cannot be verified locally." in pr_alert.text
+
+
+def test_long_pr283_style_impact_hoists_summary_folds_packages_and_strips_internals(project):
+    sent = []
+    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
+    project.session.report = (
+        "# Breaking Dependency Update Assessment\n\n"
+        "### actions/checkout: v4 → v7\n"
+        "**Migration**\n"
+        "- Update pin to `actions/checkout@v7`.\n\n"
+        "**Validation gaps**\n"
+        "- Runner version compatibility cannot be verified without access to GitHub Actions environment configuration\n"
+        "- No local test infrastructure to verify Node.js 24+ behavior\n\n"
+        "---\n\n"
+        "### actions/deploy-pages: v4 → v5\n"
+        "**Migration**\n"
+        "- Update pin to `actions/deploy-pages@v5`.\n\n"
+        "## Summary\n\n"
+        "All updates require Node.js 24+ and runner >= v2.327.1.\n"
+    )
+    result = project.run("B", [update("actions/checkout", "4", "v7")])
+    assert result.status == "pr_opened", result.detail
+    body = project.gh.open_pr.call_args.args[3]
+
+    assert "# Breaking Dependency Update Assessment" not in body
+    assert body.index("All updates require Node.js 24+") < body.index("<details>")
+    assert (
+        "### actions/checkout: v4 → v7" in body[body.index("<details>") : body.index("</details>")]
+    )
+    assert "Validation gaps" not in body
+    assert "No local test infrastructure" not in body
+
+    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    assert "[Attention]" in pr_alert.subject
+    assert "No local test infrastructure" in pr_alert.text
+    assert "GitHub Actions environment configuration" in pr_alert.text
+
+
+def test_long_unstructured_impact_is_folded_automatically(project):
+    lines = [f"- Item {i}: check migration detail for module_{i}." for i in range(1, 15)]
+    project.session.report = "\n".join(lines)
+    result = project.run("B", [update()])
+    assert result.status == "pr_opened", result.detail
+    body = project.gh.open_pr.call_args.args[3]
+    assert "<details>" in body
+    assert "<summary>Detailed impact assessment</summary>" in body
+    assert "Item 14" in body[body.index("<details>") : body.index("</details>")]
+
+
+def test_tier_a_email_distinguishes_routine_vs_extra_internal_notes(project, monkeypatch):
+    sent = []
+    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
+    result = project.run("A", [update(latest="1.1.0")])
+    assert result.status == "pr_opened", result.detail
+    routine = next(a for a in sent if a.kind == "pr_opened")
+    assert routine.attention is False
+    assert "[Attention]" not in routine.subject
+
+    sent.clear()
+    monkeypatch.setattr(
+        project.worker,
+        "ensure_build_setup",
+        lambda *a: {"status": "ok", "ci_only": "Playwright e2e suite requires CI runners"},
+    )
+    result = project.run("A", [update(latest="1.2.0")])
+    assert result.status == "pr_opened", result.detail
+    body = project.gh.open_pr.call_args.args[3]
+    assert "Playwright e2e suite" not in body
+
+    flagged = next(a for a in sent if a.kind == "pr_opened")
+    assert flagged.attention is True
+    assert "[Attention]" in flagged.subject
+    assert "extra notes" in flagged.subject
+    assert "Playwright e2e suite requires CI runners" in flagged.text
 
 
 @pytest.mark.parametrize("error", ["assessment failed", "pi returned an empty response"])

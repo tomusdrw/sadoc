@@ -129,3 +129,58 @@ def test_note_dropping_when_a_marker_survives():
     note = "regenerated with qwen3-8-27b"
     assert sanitize.contains_leak(note)
     assert worker._public_note(f"NOTES: {note}") == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No local test infrastructure to verify Node.js 24+ behavior",
+        "Runner version compatibility cannot be verified without access to GitHub Actions environment configuration",
+        "Could not be tested locally because of a misconfiguration.",
+        "Browser suite is untested locally.",
+        "Changelog unavailable offline.",
+        "Network access is disabled.",
+        "Skipped poetry.lock because poetry is not installed locally.",
+    ],
+)
+def test_internal_details_are_detected(text):
+    assert sanitize.contains_internal_detail(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Requires Node.js 24+ in the runner environment.",
+        "Unit tests do not exercise production timeouts.",
+        "Updated localStorage serialization format.",
+        "The lockfile was regenerated with --legacy-peer-deps.",
+        "Verify Next.js >= 13.3.0 when using static_site_generator: next.",
+    ],
+)
+def test_reviewer_prose_is_not_flagged_as_internal(text):
+    assert not sanitize.contains_internal_detail(text)
+
+
+def test_split_internal_details_removes_empty_gap_headings_and_preserves_clean_text():
+    markdown = (
+        "### actions/checkout: v4 → v7\n\n"
+        "**Migration**\n"
+        "- Update pin to `actions/checkout@v7`.\n\n"
+        "**Validation gaps**\n"
+        "- Runner version compatibility cannot be verified without access to GitHub Actions environment configuration\n"
+        "- No local test infrastructure to verify Node.js 24+ behavior\n"
+    )
+    public, internal = sanitize.split_internal_details(markdown)
+    assert "Update pin to `actions/checkout@v7`." in public
+    assert "Validation gaps" not in public
+    assert "No local test infrastructure" not in public
+    assert len(internal) == 2
+    assert any("No local test infrastructure" in item for item in internal)
+    assert any("GitHub Actions environment" in item for item in internal)
+
+
+def test_split_internal_details_splits_mixed_sentences():
+    text = "Updated widget to v2. Could not be tested locally due to a local misconfiguration."
+    public, internal = sanitize.split_internal_details(text)
+    assert public == "Updated widget to v2."
+    assert internal == ["Could not be tested locally due to a local misconfiguration."]
