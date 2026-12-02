@@ -31,6 +31,7 @@ def _clear_ui_env(monkeypatch):
     monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUSTED_PROXIES", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
+    monkeypatch.delenv("SADOC_UI_ALLOWED_HOSTS", raising=False)
 
 
 def _get_json(url: str) -> tuple[int, dict]:
@@ -833,8 +834,10 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
             UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
 
     # 3. Truthy SADOC_UI_TRUST_PROXY_AUTH allows non-loopback without token,
-    # including reverse-proxied Tailscale/LAN Host headers while still enforcing Origin matching.
+    # still blocks unconfigured hostnames (DNS rebinding defense), and accepts
+    # IP literals plus hostnames explicitly listed in SADOC_UI_ALLOWED_HOSTS.
     monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "1")
+    monkeypatch.setenv("SADOC_UI_ALLOWED_HOSTS", "nori-local.tailnet.ts.net, *.ignored.example")
     server = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
     server.start()
     try:
@@ -842,7 +845,7 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         assert status == 200
         assert "worker" in payload or "counts" in payload or isinstance(payload, dict)
 
-        # Tailscale MagicDNS hostname Host header succeeds behind trusted proxy.
+        # Explicitly allowed MagicDNS hostname succeeds behind trusted proxy.
         conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
         conn.request("GET", "/api/overview", headers={"Host": "nori-local.tailnet.ts.net:18000"})
         resp = conn.getresponse()
@@ -850,7 +853,16 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         conn.close()
         assert resp.status == 200
 
-        # Cross-origin request is still forbidden.
+        # Arbitrary / rebinding hostname is rejected even under trust_proxy_auth.
+        for bad_host in ("evil.example:18000", "sub.ignored.example:18000"):
+            conn_bad = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn_bad.request("GET", "/api/overview", headers={"Host": bad_host})
+            resp_bad = conn_bad.getresponse()
+            resp_bad.read()
+            conn_bad.close()
+            assert resp_bad.status == 403
+
+        # Cross-origin request is still forbidden even for an allowed Host.
         conn2 = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
         conn2.request(
             "GET",
@@ -866,6 +878,73 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         assert resp2.status == 403
     finally:
         server.stop()
+
+    # 3b. SADOC_UI_ALLOWED_HOSTS also applies on specific non-wildcard binds.
+    specific_cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    specific_srv = UIServer(
+        specific_cfg,
+        tmp_path / "empty.db",
+        ActivityHub(),
+        allowed_hosts="sadoc.internal.ts.net",
+    )
+    specific_srv.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", specific_srv.port, timeout=5)
+        conn.request("GET", "/api/overview", headers={"Host": "sadoc.internal.ts.net:18000"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+        conn_bad = http.client.HTTPConnection("127.0.0.1", specific_srv.port, timeout=5)
+        conn_bad.request("GET", "/api/overview", headers={"Host": "evil.example:18000"})
+        resp_bad = conn_bad.getresponse()
+        resp_bad.read()
+        conn_bad.close()
+        assert resp_bad.status == 403
+    finally:
+        specific_srv.stop()
+
+    # 3c. When SADOC_UI_TRUSTED_PROXIES is set with trust_proxy_auth, untrusted peers get 401.
+    gated_srv = UIServer(
+        cfg,
+        tmp_path / "empty.db",
+        ActivityHub(),
+        trust_proxy_auth=True,
+        trusted_proxies="10.99.0.0/24",
+    )
+    gated_srv.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", gated_srv.port, timeout=5)
+        conn.request("GET", "/api/overview")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 401
+
+        conn_hz = http.client.HTTPConnection("127.0.0.1", gated_srv.port, timeout=5)
+        conn_hz.request("GET", "/healthz")
+        resp_hz = conn_hz.getresponse()
+        hz_body = json.loads(resp_hz.read().decode("utf-8"))
+        conn_hz.close()
+        assert resp_hz.status == 200
+        assert hz_body == {"status": "ok"}
+    finally:
+        gated_srv.stop()
+
+    allowed_peer_srv = UIServer(
+        cfg,
+        tmp_path / "empty.db",
+        ActivityHub(),
+        trust_proxy_auth=True,
+        trusted_proxies="127.0.0.1/32",
+    )
+    allowed_peer_srv.start()
+    try:
+        status_ok, _ = _get_json(f"http://127.0.0.1:{allowed_peer_srv.port}/api/overview")
+        assert status_ok == 200
+    finally:
+        allowed_peer_srv.stop()
 
     # 4. If SADOC_UI_TOKEN is also set, token auth is still enforced.
     monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "true")

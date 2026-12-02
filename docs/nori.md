@@ -183,10 +183,15 @@ use the [recipe replay guide](recipe-replay.md).
      (`--publish-ports 18000-18049` or `NORI_PUBLISH_PORT_RANGE`), enable
      **Publish HTTP port** for the Sadoc service with container port `8765` and
      **Require Nori login** checked, set `ui_host = "0.0.0.0"` in `config.toml`,
-     and set `SADOC_UI_TRUST_PROXY_AUTH=1` in Nori's service environment. The
-     deploy script automatically joins `$NORI_PUBLISH_NETWORK`, and Nori
-     enforces admin login on the assigned port while scrubbing its session
-     cookies before forwarding to Sadoc.
+     and set `SADOC_UI_TRUST_PROXY_AUTH=1` in Nori's service environment. When
+     accessing the published port via a hostname (such as MagicDNS
+     `nori-local.tailnet.ts.net`) rather than an IP literal, also list that
+     hostname in `SADOC_UI_ALLOWED_HOSTS` (comma-separated, no wildcards) so
+     DNS-rebinding protection remains enforced. Optionally set
+     `SADOC_UI_TRUSTED_PROXIES` to Nori's bridge IP/CIDR to reject direct
+     connections from other peers. The deploy script automatically joins
+     `$NORI_PUBLISH_NETWORK`, and Nori enforces admin login on the assigned port
+     while scrubbing its session cookies before forwarding to Sadoc.
    - **Direct / external reverse proxy:** Set `ui_host = "0.0.0.0"` in
      `config.toml`, set `SADOC_UI_TOKEN` in Nori's encrypted environment editor
      (non-loopback binds are refused without `SADOC_UI_TOKEN` or
