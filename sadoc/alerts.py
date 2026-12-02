@@ -475,6 +475,20 @@ def merged_by_human(
     )
 
 
+def baseline_repair_opened(repo: str, number: int, url: str, persona: Persona) -> Alert:
+    return Alert(
+        PR_OPENED,
+        persona.subject(f"baseline build repair for {repo}", attention=True),
+        _rows(("Repository", repo), ("Pull request", f"#{number}"), ("Link", url)),
+        repo=repo,
+        pr_number=number,
+        dedupe_key=f"{PR_OPENED}:{repo}:{number}",
+        heading="A baseline build repair is ready for review",
+        persona=persona,
+        attention=True,
+    )
+
+
 def failure(repo: str, stage: str, detail: str, persona: Persona | None = None) -> Alert:
     p = persona or Persona()
     detail = strip_terminal_sequences(detail).strip()

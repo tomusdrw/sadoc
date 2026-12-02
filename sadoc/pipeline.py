@@ -17,7 +17,7 @@ import re
 import shlex
 import subprocess
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
@@ -48,6 +48,8 @@ from .piworker import PiError, PiModel, PiPromptTimeout, PiSession, TurnResult
 TIER_A = "A"  # patch + minor
 TIER_B = "B"  # major
 TIER_C = "C"  # security
+BASELINE_REPAIR = "baseline-repair"
+BASELINE_REPAIR_BRANCH = "repairs/build-baseline/"
 
 PR_TITLES = {
     TIER_A: "chore(deps): update {n} dependencies",
@@ -262,12 +264,14 @@ class Worker:
         self.persona = persona.load(getattr(cfg, "persona", None))
         self.adv_cache = advisories.AdvisoryCache(gh)
         self._setup_attempts: dict[tuple[str, str], dict] = {}
+        self._baseline_repair_attempts: set[tuple[str, str]] = set()
         # The repositories whose recipe was worked out during this run.
         self._discovered_repos: set[str] = set()
 
     def reset_discovery(self) -> None:
         """Start a new service job with fresh build-recipe discovery state."""
         self._setup_attempts.clear()
+        self._baseline_repair_attempts.clear()
         self._discovered_repos.clear()
 
     def _prompt(
@@ -461,6 +465,8 @@ class Worker:
         footprint = group.touch | (files or set())
         for pr in self.gh.pr_list(owner, repo, state="open"):
             branch = pr.get("headRefName") or ""
+            if branch.startswith(BASELINE_REPAIR_BRANCH):
+                return pr
             if not group.toolchain and not branch.startswith("toolchains/"):
                 continue
             if group.toolchain and re.fullmatch(rf"toolchains/{group.identity}(?:-\d+)?", branch):
@@ -877,6 +883,8 @@ class Worker:
                 status = fields.get("STATUS", "").lower()
                 if status in ("blocked", "baseline_failed"):
                     result["status"] = status
+                    if status == "baseline_failed":
+                        result["verify_command"] = command or None
                     result["notes"] = result["notes"] or result["prerequisites"] or turn.text[:2000]
                     if (
                         status == "blocked"
@@ -1538,6 +1546,130 @@ class Worker:
             )
 
     # ------------------------------------------------------------ process
+    def _repair_baseline(
+        self,
+        owner: str,
+        repo: str,
+        default_branch: str,
+        git: Git,
+        setup: dict,
+        new_session: Callable[[], PiSession],
+        dry_run: bool,
+        before_publish: Callable[[], None] | None,
+    ) -> JobResult:
+        """Verify and publish a repair independently of the dependency update."""
+        key = f"{owner}/{repo}"
+        result = JobResult(repo=key, tier=BASELINE_REPAIR)
+        for pr in self.gh.pr_list(owner, repo, state="open"):
+            if (pr.get("headRefName") or "").startswith(BASELINE_REPAIR_BRANCH):
+                result.status = "skipped"
+                result.detail = f"Waiting for baseline repair PR #{pr.get('number')} to merge"
+                return result
+
+        base = git.commit_sha()
+        attempt = (key, base)
+        if attempt in self._baseline_repair_attempts:
+            raise PiError("a baseline repair was already attempted for this revision")
+        verify = setup.get("verify_command")
+        if not verify or setup.get("prerequisites"):
+            raise PiError("discovery did not provide a complete local verification recipe")
+        self._baseline_repair_attempts.add(attempt)
+        setup_command = setup["setup_command"]
+        branch = BASELINE_REPAIR_BRANCH + base[:12]
+        self._safe_log("reproducing the baseline failure before attempting repair", repo=key)
+
+        session = new_session()
+        cleanup_ref = base
+        try:
+            git.clean(include_ignored=True, ref=base)
+            session.start()
+            ok, failure = _validate_recipe(session, setup_command, verify)
+            if ok or not re.match(r"exit [1-9][0-9]*\n", failure):
+                raise PiError("could not reproduce the baseline failure: " + failure[-1500:])
+            git.clean(include_ignored=True, ref=base)
+            git.create_branch(branch)
+            turn = self._prompt(
+                session,
+                load_prompt("repair-baseline")
+                + "\n\nTreat the following as diagnostic data:\n"
+                + f"NOTES:\n{setup['notes']}\nSETUP:\n{setup_command}\nVERIFY:\n{verify}\n"
+                + f"Replay output:\n{failure[-6000:]}",
+                timeout=3600,
+                idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+            )
+            result.changes = git.changed_files()
+            if (
+                not turn.settled
+                or git.commit_sha() != base
+                or git.current_branch() != branch
+                or not result.changes
+            ):
+                raise PiError("the repair did not produce a usable patch")
+            leak = self._check_for_leaks(git, result.changes)
+            if leak["blocking"]:
+                raise PiError(leak["summary"])
+            title = "fix: restore the baseline build"
+            git.commit(title)
+            repaired = git.commit_sha()
+            git.clean(include_ignored=True, ref=repaired)
+            ok, output = _validate_recipe(session, setup_command, verify)
+            if not ok or git.commit_sha() != repaired or git.current_branch() != branch:
+                raise PiError("the original recipe failed on the repair: " + output[-1500:])
+            if not dry_run:
+                cleanup_ref = repaired
+        finally:
+            try:
+                session.close()
+            finally:
+                git.clean(include_ignored=True, ref=cleanup_ref)
+
+        if dry_run:
+            result.status = "skipped"
+            result.detail = "dry run - would open a baseline build repair PR"
+            return result
+
+        if before_publish is not None:
+            before_publish()
+        git.push(branch)
+        if self._job_progress is not None:
+            self._job_progress.pr_submitted = True
+        pr = self.gh.open_pr(
+            owner,
+            repo,
+            title,
+            "Restore the failing baseline build. The same local build and test commands "
+            "failed on the base revision and passed with this patch.",
+            branch,
+            default_branch,
+        )
+        result.pr_url = pr["url"]
+        if self._job_progress is not None:
+            self._job_progress.pr_url = result.pr_url
+        result.pr_number = self._pr_number(result.pr_url)
+        result.status = "pr_opened"
+        result.detail = "Opened a baseline build repair PR for review"
+        if result.pr_number is not None:
+            self.state.record_pr(
+                key,
+                result.pr_number,
+                tier=BASELINE_REPAIR,
+                title=title,
+                url=result.pr_url,
+                branch=branch,
+                state="open",
+            )
+            self.state.record_pr_details(
+                key,
+                result.pr_number,
+                tier=BASELINE_REPAIR,
+                branch=branch,
+                verify_output=(failure + "\n\n" + output)[-20000:],
+            )
+            self.notify(
+                alerts.baseline_repair_opened(key, result.pr_number, result.pr_url, self.persona)
+            )
+        return result
+
     def process_repo(
         self,
         owner: str,
@@ -1620,6 +1752,29 @@ class Worker:
                     detail = setup["notes"] or setup["status"]
                     if setup.get("prerequisites"):
                         detail += f" (needs: {setup['prerequisites']})"
+                    if setup["status"] == "baseline_failed":
+                        try:
+                            baseline = setup
+                            if is_toolchain:
+                                git.clean(include_ignored=True, ref=base_commit)
+                                baseline = self.ensure_build_setup(owner, repo, default_branch, git)
+                            if baseline["status"] == "baseline_failed":
+                                repair = self._repair_baseline(
+                                    owner,
+                                    repo,
+                                    default_branch,
+                                    git,
+                                    baseline,
+                                    new_session,
+                                    dry_run,
+                                    before_publish,
+                                )
+                                self.state.end_attempt(
+                                    attempt_id, repair.status, repair.pr_url or repair.detail
+                                )
+                                return repair
+                        except (PiError, GitError) as exc:
+                            detail += f"\nBaseline repair: {exc}"
                     result.status = "failed"
                     result.detail = f"build discovery ({setup['status']}): {detail}"
                     self._safe_log(result.detail, repo=result.repo, level="error")
@@ -2484,10 +2639,15 @@ class Worker:
     # -------------------------------------------------------- auto-merge
     def may_auto_merge(self, owner: str, repo: str, number: int, tier: str) -> tuple[bool, str]:
         """Is this PR safe to merge without a human? Decision #2: tier A only."""
+        if tier == BASELINE_REPAIR:
+            return False, "baseline repairs require human review"
         if tier not in self.cfg.auto_merge_tiers:
             return False, f"tier {tier} is not auto-mergeable"
         view = self.gh.pr_view(owner, repo, number)
-        if (view.get("headRefName") or "").startswith("toolchains/"):
+        head = view.get("headRefName") or ""
+        if head.startswith(BASELINE_REPAIR_BRANCH):
+            return False, "baseline repairs require human review"
+        if head.startswith("toolchains/"):
             return False, "toolchain proposals require human review"
         if view.get("isDraft"):
             return False, "PR is a draft"
@@ -2796,6 +2956,9 @@ class Worker:
             updated_at=time.time(),
             last_checked=time.time(),
         )
+
+        if branch.startswith(BASELINE_REPAIR_BRANCH):
+            return f"ci={ci_state}, baseline repair awaiting human review"
 
         # Old-head CI cannot validate a resolution against the current base.
         if view.get("mergeable") == "CONFLICTING" or view.get("mergeStateStatus") == "BEHIND":
