@@ -178,15 +178,25 @@ use the [recipe replay guide](recipe-replay.md).
    script editor. Nori supplies the exact image digest and the service name.
    Set notification secrets, if used, in Nori's encrypted environment editor.
 3. `sadoc serve` also serves a live status UI and `/healthz` endpoint on
-   `[service].ui_host` / `[service].ui_port` (default `127.0.0.1:8765`). To
-   expose the UI from the container, set `ui_host = "0.0.0.0"` in `config.toml`,
-   set `SADOC_UI_TOKEN` in Nori's encrypted environment editor (non-loopback binds
-   are refused without a token), and terminate TLS in front of the service (session
-   cookies carry `HttpOnly; Secure; SameSite=Strict`). When behind a reverse proxy,
-   also set `SADOC_UI_TRUSTED_PROXIES` (comma-separated proxy IPs/CIDRs, e.g.
-   `127.0.0.1,172.17.0.0/16`) so `POST /api/auth` rate limiting keys on the
-   forwarded client IP instead of the proxy address. Set `ui = false` to run
-   headless without a listening port.
+   `[service].ui_host` / `[service].ui_port` (default `127.0.0.1:8765`).
+   - **Recommended (Nori port-based publishing):** Configure a port pool on Nori
+     (`--publish-ports 18000-18049` or `NORI_PUBLISH_PORT_RANGE`), enable
+     **Publish HTTP port** for the Sadoc service with container port `8765` and
+     **Require Nori login** checked, set `ui_host = "0.0.0.0"` in `config.toml`,
+     and set `SADOC_UI_TRUST_PROXY_AUTH=1` in Nori's service environment. The
+     deploy script automatically joins `$NORI_PUBLISH_NETWORK`, and Nori
+     enforces admin login on the assigned port while scrubbing its session
+     cookies before forwarding to Sadoc.
+   - **Direct / external reverse proxy:** Set `ui_host = "0.0.0.0"` in
+     `config.toml`, set `SADOC_UI_TOKEN` in Nori's encrypted environment editor
+     (non-loopback binds are refused without `SADOC_UI_TOKEN` or
+     `SADOC_UI_TRUST_PROXY_AUTH=1`), and terminate TLS in front of the service
+     (session cookies carry `HttpOnly; Secure; SameSite=Strict`). When behind a
+     reverse proxy with `SADOC_UI_TOKEN`, also set `SADOC_UI_TRUSTED_PROXIES`
+     (comma-separated proxy IPs/CIDRs, e.g. `127.0.0.1,172.17.0.0/16`) so
+     `POST /api/auth` rate limiting keys on the forwarded client IP instead of
+     the proxy address.
+   - Set `ui = false` to run headless without a listening port.
    Deploy the service and inspect its logs. Each deployment runs a disposable
    offline pi session through the real bubblewrap sandbox before replacing the
    running worker. A host that blocks nested namespaces fails this check.

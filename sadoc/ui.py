@@ -68,6 +68,8 @@ ORDER BY
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
 UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
+UI_TRUST_PROXY_AUTH_ENV = "SADOC_UI_TRUST_PROXY_AUTH"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
 _AUTH_COOKIE = "sadoc_ui_token"
 _MAX_AUTH_BODY = 4096
 _AUTH_RATE_WINDOW = 60.0
@@ -1561,12 +1563,18 @@ class UIServer:
         *,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
+        trust_proxy_auth: bool | None = None,
     ):
         self.cfg = cfg
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
         self.auth_token = token.strip()
+        if trust_proxy_auth is None:
+            raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
+            self.trust_proxy_auth = raw_trust in _TRUTHY_ENV_VALUES
+        else:
+            self.trust_proxy_auth = bool(trust_proxy_auth)
         raw_proxies = (
             os.environ.get(UI_TRUSTED_PROXIES_ENV, "")
             if trusted_proxies is None
@@ -1580,7 +1588,7 @@ class UIServer:
     def start(self) -> str:
         host = self.cfg.service.ui_host
         port = self.cfg.service.ui_port
-        if not is_loopback_host(host) and not self.auth_token:
+        if not is_loopback_host(host) and not self.auth_token and not self.trust_proxy_auth:
             raise ValueError(
                 f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
             )

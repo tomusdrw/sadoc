@@ -814,3 +814,45 @@ def test_events_and_attempts_enforce_bounded_time_window(tmp_path):
         assert [a["repo"] for a in attempts["items"]] == ["acme/new"]
     finally:
         server.stop()
+
+
+def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeypatch):
+    monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
+    monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
+    cfg = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
+
+    # 1. Default refuses non-loopback without token.
+    with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
+        UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
+
+    # 2. Explicit falsy values still refuse.
+    for falsy in ("0", "false", "no", ""):
+        monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", falsy)
+        with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
+            UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
+
+    # 3. Truthy SADOC_UI_TRUST_PROXY_AUTH allows non-loopback without token.
+    monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "1")
+    server = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
+    server.start()
+    try:
+        status, payload = _get_json(f"http://127.0.0.1:{server.port}/api/overview")
+        assert status == 200
+        assert "worker" in payload or "counts" in payload or isinstance(payload, dict)
+    finally:
+        server.stop()
+
+    # 4. If SADOC_UI_TOKEN is also set, token auth is still enforced.
+    monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "true")
+    monkeypatch.setenv("SADOC_UI_TOKEN", "still-required")
+    server2 = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
+    server2.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server2.port, timeout=5)
+        conn.request("GET", "/api/overview")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 401
+    finally:
+        server2.stop()
