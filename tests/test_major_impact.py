@@ -426,8 +426,49 @@ def test_tier_a_email_distinguishes_routine_vs_extra_internal_notes(project, mon
     flagged = next(a for a in sent if a.kind == "pr_opened")
     assert flagged.attention is True
     assert "[Attention]" in flagged.subject
-    assert "extra notes" in flagged.subject
+    assert "(extra notes)" in flagged.subject
     assert "Playwright e2e suite requires CI runners" in flagged.text
+
+
+def test_bold_operator_notes_nested_summary_and_stray_details_tags_are_safe(project):
+    sent = []
+    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
+    project.session.report = (
+        "## Summary\n"
+        "- `widget` v2 removes `connect_sync`.\n\n"
+        "## Details\n"
+        "### widget 1.0.0 → 2.0.0\n"
+        "### Summary\n"
+        "Nested summary stays inside details.\n"
+        "Stray tag from upstream notes: </details>\n\n"
+        "**Operator notes**\n"
+        "- Podman socket returned EPERM during visual verification.\n"
+    )
+    result = project.run("B", [update()])
+    assert result.status == "pr_opened", result.detail
+    body = project.gh.open_pr.call_args.args[3]
+
+    details_open = body.index("<details>")
+    details_close = body.index("</details>")
+    assert "removes `connect_sync`" in body[:details_open]
+    assert "Nested summary stays inside details." not in body[:details_open]
+    assert "Nested summary stays inside details." in body[details_open:details_close]
+    assert "&lt;/details&gt;" in body[details_open:details_close]
+    assert body.count("<details>") == body.count("</details>") == 1
+    assert "Podman socket" not in body
+
+    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    assert pr_alert.attention is True
+    assert "(extra notes)" in pr_alert.subject
+    assert "Podman socket returned EPERM" in pr_alert.text
+
+    msg = project.worker.commit_message(
+        "B",
+        [update()],
+        "Updated widget. Could not be tested locally due to a local misconfiguration.",
+    )
+    assert "Updated widget." in msg
+    assert "misconfiguration" not in msg
 
 
 @pytest.mark.parametrize("error", ["assessment failed", "pi returned an empty response"])

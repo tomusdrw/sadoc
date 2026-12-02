@@ -209,7 +209,7 @@ def pr_opened(
         subject_base = f"major pull request for {repo}"
     else:
         subject_base = f"a pull request for {repo}"
-    subject_text = f"{subject_base} — extra notes" if extra_notes else subject_base
+    subject_text = f"{subject_base} (extra notes)" if extra_notes else subject_base
     if extra_notes:
         heading = "A pull request needs your attention"
     elif attention:

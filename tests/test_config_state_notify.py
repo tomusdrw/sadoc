@@ -308,12 +308,19 @@ def test_email_subjects_distinguish_informative_from_attention_required():
 
     # Extra notes are clearly highlighted in both subject and body, and visually styled.
     extra_alert = attention[0]
-    assert "extra notes" in extra_alert.subject
+    assert "(extra notes)" in extra_alert.subject
     assert "Extra notes (kept out of the PR)" in extra_alert.text
     assert "could not run locally" in extra_alert.text
     assert et.WARN in extra_alert.html
     assert et.ACCENT in informative[0].html
     assert et.DANGER in attention[2].html
+
+    # Attention tag can be customized via [persona].
+    from sadoc import persona as persona_mod
+
+    custom = persona_mod.load({"subject_prefix": "[Deps]", "attention_tag": "[Action]"})
+    assert custom.subject("routine", attention=False) == "[Deps] routine"
+    assert custom.subject("needs look", attention=True) == "[Deps] [Action] needs look"
 
 
 def test_notify_accepts_a_logger_with_the_standard_signature():

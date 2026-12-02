@@ -155,6 +155,7 @@ def test_internal_details_are_detected(text):
         "Updated localStorage serialization format.",
         "The lockfile was regenerated with --legacy-peer-deps.",
         "Verify Next.js >= 13.3.0 when using static_site_generator: next.",
+        "Throws an error when optional peer dependency react-dom is not installed.",
     ],
 )
 def test_reviewer_prose_is_not_flagged_as_internal(text):

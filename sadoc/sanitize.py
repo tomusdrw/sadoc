@@ -86,7 +86,8 @@ INTERNAL_DETAIL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
         r"\b(?:could\s+not|couldn't|cannot|can't|unable\s+to|not|never|failed\s+to)\s+"
-        r"(?:be\s+)?(?:tested|verified|validated|checked|run|executed|reproduced|regenerated)\s+locally\b",
+        r"(?:be\s+)?(?:tested|verified|validated|checked|run|executed|reproduced|regenerated)\s+"
+        r"(?:locally|here|in\s+this\s+environment)\b",
         r"\b(?:untested|unverified)\s+locally\b",
         r"\bno\s+local\s+(?:test(?:ing)?|verification|ci|runner|build)\s+"
         r"(?:infrastructure|environment|setup|harness|support|suite)\b",
@@ -100,10 +101,12 @@ INTERNAL_DETAIL_PATTERNS: list[re.Pattern[str]] = [
         r"(?:while\s+)?offline\b",
         r"\b(?:in|running)\s+offline\s+mode\b",
         r"\bwithout\s+access\s+to\s+(?:the\s+)?(?:github\s+actions|ci|runner|network|internet|upstream|environment)\b",
-        r"\bnot\s+installed(?:\s+locally|\s+in\s+(?:this|the)\s+environment)?\b",
+        r"\bnot\s+installed\s+(?:locally|in\s+(?:this|the)\s+(?:local\s+)?(?:environment|sandbox|container|host|machine))\b",
+        r"\b(?:skipped|(?:could\s+not|cannot|unable\s+to)\s+regenerate)\b.*?\bnot\s+installed\b",
         r"\bmissing\s+local\s+(?:tool|binary|cli|runtime|dependency|credentials?|config(?:uration)?)\b",
-        r"\bskipped\s+.*?\b(?:not\s+installed|missing\s+locally|unavailable\s+locally|misconfigur(?:ed|ation))\b",
+        r"\bskipped\s+.*?\b(?:missing\s+locally|unavailable\s+locally|misconfigur(?:ed|ation))\b",
         r"\b(?:could\s+not|cannot|can't|unable\s+to)\s+run\s+(?:in\s+(?:this|the)\s+)?local\s+environment\b",
+        r"\bcontainer\s+helper\b",
     )
 ]
 

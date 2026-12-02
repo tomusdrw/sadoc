@@ -1071,7 +1071,7 @@ class Worker:
                     "<details>",
                     f"<summary>{label}</summary>",
                     "",
-                    public_details,
+                    _balance_details_tags(public_details),
                     "",
                     "</details>",
                     "",
@@ -1106,7 +1106,9 @@ class Worker:
         body = "\n".join(f"- {u.name}: {u.current or '(unpinned)'} -> {u.latest}" for u in updates)
         message = f"{head}\n\n{body}"
         if note:
-            message += f"\n\n{sanitize.scrub_text(note)}"
+            clean_note, _ = sanitize.split_internal_details(sanitize.scrub_text(note))
+            if clean_note:
+                message += f"\n\n{clean_note}"
         return message
 
     def branch_name(self, repo: str, tier: str, group: PrGroup | None) -> str:
@@ -3275,6 +3277,10 @@ _UNAVAILABLE_IMPACT_NOTICE = (
 _INLINE_IMPACT_MAX_LINES = 8
 _INLINE_IMPACT_MAX_CHARS = 700
 _IMPACT_HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_IMPACT_BOLD_HEADING = re.compile(
+    r"^(?:\*\*(.+?)\*\*|([A-Za-z][A-Za-z\s-]{2,30})):\s*$|^\*\*(.+?)\*\*\s*$"
+)
+_DETAILS_TAG = re.compile(r"</?details\b[^>]*>", re.IGNORECASE)
 _IMPACT_SECTION_MAP = {
     "summary": "summary",
     "critical impact": "summary",
@@ -3290,6 +3296,30 @@ _IMPACT_SECTION_MAP = {
     "internal notes": "operator",
     "local verification notes": "operator",
 }
+
+
+def _balance_details_tags(text: str) -> str:
+    """Escape stray <details>/</details> tags that would break outer folding."""
+    depth = 0
+    out: list[str] = []
+    pos = 0
+    for match in _DETAILS_TAG.finditer(text):
+        out.append(text[pos : match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("</"):
+            if depth > 0:
+                depth -= 1
+                out.append(tag)
+            else:
+                out.append(tag.replace("<", "&lt;").replace(">", "&gt;"))
+        else:
+            depth += 1
+            out.append(tag)
+        pos = match.end()
+    out.append(text[pos:])
+    if depth > 0:
+        out.append("\n" + "</details>\n" * depth)
+    return "".join(out).rstrip()
 
 
 def _dedupe_notes(items: Sequence[str]) -> list[str]:
@@ -3330,6 +3360,7 @@ def _split_impact_sections(text: str) -> tuple[str, str, str]:
         "operator": [],
     }
     current = "preamble"
+    seen_top_level_heading = False
     fence = ""
     for line in text.replace("\r\n", "\n").split("\n"):
         stripped = line.strip()
@@ -3346,11 +3377,25 @@ def _split_impact_sections(text: str) -> tuple[str, str, str]:
             continue
         heading = _IMPACT_HEADING.match(stripped)
         if heading:
+            level = len(heading.group(1))
             key = re.sub(r"[^a-z0-9\s-]+", "", heading.group(2).lower()).strip()
             target = _IMPACT_SECTION_MAP.get(key)
-            if target is not None:
+            if target is not None and (
+                level <= 2 or not seen_top_level_heading or target == "operator"
+            ):
+                if level <= 2:
+                    seen_top_level_heading = True
                 current = target
                 continue
+        else:
+            bold = _IMPACT_BOLD_HEADING.match(stripped)
+            if bold:
+                raw_label = next(group for group in bold.groups() if group)
+                key = re.sub(r"[^a-z0-9\s-]+", "", raw_label.lower()).strip()
+                target = _IMPACT_SECTION_MAP.get(key)
+                if target == "operator" or (target is not None and not seen_top_level_heading):
+                    current = target
+                    continue
         buckets[current].append(line)
 
     preamble = _clean_markdown_section(buckets["preamble"])
