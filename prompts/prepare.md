@@ -286,6 +286,9 @@ Use ready when every check that can run locally has passed. Use blocked only whe
 check that *can* run locally cannot be run, or does not pass. Use baseline_failed
 when a check fails on unchanged project source after setup is complete. Never
 report VERIFY: NONE without an explicit status and a useful reason in NOTES.
+For baseline_failed, preserve the complete SETUP and VERIFY recipe, including
+the failing command and all applicable checks that would follow it. Sadoc can
+replay those same commands before and after a proposed project fix.
 
 A browser, database or system library needed by a local test is a local
 prerequisite. Supply it in the allowed container environment or report blocked.

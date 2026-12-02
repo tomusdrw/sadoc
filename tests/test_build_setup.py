@@ -13,7 +13,7 @@ import pytest
 from sadoc.config import Config
 from sadoc.detect import Update
 from sadoc.gitops import Git
-from sadoc.pipeline import Worker, _recipe_command
+from sadoc.pipeline import PrGroup, Worker, _recipe_command
 from sadoc.piworker import PiError, TurnResult
 from sadoc.state import State
 from sadoc.toolchains import Pin
@@ -763,6 +763,92 @@ def test_pipeline_stops_before_bump_on_failed_setup(project):
     assert "endpoint unavailable" in result.detail
     assert git.current_branch() == "main"
     assert len(session.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["publish", "dry_run", "already_open", "baseline_passes", "repair_fails", "no_recipe"],
+)
+def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, outcome):
+    worker, git, session = project
+    script = git.path / "prepare.sh"
+    script.write_text("echo 'Workspace contracts not found' >&2\nexit 1\n")
+    if outcome == "baseline_passes":
+        script.write_text("echo protocols\n")
+    git.commit("Add build script")
+    base = git.commit_sha()
+    verify = "NONE" if outcome == "no_recipe" else "bash prepare.sh && test -f artifact"
+    worker.gh.pr_list.return_value = []
+    if outcome == "already_open":
+        worker.gh.pr_list.return_value = [
+            {"headRefName": "repairs/build-baseline/older", "number": 123}
+        ]
+    worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
+    push = Mock()
+    monkeypatch.setattr(git, "push", push)
+    before_publish = Mock()
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        if len(self.prompts) == 1:
+            (git.path / "artifact").write_text("discovery")
+            return TurnResult(
+                text=(
+                    "STATUS: baseline_failed\nSETUP: touch artifact\n"
+                    f"VERIFY: {verify}\n"
+                    "NOTES: Workspace contracts not found"
+                ),
+                settled=True,
+            )
+        assert len(self.prompts) == 2
+        assert "Workspace contracts not found" in text
+        assert not (git.path / "artifact").exists()
+        script.write_text("exit 2\n" if outcome == "repair_fails" else "echo protocols\n")
+        # A repair turn cannot replace the original verification recipe.
+        return TurnResult(text="VERIFY: true", settled=True)
+
+    session.prompt = prompt
+    result = worker.process_repo(
+        "alice", "repo", "A", [], dry_run=outcome == "dry_run", before_publish=before_publish
+    )
+    assert worker.verify_command("alice/repo") is None
+    assert not (git.path / "artifact").exists()
+    if outcome == "publish":
+        assert result.status == "pr_opened"
+        assert result.pr_number == 42
+        assert result.changes == ["prepare.sh"]
+        branch = git.current_branch()
+        assert branch.startswith("repairs/build-baseline/")
+        assert git.commit_sha("HEAD^") == base
+        push.assert_called_once_with(branch)
+        before_publish.assert_called_once_with()
+        worker.gh.open_pr.assert_called_once()
+        row = worker.state.open_prs("alice/repo")[0]
+        assert row["branch"] == branch
+        worker.cfg.auto_merge_tiers.append(row["tier"])
+        assert not worker.may_auto_merge("alice", "repo", 42, row["tier"])[0]
+        repair_pr = {"headRefName": branch, "number": 42}
+        worker.gh.pr_list.return_value = [repair_pr]
+        assert worker.overlapping_pr("alice", "repo", PrGroup("A", [], set())) == repair_pr
+        worker.gh.pr_view.return_value = {
+            "state": "OPEN",
+            "mergeStateStatus": "BEHIND",
+            "headRefOid": git.commit_sha(),
+        }
+        worker.gh.pr_checks_for_commit.return_value = [{"bucket": "fail"}]
+        assert "awaiting human review" in worker.monitor_pr(row)
+        worker.gh.pr_review_threads.assert_not_called()
+        assert len(session.prompts) == 2
+    else:
+        push.assert_not_called()
+        before_publish.assert_not_called()
+        worker.gh.open_pr.assert_not_called()
+        assert result.status == ("skipped" if outcome in ("dry_run", "already_open") else "failed")
+    if outcome in ("publish", "dry_run", "repair_fails"):
+        command = _recipe_command("touch artifact", verify)
+        assert session.commands.count(command) == (2 if outcome == "repair_fails" else 3)
+    else:
+        assert len(session.prompts) == 1
 
 
 def test_pipeline_uses_the_qualified_recipe(project):

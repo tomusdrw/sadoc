@@ -528,6 +528,14 @@ used across runs. During dependency editing, verification deliberately uses the
 recipe established on the default branch; it must not rediscover a weaker recipe
 from the edited branch just because its tree changed.
 
+When discovery reports `baseline_failed` with a complete local recipe, Sadoc
+replays it on the default branch before asking the model for a minimal project
+fix. Sadoc replays the same setup, build, and test commands on the clean repair
+commit. A passing repair gets a separate pull request for human review and
+blocks new dependency updates until it is resolved. Sadoc keeps the failed
+default-branch recipe out of the verified recipe cache. If reproduction or
+repair verification fails, the operator receives a failure alert.
+
 Explicit `verify` overrides bypass discovery but still run in the sandbox.
 Owner-qualified config keys win over legacy short-name keys. Automatic discovery
 and its diagnostics remain local; a recipe's CI-only coverage is not a claim that
