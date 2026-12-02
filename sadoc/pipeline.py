@@ -1628,6 +1628,8 @@ class Worker:
             result.detail = "dry run - would open a baseline build repair PR"
             return result
 
+        if before_publish is not None:
+            before_publish()
         try:
             git.push(branch)
         except GitError as exc:
@@ -1645,8 +1647,6 @@ class Worker:
             git.create_branch(replacement)
             git.push(replacement)
             branch = replacement
-        if before_publish is not None:
-            before_publish()
         if self._job_progress is not None:
             self._job_progress.pr_submitted = True
         pr = self.gh.open_pr(
@@ -1763,7 +1763,9 @@ class Worker:
                     else self.ensure_build_setup(owner, repo, default_branch, git)
                 )
                 if setup["status"] != "ok":
-                    discovery_stage = "build discovery"
+                    discovery_stage = (
+                        "toolchain build discovery" if is_toolchain else "build discovery"
+                    )
                     detail = setup["notes"] or setup["status"]
                     if setup.get("prerequisites"):
                         detail += f" (needs: {setup['prerequisites']})"
@@ -1771,7 +1773,6 @@ class Worker:
                         try:
                             baseline = setup
                             if is_toolchain:
-                                discovery_stage = "toolchain build discovery"
                                 git.clean(include_ignored=True, ref=base_commit)
                                 baseline = self.ensure_build_setup(owner, repo, default_branch, git)
                                 if baseline["status"] == "ok":
