@@ -5,6 +5,7 @@ ARG GH_VERSION=2.106.0
 LABEL org.opencontainers.image.source="https://github.com/tomusdrw/sadoc"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash bubblewrap ca-certificates curl git openssl python3 python3-venv xz-utils libnss3 libnspr4 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 xvfb xauth fonts-liberation ripgrep tzdata \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
     && arch=$(dpkg --print-architecture) \
     && case "$arch" in \
         amd64) digest=d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346 ;; \

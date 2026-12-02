@@ -32,11 +32,13 @@ with TemporaryDirectory(dir=HOME) as temp:
         with session:
             result = session.bash(
                 f'test "$SADOC_SANDBOX" = 1 && test ! -e {marker} && '
-                'test -z "${GH_TOKEN:-}${CUSTOM_SECRET:-}" && touch verified',
+                'test -z "${GH_TOKEN:-}${CUSTOM_SECRET:-}" && '
+                'printf "#include <stdlib.h>\\nint main(void) { return EXIT_SUCCESS; }\\n" '
+                "| cc -x c -o /tmp/native-smoke - && /tmp/native-smoke && touch verified",
                 timeout=30,
             )
             if result.get("data", {}).get("exitCode") != 0 or not (workspace / "verified").exists():
                 raise SystemExit(f"pi RPC sandbox check failed: {result}")
     except PiError as exc:
         raise SystemExit(f"pi RPC startup failed: {exc}\n{session.stderr_tail()}") from exc
-print("Sadoc's pi session ran a sandboxed command and kept private state hidden.")
+print("Sadoc's pi session linked and ran a native executable and kept private state hidden.")
