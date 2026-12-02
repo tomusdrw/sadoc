@@ -301,7 +301,7 @@ class State:
         )
 
     # --------------------------------------------------------------- prs
-    def record_pr(self, repo: str, number: int, **fields) -> None:
+    def record_pr(self, repo: str, number: int, *, details: dict | None = None, **fields) -> None:
         now = time.time()
         fields.setdefault("created_at", now)
         fields.setdefault("updated_at", now)
@@ -314,6 +314,8 @@ class State:
                 f"ON CONFLICT(repo,number) DO UPDATE SET {updates}",
                 [repo, number] + list(fields.values()),
             )
+            if details is not None:
+                self._write_pr_details(c, repo, number, **details)
 
     def open_prs(self, repo: str | None = None) -> list[sqlite3.Row]:
         if repo:
@@ -413,16 +415,20 @@ class State:
     # ------------------------------------------------------- pr details
     def record_pr_details(self, repo: str, number: int, **fields) -> None:
         """Store everything about a PR that must NOT appear in the PR itself."""
+        with self.tx() as c:
+            self._write_pr_details(c, repo, number, **fields)
+
+    @staticmethod
+    def _write_pr_details(c: sqlite3.Connection, repo: str, number: int, **fields) -> None:
         fields["created_at"] = time.time()
         cols = ["repo", "number"] + list(fields)
         placeholders = ",".join("?" for _ in cols)
         updates = ",".join(f"{c}=excluded.{c}" for c in cols[2:])
-        with self.tx() as c:
-            c.execute(
-                f"INSERT INTO pr_details ({','.join(cols)}) VALUES ({placeholders}) "
-                f"ON CONFLICT(repo,number) DO UPDATE SET {updates}",
-                [repo, number] + [fields[k] for k in fields],
-            )
+        c.execute(
+            f"INSERT INTO pr_details ({','.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT(repo,number) DO UPDATE SET {updates}",
+            [repo, number] + [fields[k] for k in fields],
+        )
 
     def pr_details(self, repo: str, number: int) -> sqlite3.Row | None:
         return self.conn.execute(

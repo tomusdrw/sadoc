@@ -1630,7 +1630,23 @@ class Worker:
 
         if before_publish is not None:
             before_publish()
-        git.push(branch)
+        try:
+            git.push(branch)
+        except GitError as exc:
+            duplicate = self.open_pr_for_branch(owner, repo, branch)
+            if duplicate:
+                result.status = "skipped"
+                result.detail = f"PR #{duplicate['number']} is already open for this repair"
+                return result
+            if "! [rejected]" not in str(exc):
+                raise
+            replacement = self._next_free_branch(git, branch)
+            if replacement is None:
+                raise
+            self._safe_log(f"branch {branch} exists on the remote; pushing {replacement}", repo=key)
+            git.create_branch(replacement)
+            git.push(replacement)
+            branch = replacement
         if self._job_progress is not None:
             self._job_progress.pr_submitted = True
         pr = self.gh.open_pr(
@@ -1657,13 +1673,11 @@ class Worker:
                 url=result.pr_url,
                 branch=branch,
                 state="open",
-            )
-            self.state.record_pr_details(
-                key,
-                result.pr_number,
-                tier=BASELINE_REPAIR,
-                branch=branch,
-                verify_output=(failure + "\n\n" + output)[-20000:],
+                details={
+                    "tier": BASELINE_REPAIR,
+                    "branch": branch,
+                    "verify_output": (failure + "\n\n" + output)[-20000:],
+                },
             )
             self.notify(
                 alerts.baseline_repair_opened(key, result.pr_number, result.pr_url, self.persona)
@@ -1749,6 +1763,9 @@ class Worker:
                     else self.ensure_build_setup(owner, repo, default_branch, git)
                 )
                 if setup["status"] != "ok":
+                    discovery_stage = (
+                        "toolchain build discovery" if is_toolchain else "build discovery"
+                    )
                     detail = setup["notes"] or setup["status"]
                     if setup.get("prerequisites"):
                         detail += f" (needs: {setup['prerequisites']})"
@@ -1758,6 +1775,16 @@ class Worker:
                             if is_toolchain:
                                 git.clean(include_ignored=True, ref=base_commit)
                                 baseline = self.ensure_build_setup(owner, repo, default_branch, git)
+                                if baseline["status"] == "ok":
+                                    detail += "\nThe unchanged default branch passed discovery."
+                                elif baseline["status"] != "baseline_failed":
+                                    baseline_detail = baseline["notes"] or baseline.get(
+                                        "prerequisites"
+                                    )
+                                    detail += f"\nDefault branch discovery ({baseline['status']}): {baseline_detail or 'no details'}"
+                                else:
+                                    discovery_stage = "build discovery"
+                                    detail = baseline["notes"] or baseline["status"]
                             if baseline["status"] == "baseline_failed":
                                 repair = self._repair_baseline(
                                     owner,
@@ -1776,12 +1803,12 @@ class Worker:
                         except (PiError, GitError) as exc:
                             detail += f"\nBaseline repair: {exc}"
                     result.status = "failed"
-                    result.detail = f"build discovery ({setup['status']}): {detail}"
+                    result.detail = f"{discovery_stage} ({setup['status']}): {detail}"
                     self._safe_log(result.detail, repo=result.repo, level="error")
                     self.state.end_attempt(attempt_id, "failed", result.detail)
                     self.notify(
                         alerts.failure(
-                            result.repo, "build discovery", result.detail, persona=self.persona
+                            result.repo, discovery_stage, result.detail, persona=self.persona
                         )
                     )
                     return result

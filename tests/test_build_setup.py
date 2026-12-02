@@ -6,13 +6,13 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import nullcontext
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 from sadoc.config import Config
 from sadoc.detect import Update
-from sadoc.gitops import Git
+from sadoc.gitops import Git, GitError
 from sadoc.pipeline import PrGroup, Worker, _recipe_command
 from sadoc.piworker import PiError, TurnResult
 from sadoc.state import State
@@ -768,7 +768,17 @@ def test_pipeline_stops_before_bump_on_failed_setup(project):
 
 @pytest.mark.parametrize(
     "outcome",
-    ["publish", "dry_run", "already_open", "baseline_passes", "repair_fails", "no_recipe"],
+    [
+        "publish",
+        "branch_collision",
+        "concurrent_pr",
+        "budget_exhausted",
+        "dry_run",
+        "already_open",
+        "baseline_passes",
+        "repair_fails",
+        "no_recipe",
+    ],
 )
 def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, outcome):
     worker, git, session = project
@@ -787,7 +797,17 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
     worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
     push = Mock()
     monkeypatch.setattr(git, "push", push)
+    if outcome == "branch_collision":
+        push.side_effect = [GitError("! [rejected] (non-fast-forward)"), None]
+        monkeypatch.setattr(git, "has_remote_branch", lambda branch: False)
     before_publish = Mock()
+    if outcome == "budget_exhausted":
+        before_publish.side_effect = RuntimeError("daily pull request budget exhausted")
+    if outcome == "concurrent_pr":
+        branch = f"repairs/build-baseline/{base[:12]}"
+        worker.gh.pr_list.side_effect = [[], [], [{"headRefName": branch, "number": 123}]]
+        push.side_effect = GitError("! [rejected] (non-fast-forward)")
+        monkeypatch.setattr(git, "has_remote_branch", Mock())
 
     def prompt(self, text, **kwargs):
         self.prompts.append(text)
@@ -814,18 +834,36 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
     )
     assert worker.verify_command("alice/repo") is None
     assert not (git.path / "artifact").exists()
-    if outcome == "publish":
+    if outcome in ("budget_exhausted", "concurrent_pr"):
+        before_publish.assert_called_once_with()
+        worker.gh.open_pr.assert_not_called()
+        if outcome == "budget_exhausted":
+            push.assert_not_called()
+            assert result.status == "failed"
+            assert "budget exhausted" in result.detail
+        else:
+            push.assert_called_once_with(branch)
+            git.has_remote_branch.assert_not_called()
+            assert result.status == "skipped"
+            assert "PR #123" in result.detail
+        return
+    if outcome in ("publish", "branch_collision"):
         assert result.status == "pr_opened"
         assert result.pr_number == 42
         assert result.changes == ["prepare.sh"]
         branch = git.current_branch()
         assert branch.startswith("repairs/build-baseline/")
         assert git.commit_sha("HEAD^") == base
-        push.assert_called_once_with(branch)
+        if outcome == "branch_collision":
+            assert branch.endswith("-2")
+            assert push.call_args_list == [call(branch.removesuffix("-2")), call(branch)]
+        else:
+            push.assert_called_once_with(branch)
         before_publish.assert_called_once_with()
         worker.gh.open_pr.assert_called_once()
         row = worker.state.open_prs("alice/repo")[0]
         assert row["branch"] == branch
+        assert worker.state.pr_details("alice/repo", 42)["branch"] == branch
         worker.cfg.auto_merge_tiers.append(row["tier"])
         assert not worker.may_auto_merge("alice", "repo", 42, row["tier"])[0]
         repair_pr = {"headRefName": branch, "number": 42}
@@ -845,11 +883,61 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
         before_publish.assert_not_called()
         worker.gh.open_pr.assert_not_called()
         assert result.status == ("skipped" if outcome in ("dry_run", "already_open") else "failed")
-    if outcome in ("publish", "dry_run", "repair_fails"):
+    if outcome in ("publish", "branch_collision", "dry_run", "repair_fails"):
         command = _recipe_command("touch artifact", verify)
         assert session.commands.count(command) == (2 if outcome == "repair_fails" else 3)
     else:
         assert len(session.prompts) == 1
+
+
+def test_pr_details_failure_rolls_back_pr_record(project):
+    worker, _, _ = project
+    state = worker.state
+    state.conn.execute(
+        "CREATE TRIGGER reject_details BEFORE INSERT ON pr_details "
+        "BEGIN SELECT RAISE(ABORT, 'details rejected'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="details rejected"):
+        state.record_pr("alice/repo", 42, state="open", details={"verify_output": "passed"})
+    assert not state.open_prs("alice/repo")
+
+
+@pytest.mark.parametrize(
+    ("toolchain_status", "base_status", "expected"),
+    [
+        ("baseline_failed", "ok", "unchanged default branch passed discovery"),
+        ("baseline_failed", "blocked", "Default branch discovery (blocked): missing runtime"),
+        ("agent_failed", None, "toolchain build discovery (agent_failed)"),
+    ],
+)
+def test_toolchain_discovery_failure_reports_stage_and_base(
+    project, monkeypatch, toolchain_status, base_status, expected
+):
+    worker, git, _ = project
+    base = git.commit_sha()
+    update = Mock(action="toolchain", bump_kind="minor", toolchain_plan=None)
+    group = PrGroup("A", [update])
+
+    def prepare(git, updates, session_factory):
+        (git.path / "README.md").write_text("Toolchain edit")
+        git.commit("Toolchain edit")
+
+    def discover(owner, repo, branch, git, plans=()):
+        if plans:
+            assert git.commit_sha() != base
+            return {"status": toolchain_status, "notes": "new compiler failed"}
+        assert base_status is not None
+        assert git.commit_sha() == base
+        return {"status": base_status, "notes": "" if base_status == "ok" else "missing runtime"}
+
+    monkeypatch.setattr(worker, "_prepare_toolchains", prepare)
+    monkeypatch.setattr(worker, "ensure_build_setup", discover)
+    result = worker.process_repo("alice", "repo", "A", [], group=group, dry_run=True)
+    assert result.status == "failed"
+    assert result.detail.startswith("toolchain build discovery")
+    assert "new compiler failed" in result.detail
+    assert expected in result.detail
+    worker.gh.open_pr.assert_not_called()
 
 
 def test_pipeline_uses_the_qualified_recipe(project):
