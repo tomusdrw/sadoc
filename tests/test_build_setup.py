@@ -34,10 +34,11 @@ def project(tmp_path, monkeypatch):
     root.mkdir()
     git = Git(root)
     git._run("init", "-b", "main")
+    git._run("config", "--local", "user.name", "Test")
+    git._run("config", "--local", "user.email", "test@example.com")
     (root / ".gitignore").write_text("artifact\n")
     (root / "README.md").write_text("A project with unconventional build steps.\n")
-    git.stage_all()
-    git._run("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial")
+    git.commit("initial")
     state = State(tmp_path / "state.db")
     worker = Worker(Config(disable_dependabot=False), Mock(), state)
     worker.gh.default_branch.return_value = "main"
