@@ -261,6 +261,68 @@ def test_alert_body_has_no_internal_detail():
     assert alert.dedupe_key
 
 
+def test_email_subjects_distinguish_informative_from_attention_required():
+    from sadoc import email_template as et
+
+    informative = [
+        alerts.pr_opened("o/r", 1, "http://x", "A", 1, ["a: 1 -> 2"]),
+        alerts.auto_merged("o/r", 1, "http://x", "A"),
+        alerts.merged_by_human("o/r", 1, "http://x", "A"),
+        alerts.review_received("o/r", 1, "http://x", "alice", "thanks", addressed=True),
+        alerts.unsupported_ecosystem("o/r", ["Gradle"], ["build.gradle"]),
+        alerts.nightly_summary(["o/r"], 1, 1, []),
+    ]
+    for alert in informative:
+        assert alert.attention is False, alert.subject
+        assert "[Attention]" not in alert.subject
+        assert alert.headers["X-Sadoc-Attention"] == "false"
+
+    attention = [
+        alerts.pr_opened(
+            "o/r",
+            1,
+            "http://x",
+            "A",
+            1,
+            ["a: 1 -> 2"],
+            operator_notes=["Playwright tests could not run locally due to misconfiguration."],
+        ),
+        alerts.pr_opened("o/r", 2, "http://x", "B", 1, ["a: 1 -> 2"]),
+        alerts.pr_opened("o/r", 3, "http://x", "C", 1, ["a: 1 -> 2"]),
+        alerts.pr_opened("o/r", 4, "http://x", "A", 1, ["node: 20 -> 22"], is_toolchain=True),
+        alerts.ci_failed("o/r", 1, "http://x", "A", "tests failed"),
+        alerts.review_received("o/r", 1, "http://x", "alice", "please split", addressed=False),
+        alerts.ready_to_merge("o/r", 1, "http://x", "B"),
+        alerts.reminder_review("o/r", 1, "http://x", "B", 24),
+        alerts.reminder_merge("o/r", 1, "http://x", "B", 48),
+        alerts.blocked("o/r", "cannot resolve conflict"),
+        alerts.failure("o/r", "local verification", "boom"),
+        alerts.branch_fixed("o/r", "http://x", "build", "fixed lint"),
+        alerts.release_due("o/r", "1.2.0", "1.1.0", ["pypi"], "ready"),
+        alerts.nightly_summary(["o/r"], 1, 0, ["o/r"]),
+    ]
+    for alert in attention:
+        assert alert.attention is True, alert.subject
+        assert alert.subject.startswith("[Sadoc] [Attention] "), alert.subject
+        assert alert.headers["X-Sadoc-Attention"] == "true"
+
+    # Extra notes are clearly highlighted in both subject and body, and visually styled.
+    extra_alert = attention[0]
+    assert "(extra notes)" in extra_alert.subject
+    assert "Extra notes (kept out of the PR)" in extra_alert.text
+    assert "could not run locally" in extra_alert.text
+    assert et.WARN in extra_alert.html
+    assert et.ACCENT in informative[0].html
+    assert et.DANGER in attention[2].html
+
+    # Attention tag can be customized via [persona].
+    from sadoc import persona as persona_mod
+
+    custom = persona_mod.load({"subject_prefix": "[Deps]", "attention_tag": "[Action]"})
+    assert custom.subject("routine", attention=False) == "[Deps] routine"
+    assert custom.subject("needs look", attention=True) == "[Deps] [Action] needs look"
+
+
 def test_notify_accepts_a_logger_with_the_standard_signature():
     """The worker calls log(message, repo=..., level=..., data=...)."""
     from sadoc.pipeline import Worker

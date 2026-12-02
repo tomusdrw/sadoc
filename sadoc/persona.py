@@ -34,6 +34,7 @@ class Persona:
     name: str = "Sadoc"
     tagline: str = "reading the signs, and the stars"
     subject_prefix: str = "[Sadoc]"
+    attention_tag: str = "[Attention]"
     # Pull request descriptions get a closing line with no name in it.
     pr_flourish: bool = True
     pr_flourishes: list[str] = field(
@@ -48,7 +49,9 @@ class Persona:
     # GitHub comments get a sign-off.
     comment_signoff: str = "\n\n— Sadoc"
 
-    def subject(self, text: str) -> str:
+    def subject(self, text: str, *, attention: bool = False) -> str:
+        if attention and self.attention_tag:
+            return f"{self.subject_prefix} {self.attention_tag} {text}"
         return f"{self.subject_prefix} {text}"
 
     def signature(self) -> str:
@@ -73,7 +76,7 @@ def load(config: dict | None) -> Persona:
     if not config:
         return Persona()
     persona = Persona()
-    for field_name in ("name", "tagline", "subject_prefix", "comment_signoff"):
+    for field_name in ("name", "tagline", "subject_prefix", "attention_tag", "comment_signoff"):
         if config.get(field_name):
             setattr(persona, field_name, config[field_name])
     if "pr_flourish" in config:

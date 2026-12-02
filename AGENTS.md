@@ -53,7 +53,10 @@ docs/design.md     why things are the way they are
 
 4. **Keep pull requests free of internal detail.** Any text that will be
    published goes through `sanitize.scrub_text`, and `sanitize.contains_leak`
-   is checked before it is used. `tests/test_sanitize.py` guards this.
+   is checked before it is used. PR-prose internal/local-testing caveats are
+   separated via `sanitize.split_internal_details` and routed to operator emails
+   (kept separate from `LEAK_MARKERS` so `scan_diff` never flags repo code).
+   `tests/test_sanitize.py` guards this.
 
 5. **A manifest states a constraint; a lockfile states what is installed.**
    They are different things, and confusing them causes the tool to rewrite

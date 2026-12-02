@@ -1053,22 +1053,29 @@ class Worker:
             lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} |")
         lines.append("")
         if note:
-            lines += [note.strip(), ""]
+            clean_note, _ = sanitize.split_internal_details(note.strip())
+            if clean_note:
+                lines += [clean_note, ""]
         if impact is not None:
-            original = impact.strip()
-            public_impact = sanitize.scrub_text(original)
-            if (
-                not public_impact
-                or public_impact.upper() == "NONE"
-                or sanitize.contains_leak(original)
-                or sanitize.contains_leak(public_impact)
-            ):
-                public_impact = (
-                    "The changelog-based impact assessment is unavailable. "
-                    "Review the upstream migration guidance and affected code before merging; "
-                    "passing checks alone do not establish compatibility."
+            public_summary, public_details, _, _ = _prepare_impact(impact)
+            lines += ["## Major-version impact (before changes)", ""]
+            if public_summary:
+                lines += [public_summary, ""]
+            if public_details:
+                label = (
+                    "Package-by-package impact details"
+                    if public_summary
+                    else "Detailed impact assessment"
                 )
-            lines += ["## Major-version impact (before changes)", "", public_impact, ""]
+                lines += [
+                    "<details>",
+                    f"<summary>{label}</summary>",
+                    "",
+                    _balance_details_tags(public_details),
+                    "",
+                    "</details>",
+                    "",
+                ]
         if tier == TIER_B:
             lines += [
                 "> These updates include major version changes and may require code adjustments.",
@@ -1099,7 +1106,9 @@ class Worker:
         body = "\n".join(f"- {u.name}: {u.current or '(unpinned)'} -> {u.latest}" for u in updates)
         message = f"{head}\n\n{body}"
         if note:
-            message += f"\n\n{sanitize.scrub_text(note)}"
+            clean_note, _ = sanitize.split_internal_details(sanitize.scrub_text(note))
+            if clean_note:
+                message += f"\n\n{clean_note}"
         return message
 
     def branch_name(self, repo: str, tier: str, group: PrGroup | None) -> str:
@@ -1381,16 +1390,18 @@ class Worker:
         """Turn the agent's internal report into a short, human-facing note.
 
         The report is structured (`KEY: value` lines). Only the parts that make
-        sense to a reviewer are kept, and any mention of the tooling is removed.
+        sense to a reviewer are kept, and any mention of the tooling or internal
+        local-testing limitations is removed.
         """
         if not report:
             return ""
         fields = _parse_report(report)
-        note = fields.get("NOTES", "")
-        skipped = fields.get("SKIPPED", "")
-        if skipped and skipped.lower() not in ("none", "n/a", "-"):
+        note = _report_value(fields.get("NOTES", ""))
+        skipped = _report_value(fields.get("SKIPPED", ""))
+        if skipped and not sanitize.contains_internal_detail(skipped):
             extra = f"Skipped: {skipped}."
             note = f"{note} {extra}".strip()
+        note, _ = sanitize.split_internal_details(note)
         original = note
         note = sanitize.scrub_text(note)
         # If the note had to be changed to remove a marker, the prose is now
@@ -1619,8 +1630,10 @@ class Worker:
                         )
                     )
                     return result
+                operator_notes: list[str] = []
                 if setup.get("ci_only"):
                     self._safe_log(f"Checks requiring CI: {setup['ci_only']}", repo=result.repo)
+                    operator_notes.append(f"Not tested locally (CI only): {setup['ci_only']}")
                 if not is_toolchain:
                     git.create_branch(branch)
                 result.changes = []
@@ -1713,6 +1726,7 @@ class Worker:
                         self.state.log(f"bump done: {bump_text[:400]}", repo=f"{owner}/{repo}")
                         result.changes = git.changed_files()
                     work_notes = bump_text
+                    migration_reports: list[str] = []
                     if not result.changes:
                         result.status = "skipped"
                         result.detail = "model made no changes"
@@ -1812,6 +1826,7 @@ class Worker:
                             if recovering and not ok:
                                 raise
                             continue
+                        migration_reports.append(mig.text)
                         work_notes += "\n\nMigration:\n" + mig.text
                         self.state.log(f"migrate done: {mig.text[:400]}", repo=f"{owner}/{repo}")
                         ok, output = self.run_verify(git, result.repo, session, updates)
@@ -1876,6 +1891,27 @@ class Worker:
                         return result
 
                     # --- reviewer-facing note ---------------------------------
+                    bump_fields = _parse_report(bump_text)
+                    bump_skipped = _report_value(bump_fields.get("SKIPPED", ""))
+                    if bump_skipped:
+                        operator_notes.append(f"Skipped during update: {bump_skipped}")
+                    bump_note_field = _report_value(bump_fields.get("NOTES", ""))
+                    if bump_note_field:
+                        _, bump_internal = sanitize.split_internal_details(bump_note_field)
+                        operator_notes.extend(bump_internal)
+                    elif not bump_fields:
+                        _, bump_internal = sanitize.split_internal_details(bump_text)
+                        operator_notes.extend(bump_internal)
+                    for mig_report in migration_reports:
+                        mig_fields = _parse_report(mig_report)
+                        mig_note_field = _report_value(mig_fields.get("NOTES", ""))
+                        if mig_note_field:
+                            _, mig_internal = sanitize.split_internal_details(mig_note_field)
+                            operator_notes.extend(mig_internal)
+                        elif not mig_fields:
+                            _, mig_internal = sanitize.split_internal_details(mig_report)
+                            operator_notes.extend(mig_internal)
+
                     public_note = self._public_note(bump_text)
                     try:
                         note_prompt = load_prompt(
@@ -1895,11 +1931,19 @@ class Worker:
                                 "dropping the note: it mentions the tooling", repo=f"{owner}/{repo}"
                             )
                             candidate = ""
+                        if candidate:
+                            candidate, note_internal = sanitize.split_internal_details(candidate)
+                            operator_notes.extend(note_internal)
                         if len(candidate) > 20:
                             public_note = candidate
                     except Exception as exc:  # noqa: BLE001
                         self.log(f"note generation failed: {exc}", repo=f"{owner}/{repo}")
                         public_note = public_note or ""
+
+                    if impact is not None:
+                        _, _, impact_operator_notes, _ = _prepare_impact(impact)
+                        operator_notes.extend(impact_operator_notes)
+                    operator_notes = _dedupe_notes(operator_notes)
 
                     # --- commit + push --------------------------------------
                     message = self.commit_message(tier, updates, public_note)
@@ -2006,6 +2050,7 @@ class Worker:
                     self.state.log(f"opened PR {url} (ref {ref_id})", repo=f"{owner}/{repo}")
                     self.state.end_attempt(attempt_id, "pr_opened", url)
 
+                    email_note = public_note or _report_value(bump_fields.get("NOTES", ""))
                     self.notify(
                         alerts.pr_opened(
                             f"{owner}/{repo}",
@@ -2017,8 +2062,10 @@ class Worker:
                                 f"{u.name}: {u.current or '(unpinned)'} -> {u.latest}"
                                 for u in updates
                             ],
-                            bump_text[:800],
+                            email_note[:800],
                             persona=self.persona,
+                            operator_notes=operator_notes,
+                            is_toolchain=is_toolchain,
                         )
                     )
 
@@ -3220,3 +3267,252 @@ def _make_ref_id() -> str:
     import secrets
 
     return secrets.token_hex(4)
+
+
+_UNAVAILABLE_IMPACT_NOTICE = (
+    "The changelog-based impact assessment is unavailable. "
+    "Review the upstream migration guidance and affected code before merging; "
+    "passing checks alone do not establish compatibility."
+)
+_INLINE_IMPACT_MAX_LINES = 8
+_INLINE_IMPACT_MAX_CHARS = 700
+_IMPACT_HEADING = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_IMPACT_BOLD_HEADING = re.compile(
+    r"^(?:\*\*(.+?)\*\*|([A-Za-z][A-Za-z\s-]{2,30})):\s*$|^\*\*(.+?)\*\*\s*$"
+)
+_DETAILS_TAG = re.compile(r"</?details\b[^>]*>", re.IGNORECASE)
+_IMPACT_SECTION_MAP = {
+    "summary": "summary",
+    "critical impact": "summary",
+    "key takeaways": "summary",
+    "highlights": "summary",
+    "details": "details",
+    "package details": "details",
+    "per-package details": "details",
+    "package-by-package details": "details",
+    "detailed impact": "details",
+    "detailed breakdown": "details",
+    "operator notes": "operator",
+    "internal notes": "operator",
+    "local verification notes": "operator",
+}
+
+
+def _balance_details_tags(text: str) -> str:
+    """Escape stray <details>/</details> tags that would break outer folding."""
+    depth = 0
+    out: list[str] = []
+    pos = 0
+    for match in _DETAILS_TAG.finditer(text):
+        out.append(text[pos : match.start()])
+        tag = match.group(0)
+        if tag.lower().startswith("</"):
+            if depth > 0:
+                depth -= 1
+                out.append(tag)
+            else:
+                out.append(tag.replace("<", "&lt;").replace(">", "&gt;"))
+        else:
+            depth += 1
+            out.append(tag)
+        pos = match.end()
+    out.append(text[pos:])
+    if depth > 0:
+        out.append("\n" + "</details>\n" * depth)
+    return "".join(out).rstrip()
+
+
+def _dedupe_notes(items: Sequence[str]) -> list[str]:
+    """Deduplicate operator notes while preserving order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        cleaned = re.sub(r"\s+", " ", item).strip()
+        if not cleaned or cleaned.lower() in ("none", "n/a", "-"):
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _clean_markdown_section(lines: list[str]) -> str:
+    """Trim redundant H1 titles and dangling horizontal rules from a section."""
+    cleaned = list(lines)
+    while cleaned and not cleaned[0].strip():
+        cleaned.pop(0)
+    if cleaned and re.match(r"^#\s+\S", cleaned[0].strip()):
+        cleaned.pop(0)
+    while cleaned and cleaned[0].strip() in ("", "---", "***"):
+        cleaned.pop(0)
+    while cleaned and cleaned[-1].strip() in ("", "---", "***"):
+        cleaned.pop()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).strip()
+
+
+def _split_impact_sections(text: str) -> tuple[str, str, str]:
+    """Split an impact assessment into `(summary, details, operator_notes)`."""
+    buckets: dict[str, list[str]] = {
+        "preamble": [],
+        "summary": [],
+        "details": [],
+        "operator": [],
+    }
+    current = "preamble"
+    seen_top_level_heading = False
+    fence = ""
+    for line in text.replace("\r\n", "\n").split("\n"):
+        stripped = line.strip()
+        if fence:
+            buckets[current].append(line)
+            if stripped == fence:
+                fence = ""
+            continue
+        if stripped.startswith("```"):
+            m = re.match(r"^(`{3,})", stripped)
+            if m:
+                fence = m.group(1)
+            buckets[current].append(line)
+            continue
+        heading = _IMPACT_HEADING.match(stripped)
+        if heading:
+            level = len(heading.group(1))
+            key = re.sub(r"[^a-z0-9\s-]+", "", heading.group(2).lower()).strip()
+            target = _IMPACT_SECTION_MAP.get(key)
+            if target is not None and (
+                level <= 2 or not seen_top_level_heading or target == "operator"
+            ):
+                if level <= 2:
+                    seen_top_level_heading = True
+                current = target
+                continue
+        else:
+            bold = _IMPACT_BOLD_HEADING.match(stripped)
+            if bold:
+                raw_label = next(group for group in bold.groups() if group)
+                key = re.sub(r"[^a-z0-9\s-]+", "", raw_label.lower()).strip()
+                target = _IMPACT_SECTION_MAP.get(key)
+                if target == "operator" or (target is not None and not seen_top_level_heading):
+                    current = target
+                    continue
+        buckets[current].append(line)
+
+    preamble = _clean_markdown_section(buckets["preamble"])
+    summary = _clean_markdown_section(buckets["summary"])
+    details = _clean_markdown_section(buckets["details"])
+    operator = _clean_markdown_section(buckets["operator"])
+
+    if summary:
+        combined_details = "\n\n".join(part for part in (preamble, details) if part)
+        return summary, combined_details, operator
+    if details:
+        return preamble, details, operator
+    return preamble, "", operator
+
+
+def _parse_operator_notes(raw: str) -> list[str]:
+    """Turn a Markdown operator-notes section into individual bullet strings."""
+    if not raw or raw.strip().lower() in ("none", "n/a", "-"):
+        return []
+    notes: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        item = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", stripped).strip()
+        if item and item.lower() not in ("none", "n/a", "-"):
+            notes.append(item)
+    return notes
+
+
+def _split_lead_and_details(text: str) -> tuple[str, str]:
+    """Keep a short intro paragraph visible and fold subheading sections."""
+    lines = text.splitlines()
+    fence = ""
+    first_heading: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if fence:
+            if stripped == fence:
+                fence = ""
+            continue
+        if stripped.startswith("```"):
+            m = re.match(r"^(`{3,})", stripped)
+            if m:
+                fence = m.group(1)
+            continue
+        if re.match(r"^#{2,3}\s+\S", stripped):
+            first_heading = idx
+            break
+    if first_heading is not None and first_heading > 0:
+        lead = "\n".join(lines[:first_heading]).strip()
+        rest = "\n".join(lines[first_heading:]).strip()
+        lead_lines = [line for line in lead.splitlines() if line.strip()]
+        if (
+            lead
+            and len(lead_lines) <= _INLINE_IMPACT_MAX_LINES
+            and len(lead) <= _INLINE_IMPACT_MAX_CHARS
+        ):
+            return lead, rest
+    return "", text
+
+
+def _prepare_impact(impact: str) -> tuple[str, str, list[str], bool]:
+    """Prepare public summary, foldable details, and email-only operator notes."""
+    original = impact.strip()
+    if not original or original.upper() == "NONE":
+        return (
+            _UNAVAILABLE_IMPACT_NOTICE,
+            "",
+            [
+                "Major-version impact assessment was unavailable; review upstream migration "
+                "guides manually."
+            ],
+            True,
+        )
+
+    summary_raw, details_raw, operator_raw = _split_impact_sections(original)
+    operator_notes = _parse_operator_notes(operator_raw)
+
+    def _safe_public(part: str) -> tuple[str, bool]:
+        if not part or part.strip().upper() == "NONE":
+            return "", False
+        if sanitize.contains_leak(part):
+            return "", True
+        scrubbed = sanitize.scrub_text(part, preserve_formatting=True).strip()
+        if not scrubbed or sanitize.contains_leak(scrubbed):
+            return "", True
+        return scrubbed, False
+
+    public_summary, summary_leaked = _safe_public(summary_raw)
+    public_details, details_leaked = _safe_public(details_raw)
+
+    public_summary, summary_internal = sanitize.split_internal_details(public_summary)
+    public_details, details_internal = sanitize.split_internal_details(public_details)
+    operator_notes.extend(summary_internal)
+    operator_notes.extend(details_internal)
+
+    if summary_leaked or details_leaked:
+        operator_notes.append(
+            "Part of the major-version impact assessment was withheld from the PR because it "
+            "contained internal tooling references."
+        )
+
+    if not public_summary and not public_details:
+        if not operator_notes:
+            operator_notes.append(
+                "Major-version impact assessment was unavailable; review upstream migration "
+                "guides manually."
+            )
+        return _UNAVAILABLE_IMPACT_NOTICE, "", _dedupe_notes(operator_notes), True
+
+    if not public_details:
+        non_empty = [line for line in public_summary.splitlines() if line.strip()]
+        if (
+            len(non_empty) > _INLINE_IMPACT_MAX_LINES
+            or len(public_summary) > _INLINE_IMPACT_MAX_CHARS
+        ):
+            public_summary, public_details = _split_lead_and_details(public_summary)
+
+    return public_summary, public_details, _dedupe_notes(operator_notes), False

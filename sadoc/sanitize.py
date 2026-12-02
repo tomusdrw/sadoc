@@ -78,6 +78,119 @@ _COMPILED = [
 # Lines that are comments in the languages we touch.
 _COMMENT_PREFIXES = ("//", "#", "*", "/*", "--", "<!--")
 
+# Phrases in PR prose that expose Sadoc's local environment, local testing
+# limitations, offline/network restrictions, or misconfigurations. These are
+# kept out of public PR descriptions and routed to operator emails instead.
+# Deliberately separate from LEAK_MARKERS so scan_diff() never flags real code.
+INTERNAL_DETAIL_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\b(?:could\s+not|couldn't|cannot|can't|unable\s+to|not|never|failed\s+to)\s+"
+        r"(?:be\s+)?(?:tested|verified|validated|checked|run|executed|reproduced|regenerated)\s+"
+        r"(?:locally|here|in\s+this\s+environment)\b",
+        r"\b(?:untested|unverified)\s+locally\b",
+        r"\bno\s+local\s+(?:test(?:ing)?|verification|ci|runner|build)\s+"
+        r"(?:infrastructure|environment|setup|harness|support|suite)\b",
+        r"\blocal\s+(?:test(?:ing)?|verification|build|setup|environment|config(?:uration)?)\s+"
+        r"(?:is\s+|was\s+)?(?:failed|unavailable|misconfigured|incomplete|skipped|disabled|blocked|missing|lacks?)\b",
+        r"\b(?:local|host|runner|environment)\s+misconfigur(?:ation|ed)\b",
+        r"\b(?:due\s+to|because\s+of)\s+(?:a\s+|some\s+)?(?:local\s+)?misconfigur(?:ation|ed)\b",
+        r"\bnetwork\s+(?:access\s+)?(?:is\s+|was\s+)?disabled\b",
+        r"\b(?:unavailable|inaccessible|unverified|"
+        r"(?:cannot|could\s+not|couldn't)\s+be\s+(?:fetched|checked|verified|assessed))\s+"
+        r"(?:while\s+)?offline\b",
+        r"\b(?:in|running)\s+offline\s+mode\b",
+        r"\bwithout\s+access\s+to\s+(?:the\s+)?(?:github\s+actions|ci|runner|network|internet|upstream|environment)\b",
+        r"\bnot\s+installed\s+(?:locally|in\s+(?:this|the)\s+(?:local\s+)?(?:environment|sandbox|container|host|machine))\b",
+        r"\b(?:skipped|(?:could\s+not|cannot|unable\s+to)\s+regenerate)\b.*?\bnot\s+installed\b",
+        r"\bmissing\s+local\s+(?:tool|binary|cli|runtime|dependency|credentials?|config(?:uration)?)\b",
+        r"\bskipped\s+.*?\b(?:missing\s+locally|unavailable\s+locally|misconfigur(?:ed|ation))\b",
+        r"\b(?:could\s+not|cannot|can't|unable\s+to)\s+run\s+(?:in\s+(?:this|the)\s+)?local\s+environment\b",
+        r"\bcontainer\s+helper\b",
+    )
+]
+
+_EMPTY_GAP_HEADING = re.compile(
+    r"^(?:#{2,6}\s+|\*\*)?(?:validation\s+gaps|uncertainties|local\s+verification\s+gaps)(?:\*\*)?:?\s*$",
+    re.IGNORECASE,
+)
+_LIST_PREFIX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def contains_internal_detail(text: str) -> bool:
+    """Does the PR prose expose local environment or testing limitations?"""
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in INTERNAL_DETAIL_PATTERNS)
+
+
+def _strip_empty_gap_headings(lines: list[str]) -> list[str]:
+    """Drop Validation-gaps headings whose bullet items were all moved to email."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if _EMPTY_GAP_HEADING.match(lines[i].strip()):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            next_line = lines[j].strip() if j < len(lines) else ""
+            if not next_line or next_line.startswith(("#", "---", "***", "**")):
+                i = j
+                continue
+        out.append(lines[i])
+        i += 1
+    return out
+
+
+def split_internal_details(text: str) -> tuple[str, list[str]]:
+    """Separate internal/local-testing caveats from public PR prose.
+
+    Returns `(public_text, internal_notes)` where lines or sentences matching
+    `INTERNAL_DETAIL_PATTERNS` have been moved out of `public_text` and into
+    `internal_notes` for delivery in the operator email instead.
+    """
+    if not text:
+        return "", []
+    kept: list[str] = []
+    internal: list[str] = []
+    fence = ""
+    for line in text.replace("\r\n", "\n").split("\n"):
+        stripped = line.strip()
+        if fence:
+            kept.append(line)
+            if stripped == fence:
+                fence = ""
+            continue
+        if stripped.startswith("```"):
+            m = re.match(r"^(`{3,})", stripped)
+            if m:
+                fence = m.group(1)
+            kept.append(line)
+            continue
+        if not stripped or not contains_internal_detail(line):
+            kept.append(line)
+            continue
+        if _LIST_PREFIX.match(line):
+            internal.append(_LIST_PREFIX.sub("", line).strip())
+            continue
+        sentences = _SENTENCE_SPLIT.split(stripped)
+        if len(sentences) > 1:
+            pub_parts = []
+            for sentence in sentences:
+                if contains_internal_detail(sentence):
+                    internal.append(sentence.strip())
+                else:
+                    pub_parts.append(sentence.strip())
+            if pub_parts:
+                kept.append(" ".join(pub_parts))
+        else:
+            internal.append(stripped)
+    if internal:
+        kept = _strip_empty_gap_headings(kept)
+    public = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return public, internal
+
 
 def scrub_text(text: str, filler: str = "", *, preserve_formatting: bool = False) -> str:
     """Remove tool/model mentions from prose.

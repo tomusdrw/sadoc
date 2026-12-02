@@ -244,12 +244,16 @@ The shell policy scans command text for runtime names, so a GitHub URL containin
 from GitHub's API keeps that restriction in effect and requires no credential.
 
 The PR includes a separate **Major-version impact (before changes)** section with
-source links, affected files/symbols, migration needs, and validation gaps. This is
-retained even when tests pass. Subsequent migration fixes are described separately
-in the work summary. Missing sources or incomplete coverage must be explicit;
-unusable or unsafe public findings produce an assessment-unavailable notice.
-Session errors, including an empty response, stop the attempt before editing. Raw findings remain in local
-PR details and logs. Network-disabled runs use local evidence and disclose gaps.
+a concise critical summary and, when detailed per-package notes are present, a
+folded `<details>` block containing source links, affected files/symbols, and
+migration notes. This is retained even when tests pass. Subsequent migration
+fixes are described separately in the work summary. Missing sources or
+unusable/unsafe public findings produce an explicit assessment-unavailable
+notice. Session errors, including an empty response, stop the attempt before
+editing. Raw findings remain in local PR details and logs. Internal environment
+or local-testing gaps (such as offline/network limits, CI-only checks, or local
+misconfigurations) are kept out of the public PR and sent to the repository
+owner in the notification email instead.
 
 When CI still fails, the failed step logs are fetched with `gh run view
 --log-failed` and handed to the model, which can see the real compiler output.
@@ -310,6 +314,12 @@ sandbox scrubs them from the model's environment.
 
 Every alert has a dedupe key, so a reminder is sent at most once a day per pull
 request rather than on every run.
+
+Emails that require human review, action, or carry extra internal notes kept out
+of the public PR are marked with `[Attention]` in the subject line (and an
+`X-Sadoc-Attention: true` header), while purely informative emails (routine
+auto-merging PRs, completed merges, handled reviews, clean nightly reports) use
+the plain `[Sadoc]` prefix.
 
 ---
 
