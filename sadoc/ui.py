@@ -1157,9 +1157,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self.request_version != "HTTP/1.1" and bind in _LOOPBACK_HOSTS
         if bind in ("0.0.0.0", "::"):
             host_ok = (
-                host in _LOOPBACK_HOSTS
-                or _is_ip_literal(host)
-                or self.server.trust_proxy_auth
+                host in _LOOPBACK_HOSTS or _is_ip_literal(host) or self.server.trust_proxy_auth
             )
         else:
             host_ok = host in _LOOPBACK_HOSTS or host == bind
