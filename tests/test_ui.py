@@ -30,6 +30,7 @@ from sadoc.ui import ActivityHub, UIServer
 def _clear_ui_env(monkeypatch):
     monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUSTED_PROXIES", raising=False)
+    monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
 
 
 def _get_json(url: str) -> tuple[int, dict]:
@@ -831,7 +832,8 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
             UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
 
-    # 3. Truthy SADOC_UI_TRUST_PROXY_AUTH allows non-loopback without token.
+    # 3. Truthy SADOC_UI_TRUST_PROXY_AUTH allows non-loopback without token,
+    # including reverse-proxied Tailscale/LAN Host headers while still enforcing Origin matching.
     monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "1")
     server = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
     server.start()
@@ -839,6 +841,29 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         status, payload = _get_json(f"http://127.0.0.1:{server.port}/api/overview")
         assert status == 200
         assert "worker" in payload or "counts" in payload or isinstance(payload, dict)
+
+        # Tailscale MagicDNS hostname Host header succeeds behind trusted proxy.
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        conn.request("GET", "/api/overview", headers={"Host": "nori-local.tailnet.ts.net:18000"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+        # Cross-origin request is still forbidden.
+        conn2 = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+        conn2.request(
+            "GET",
+            "/api/overview",
+            headers={
+                "Host": "nori-local.tailnet.ts.net:18000",
+                "Origin": "https://evil.example",
+            },
+        )
+        resp2 = conn2.getresponse()
+        resp2.read()
+        conn2.close()
+        assert resp2.status == 403
     finally:
         server.stop()
 

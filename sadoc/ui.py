@@ -1094,6 +1094,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         *,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        trust_proxy_auth: bool = False,
     ):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
@@ -1101,6 +1102,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.hub = hub
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
+        self.trust_proxy_auth = bool(trust_proxy_auth)
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
@@ -1154,7 +1156,11 @@ class _Handler(BaseHTTPRequestHandler):
         if not host:
             return self.request_version != "HTTP/1.1" and bind in _LOOPBACK_HOSTS
         if bind in ("0.0.0.0", "::"):
-            host_ok = host in _LOOPBACK_HOSTS or _is_ip_literal(host)
+            host_ok = (
+                host in _LOOPBACK_HOSTS
+                or _is_ip_literal(host)
+                or self.server.trust_proxy_auth
+            )
         else:
             host_ok = host in _LOOPBACK_HOSTS or host == bind
         if not host_ok:
@@ -1598,6 +1604,7 @@ class UIServer:
             self.hub,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
+            trust_proxy_auth=self.trust_proxy_auth,
         )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
