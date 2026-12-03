@@ -476,6 +476,13 @@ because it is root-equivalent. A container may have the repository and the tool
 cache and nothing else: no privileged mode, no host namespaces, no extra
 capabilities, no host devices, and no host directory outside the workspace.
 
+For a missing build executable, discovery can use a versioned HTTPS release
+with a SHA-256 checksum or a digest-pinned public OCI image that contains the
+binary. The installer copies a single regular file into the persistent tool
+cache and checks its SHA-256 on replay. OCI downloads use Skopeo inside the
+sandbox. The service image includes Skopeo, and host installations need it on
+PATH for uncached OCI tools. This works independently of the Podman helper.
+
 Before accepting a recipe, Sadoc replays it in the sandbox after resetting its
 disposable clone and removing ignored artifacts as well as untracked files. The
 recipe, prerequisites, verification output and checks requiring CI/production

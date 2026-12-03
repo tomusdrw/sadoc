@@ -79,6 +79,13 @@ docs/design.md     why things are the way they are
    report its URL and current check status. Sadoc's nightly self-update
    picks up changes after they are merged into `origin/main`.
 
+10. **Keep project-specific build prerequisites out of Sadoc's Dockerfile.**
+    Resolve them in the project's build recipe using its existing CI or release
+    tooling and Sadoc's persistent tool cache. Prefer versioned, verifiable
+    upstream artifacts and shared provisioning mechanisms that work within the
+    existing sandbox. A missing tool does not justify requiring the target
+    project to add a Dockerfile for Sadoc.
+
 ## Working on the code
 
 ```bash

@@ -167,6 +167,49 @@ you manually created during exploration. Clean up any local services you start (
 Use the versions pinned by the checkout for both installation and tests. If a
 runtime is missing, prefer an available package manager or an official versioned
 release archive in the tool cache. Do not use pipe-to-shell installers.
+
+When a required executable is missing, read the project's tracked workflow,
+toolchain declarations and release documentation for its version and upstream
+source. If the official release has a binary, use the tool installer from a
+sandbox shell. It accepts a direct HTTPS binary or a selected member of a tar
+or zip release with a published SHA-256:
+
+```bash
+tool=$(python3 "$SADOC_TOOL_INSTALLER" --name tool \
+  --source 'https://upstream.example/releases/v1.2.3/tool.tar.gz' \
+  --source-sha256 '<release-sha256>' --member 'tool/bin/tool')
+tool_bin=$(mktemp -d)
+ln -s -- "$tool" "$tool_bin/tool"
+export PATH="$tool_bin:$PATH"
+```
+
+If the project publishes its build tool inside a public OCI image, resolve the
+documented image to a digest and take the executable from its documented path.
+Check the image publishing workflow for owner-derived package names, especially
+if the README names an upstream image and the checked-out project is a fork.
+Run `python3 "$SADOC_TOOL_INSTALLER" --resolve-image registry.example/owner/builder:tag`
+during discovery. Use the digest-pinned reference it prints in the installer
+command, and keep that reference fixed in SETUP:
+
+```bash
+tool=$(python3 "$SADOC_TOOL_INSTALLER" --name tool \
+  --source 'registry.example/owner/builder@sha256:<image-digest>' \
+  --member '/usr/local/bin/tool')
+tool_bin=$(mktemp -d)
+ln -s -- "$tool" "$tool_bin/tool"
+export PATH="$tool_bin:$PATH"
+```
+
+This copies one regular file from the image without running it or invoking the
+host container helper. Run the required build with that executable to prove
+compatibility. The installer prints a path whose parent directory is the
+executable's SHA-256. Include the same installer call with that value passed as
+`--sha256` in SETUP, followed by the temporary symlink and PATH export. This puts
+only the verified executable on PATH. On replay the installer checks the cached
+file and restores it from the pinned source on a cache miss. Declare any tracked
+files used to select the source, version and path under INPUTS. If the supported
+source cannot supply a compatible executable, report the unmet prerequisite.
+
 For npm, print `node --version` immediately before `npm ci --engine-strict` in
 the package directory, including when the install runs inside a container.
 Keep engine checks enabled during discovery and replay.
@@ -204,9 +247,10 @@ network, no host pid/ipc/uts namespace, no extra capabilities, no host
 device, and no mounting anything from the host outside the workspace. Those are
 blocked. Bind the repository and the cache into the container, and nothing else.
 
-The runtime is reached through a helper, so it works exactly as the `podman`
-command does: `podman build`, `podman run`, `podman ps`, `podman images`. The
-container has the network when the sandbox allows it.
+The runtime is reached through a helper. The deployed host-recipes helper only
+supports the documented service and browser operations. An "unsupported
+operation or unowned resource" error means the helper refused that command.
+Use the tool installer above for extracting executables from public OCI images.
 
 Use the exact service versions specified by CI or project documentation. Use
 fully qualified image names (for example docker.io/library/postgres:17-alpine),
