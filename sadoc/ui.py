@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
@@ -1106,6 +1106,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         reader: StateReader,
         hub: ActivityHub,
         *,
+        request_run: Callable[[str, str], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
         trust_proxy_auth: bool = False,
@@ -1115,6 +1116,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         self.reader = reader
         self.hub = hub
+        self.request_run = request_run
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
         self.trust_proxy_auth = bool(trust_proxy_auth)
@@ -1521,6 +1523,47 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
+        if path == "/api/run":
+            self.close_connection = True
+            if not self._authorized():
+                self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+                return
+            # A browser cannot send this header cross-origin without a CORS preflight.
+            if self.headers.get("X-Sadoc-Action") != "run":
+                self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= _MAX_AUTH_BODY:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                action, repo = data["action"], data.get("repo", "")
+                if action not in ("next", "scan", "project") or not isinstance(repo, str):
+                    raise ValueError
+                if bool(repo) != (action != "next"):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                self._send_json({"error": "invalid run request"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if self.server.request_run is None:
+                self._send_json(
+                    {"error": "worker unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                return
+            try:
+                key = self.server.request_run(action, repo)
+            except sqlite3.Error:
+                self._send_json(
+                    {"error": "queue unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                return
+            if key is None:
+                self._send_json(
+                    {"error": "No eligible job is waiting."}, status=HTTPStatus.CONFLICT
+                )
+            else:
+                self._send_json({"queued": key}, status=HTTPStatus.ACCEPTED)
+            return
         if path != "/api/auth":
             self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
@@ -1586,6 +1629,7 @@ class UIServer:
         db_path: Path,
         hub: ActivityHub,
         *,
+        request_run: Callable[[str, str], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
         trust_proxy_auth: bool | None = None,
@@ -1595,6 +1639,7 @@ class UIServer:
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
+        self.request_run = request_run
         self.auth_token = token.strip()
         if trust_proxy_auth is None:
             raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
@@ -1626,6 +1671,7 @@ class UIServer:
             (host, port),
             self.reader,
             self.hub,
+            request_run=self.request_run,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
             trust_proxy_auth=self.trust_proxy_auth,

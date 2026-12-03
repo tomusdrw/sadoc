@@ -758,15 +758,16 @@
             <th>Build Recipe</th>
             <th>Last Scan</th>
             <th>Scope / Next Job</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items.map((r) => `
-            <tr class="clickable" data-open-repo="${esc(r.repo)}" role="button" tabindex="0">
+            <tr class="clickable" data-open-repo="${esc(r.repo)}">
               <td>
                 <div class="list-title">
                   ${r.is_running ? '<span class="pulse-dot" style="background:var(--ok)"></span>' : ""}
-                  <strong>${esc(r.repo)}</strong>
+                  <button type="button" class="link-btn" data-open-repo="${esc(r.repo)}">${esc(r.repo)}</button>
                 </div>
                 <div class="list-sub mono">${esc(r.default_branch || "—")} ${r.pushed_at ? `· pushed ${esc(r.pushed_at.slice(0, 10))}` : ""}</div>
               </td>
@@ -787,6 +788,8 @@
                   ? `<span class="mono">${r.next_due ? `next ${esc(fmtRelative(r.next_due))}` : "—"}</span>`
                   : `<span class="list-sub">${esc(r.scope_reason || "excluded")}</span>`}
               </td>
+              <td>${r.in_scope ? `<button type="button" class="chip" data-run="scan" data-repo="${esc(r.repo)}">Scan now</button>
+                <button type="button" class="chip" data-run="project" data-repo="${esc(r.repo)}">Run project</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -1360,7 +1363,33 @@
       });
     }
 
+    async function requestRun(button) {
+      const action = button.dataset.run;
+      const status = $(action === "next" ? "queue-run-status" : "repo-run-status");
+      button.disabled = true;
+      status.textContent = "Requesting run…";
+      try {
+        const response = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Sadoc-Action": "run" },
+          body: JSON.stringify({ action, repo: button.dataset.repo || "" }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Request failed");
+        status.textContent = `Queued ${button.textContent} · ${result.queued}`;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     function activateElement(target) {
+      const run = target.closest("[data-run]");
+      if (run) {
+        requestRun(run);
+        return;
+      }
       if (target.closest("[data-stop]")) return;
 
       const jump = target.closest("[data-jump]");

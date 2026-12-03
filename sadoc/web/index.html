@@ -212,6 +212,7 @@
               <button class="chip" data-qstatus="blocked" type="button">Blocked <span class="mono" data-count="blocked">0</span></button>
             </div>
             <div class="toolbar-right">
+              <button class="chip" data-run="next" type="button">Run next</button>
               <div class="seg-control" id="queue-kind-seg">
                 <button class="seg-btn active" data-qkind="all" type="button">All</button>
                 <button class="seg-btn" data-qkind="update" type="button">Update</button>
@@ -222,6 +223,7 @@
             </div>
           </div>
           <div class="panel">
+            <div role="status" id="queue-run-status"></div>
             <div class="table-wrap" id="queue-table-wrap"></div>
           </div>
         </section>
@@ -262,6 +264,7 @@
             </div>
           </div>
           <div class="panel">
+            <div role="status" id="repo-run-status"></div>
             <div class="table-wrap" id="repos-table-wrap"></div>
           </div>
         </section>

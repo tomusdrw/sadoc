@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS service_jobs (
     reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS service_jobs_repo ON service_jobs(repo, kind);
+CREATE TABLE IF NOT EXISTS service_manual (
+    key TEXT PRIMARY KEY,
+    project INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_manual_job AFTER DELETE ON service_jobs
+BEGIN
+    DELETE FROM service_manual WHERE key=OLD.key;
+END;
 CREATE TABLE IF NOT EXISTS service_priorities (
     repo TEXT PRIMARY KEY,
     offset INTEGER NOT NULL
@@ -47,10 +55,11 @@ CREATE TABLE IF NOT EXISTS service_costs (
 # from monopolizing the worker. Security dispatch never spends routine age.
 _RANKED = """
 WITH estimated AS (
-    SELECT j.*, t.served, coalesce(p.offset, 0) AS repo_priority,
+    SELECT j.*, m.project, t.served, coalesce(p.offset, 0) AS repo_priority,
         coalesce(c.seconds, CASE j.kind WHEN 'update' THEN 900 ELSE 120 END)
         AS estimate
     FROM service_jobs j
+    LEFT JOIN service_manual m USING (key)
     LEFT JOIN service_costs c USING (repo, kind)
     LEFT JOIN service_priorities p USING (repo)
     LEFT JOIN service_turns t USING (repo, kind, priority)
@@ -111,6 +120,45 @@ class Queue:
             {"now": now, "after": after, "offset": (page - 1) * 100},
         ).fetchall()
 
+    @staticmethod
+    def request_run(db, action, repo, now, allow_updates):
+        """Mark an existing unclaimed job for one dispatch outside the schedule."""
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if action == "next":
+                row = db.execute(
+                    _RANKED
+                    + """WHERE claimed IS NULL AND (:updates OR kind != 'update')
+                    ORDER BY max(due, :now), score DESC, served, estimate, due, key LIMIT 1""",
+                    {"now": now, "updates": allow_updates},
+                ).fetchone()
+            elif action in ("scan", "project"):
+                row = db.execute(
+                    "SELECT key FROM service_jobs WHERE repo=? AND kind='scan' AND claimed IS NULL",
+                    (repo,),
+                ).fetchone()
+            else:
+                raise ValueError("unknown run action")
+            if row is None:
+                return None
+            key = row["key"]
+            db.execute(
+                """INSERT INTO service_manual VALUES (?, ?) ON CONFLICT(key)
+                   DO UPDATE SET project=max(project, excluded.project)""",
+                (key, action == "project"),
+            )
+            return key
+
+    def manual_pending(self, allow_updates):
+        return (
+            self.conn.execute(
+                """SELECT 1 FROM service_manual JOIN service_jobs USING (key)
+               WHERE ? OR kind != 'update' LIMIT 1""",
+                (allow_updates,),
+            ).fetchone()
+            is not None
+        )
+
     def claim(
         self,
         now: float,
@@ -120,8 +168,6 @@ class Queue:
         window_seconds: float | None = None,
     ) -> sqlite3.Row | None:
         """Take one ready job fitting the open window; remaining=None means 24/7."""
-        if remaining is not None and remaining <= 0:
-            return None
         with self.conn as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute(
@@ -130,9 +176,9 @@ class Queue:
                 return None
             candidates = db.execute(
                 _RANKED
-                + """WHERE due <= :now AND (:updates OR kind != 'update')
-                     ORDER BY score DESC, served, estimate, due, key""",
-                {"now": now, "updates": allow_updates},
+                + """WHERE (project IS NOT NULL OR (:open AND due <= :now)) AND (:updates OR kind != 'update')
+                     ORDER BY (project IS NOT NULL) DESC, score DESC, served, estimate, due, key""",
+                {"now": now, "updates": allow_updates, "open": remaining is None or remaining > 0},
             )
             monitors = db.execute(
                 _RANKED
@@ -141,7 +187,7 @@ class Queue:
                 {"now": now, "limit": now + min(MONITOR_LOOKAHEAD, remaining or MONITOR_LOOKAHEAD)},
             ).fetchall()
             for job in candidates:
-                if remaining is not None and job["estimate"] > remaining:
+                if job["project"] is None and remaining is not None and job["estimate"] > remaining:
                     # Reserve an early slot for a job that repeatedly misses the
                     # cutoff, allowing one polling tick of slack in short windows.
                     early = window_seconds is None or (
@@ -149,7 +195,7 @@ class Queue:
                     )
                     if not early or now - job["due"] < 86400:
                         continue
-                if any(
+                if job["project"] is None and any(
                     monitor["score"] > job["score"] and now + job["estimate"] > monitor["due"]
                     for monitor in monitors
                 ):
@@ -185,8 +231,15 @@ class Queue:
         now = job["claimed"] + duration
         repo = job["repo"]
         with self.conn as db:
+            db.execute("DELETE FROM service_manual WHERE key=?", (job["key"],))
             self._cost(job, duration)
             self._replace_groups(db, repo, groups, now)
+            if job["project"]:
+                db.execute(
+                    """INSERT OR IGNORE INTO service_manual
+                       SELECT key, 0 FROM service_jobs WHERE repo=? AND kind='update'""",
+                    (repo,),
+                )
             db.execute(
                 """UPDATE service_jobs SET due=?, interval=?, reason=?, claimed=NULL, attempts=0
                    WHERE key=?""",
@@ -220,6 +273,7 @@ class Queue:
 
     def done(self, job: sqlite3.Row, now: float, duration: float) -> None:
         with self.conn as db:
+            db.execute("DELETE FROM service_manual WHERE key=?", (job["key"],))
             self._cost(job, duration)
             if job["kind"] == "monitor":
                 db.execute(
@@ -233,6 +287,7 @@ class Queue:
     def blocked(self, job: sqlite3.Row, now: float) -> None:
         """An open pull request still owns this group's files; check again next cycle."""
         with self.conn as db:
+            db.execute("DELETE FROM service_manual WHERE key=?", (job["key"],))
             db.execute(
                 """UPDATE service_jobs SET due=?, claimed=NULL,
                    reason='waiting for overlapping pull request' WHERE key=?""",
@@ -243,6 +298,7 @@ class Queue:
         """Preserve the job and retry after five minutes, doubling to a six-hour ceiling."""
         delay = min(6 * 3600, 300 * 2 ** min(job["attempts"], 7))
         with self.conn as db:
+            db.execute("DELETE FROM service_manual WHERE key=?", (job["key"],))
             self._cost(job, now - job["claimed"])
             db.execute(
                 """UPDATE service_jobs SET due=?, attempts=attempts+1,
