@@ -1139,6 +1139,8 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const invalidTOML = "[run]\\nworkers = 4\\n";
         const fixedTOML = "[run]\\nworkers = 3\\n";
         const configError = "run.workers must be an integer from 1 to 3";
+        let badConfigBody = false;
+        let hangChat = false;
 
         function makeOverview() {
           return {
@@ -1166,7 +1168,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
-          setTimeout,
+          setTimeout: (callback, delay) => setTimeout(callback, hangChat ? 1 : delay),
           clearTimeout,
           setInterval: () => 0,
           clearInterval: () => {},
@@ -1187,7 +1189,16 @@ def test_ui_frontend_shortcuts_and_budget_meter():
               const payload = options.body ? JSON.parse(options.body) : null;
               configCalls.push({ url, payload });
               if (url === "/api/config") {
+                if (badConfigBody) {
+                  return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
+                }
                 return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true }) };
+              }
+              if (url === "/api/config/chat" && hangChat) {
+                assert.ok(options.signal, "the chat request must be abortable");
+                return new Promise((resolve, reject) => {
+                  options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+                });
               }
               if (url === "/api/config/save" && payload.text === invalidTOML) {
                 return { ok: false, status: 422, json: async () => ({ error: configError, location: { line: 2, column: 1 } }) };
@@ -1297,6 +1308,24 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(configCalls.length, 3);
           await editor.dispatch("submit", { preventDefault() {} });
           assert.deepEqual(configCalls[3].payload, { text: fixedTOML, revision: "first" });
+
+          badConfigBody = true;
+          await elementsById.get("config-reload").dispatch("click");
+          assert.equal(draft.value, fixedTOML);
+          assert.match(elementsById.get("config-status").textContent, /Unexpected response/);
+
+          const input = elementsById.get("config-message");
+          const chat = elementsById.get("config-chat");
+          input.value = "Use two workers instead.";
+          hangChat = true;
+          await chat.dispatch("submit", { preventDefault() {} });
+          assert.match(elementsById.get("config-chat-status").textContent, /timed out/);
+          assert.equal(input.value, "Use two workers instead.");
+          assert.equal(elementsById.get("config-send").disabled, false);
+          hangChat = false;
+          await chat.dispatch("submit", { preventDefault() {} });
+          assert.equal(configCalls.at(-1).payload.messages.at(-1).content, "Use two workers instead.");
+          assert.equal(input.value, "");
         }
 
         run().catch((err) => {

@@ -294,12 +294,12 @@ def _notify_from(data: dict) -> dict:
     if "to" in data and not isinstance(data["to"], str):
         _strings(data["to"], "notify.to")
     if "smtp_port" in data:
-        try:
-            port = int(data["smtp_port"])
-        except (ValueError, TypeError, OverflowError):
-            port = -1
-        if not 1 <= port <= 65535:
+        port = data["smtp_port"]
+        if isinstance(port, str) and re.fullmatch(r"0*[0-9]{1,5}", port):
+            port = int(port.lstrip("0") or "0")
+        if type(port) is not int or not 1 <= port <= 65535:
             raise ConfigError("notify.smtp_port must be an integer from 1 to 65535")
+        notify["smtp_port"] = port
     notify.setdefault("enabled", False)
     notify.setdefault("backend", "none")
     notify.setdefault("review_reminder_hours", 24)

@@ -56,6 +56,7 @@
       const loaded = revision !== null;
       editor.disabled = !loaded;
       input.disabled = !loaded;
+      input.readOnly = busy;
       $("config-save").disabled = busy || !writable || editor.value === savedText;
       $("config-send").disabled = busy || !loaded || !input.value.trim();
       $("config-reload").disabled = busy;
@@ -68,22 +69,36 @@
     }
 
     async function request(path, body) {
-      const options = { cache: "no-store" };
+      const controller = new AbortController();
+      const options = { cache: "no-store", signal: controller.signal };
       if (body !== undefined) {
         options.method = "POST";
         options.headers = { "Content-Type": "application/json", "X-Sadoc-Action": "config" };
         options.body = JSON.stringify(body);
       }
-      const response = await fetch(path, options);
-      if (response.status === 401) onUnauthorized();
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw Object.assign(new Error(data.error || `Request failed (HTTP ${response.status}).`), {
-          status: response.status,
-          location: data.location,
+      // Allow the server's model request to finish within its own timeout first.
+      const timer = setTimeout(() => controller.abort(), path === "/api/config/chat" ? 60000 : 15000);
+      try {
+        const response = await fetch(path, options);
+        if (response.status === 401) onUnauthorized();
+        const data = await response.json().catch((error) => {
+          if (controller.signal.aborted) throw error;
+          if (response.ok) throw new Error(`Unexpected response body (HTTP ${response.status}).`);
+          return null;
         });
+        if (!response.ok) {
+          throw Object.assign(new Error(data?.error || `Request failed (HTTP ${response.status}).`), {
+            status: response.status,
+            location: data?.location,
+          });
+        }
+        return data;
+      } catch (error) {
+        if (controller.signal.aborted) throw new Error("The request timed out. Try again.");
+        throw error;
+      } finally {
+        clearTimeout(timer);
       }
-      return data;
     }
 
     async function load(force = false) {
@@ -95,6 +110,9 @@
       status("config-status", "Loading configuration…");
       try {
         const data = await request("/api/config");
+        if (typeof data?.text !== "string" || typeof data.revision !== "string" || typeof data.writable !== "boolean") {
+          throw new Error("Unexpected configuration response.");
+        }
         revision = data.revision;
         editor.value = data.text;
         paint();
@@ -164,13 +182,19 @@
           messages: [...history.slice(-10), requestTurn],
           repair,
         });
+        if (typeof data?.reply !== "string" || (data.text !== null && typeof data.text !== "string")) {
+          throw new Error("Unexpected agent response.");
+        }
         history.push(requestTurn, { role: "assistant", content: data.reply });
         if (history.length > 12) history.splice(0, history.length - 12);
+        if (!repair) {
+          appendTurn("You", message);
+          input.value = "";
+        }
         appendTurn("Agent", data.reply, data.text, draft);
         status("config-chat-status", "");
       } catch (error) {
-        appendTurn("Agent", error.message);
-        status("config-chat-status", "You can try again.", true);
+        status("config-chat-status", error.message, true);
       }
     }
 
@@ -184,6 +208,7 @@
       status("config-status", "Saving…");
       try {
         const data = await request("/api/config/save", { text: draftText(draft), revision });
+        if (typeof data?.revision !== "string") throw new Error("Unexpected save response.");
         revision = data.revision;
         savedText = draft;
         status("config-status", "Saved to disk.");
@@ -206,8 +231,6 @@
       const message = input.value.trim();
       if (busy || revision === null || !message) return;
       busy = true;
-      input.value = "";
-      appendTurn("You", message);
       syncControls();
       try {
         await ask(editor.value, message, false);
