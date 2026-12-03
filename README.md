@@ -125,6 +125,15 @@ job even outside the work window. **Run next** dispatches one eligible job,
 choosing the earliest deadline if none are due. Manual runs use the same single
 worker, daily PR budget and overlapping-PR checks as scheduled work.
 
+In **Configuration**, edit the active TOML file directly or ask the configuration
+agent to propose a change. The agent sees the editor draft and uses the running
+service's base model, with an optional `[models.config]` override. A failed
+validation appears in the conversation and automatically asks the agent for a
+repair. Use **Apply to editor** to review or refine the proposal, then **Save**
+to write it. Restart `sadoc serve` to load the saved settings. Keep credentials
+in the service environment. A read-only configuration mount allows previewing
+and discussing drafts in the UI, with saving disabled.
+
 The existing `schedule.max_prs_per_night` setting limits service submissions
 per calendar day in the service time zone. A submission with an unknown
 GitHub outcome consumes a slot. Use a dedicated database and work directory

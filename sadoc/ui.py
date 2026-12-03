@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import persona as persona_mod
 from . import planner, sanitize
 from .config import Config
+from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _WEB_DIR = _PACKAGE_DIR / "web"
@@ -40,6 +41,7 @@ _STATIC_FILES: dict[str, tuple[Path, str]] = {
     "/index.html": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
     "/assets/app.css": (_WEB_DIR / "app.css", "text/css; charset=utf-8"),
     "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/assets/config.js": (_WEB_DIR / "config.js", "application/javascript; charset=utf-8"),
     "/assets/markdown.js": (_WEB_DIR / "markdown.js", "application/javascript; charset=utf-8"),
     "/assets/logo.png": (_PACKAGE_DIR / "logo.png", "image/png"),
 }
@@ -1113,6 +1115,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         hub: ActivityHub,
         *,
         request_run: Callable[[str | None], str | None] | None = None,
+        config_editor: ConfigEditor | None = None,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
         trust_proxy_auth: bool = False,
@@ -1123,6 +1126,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.reader = reader
         self.hub = hub
         self.request_run = request_run
+        self.config_editor = config_editor
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
         self.trust_proxy_auth = bool(trust_proxy_auth)
@@ -1386,6 +1390,10 @@ class _Handler(BaseHTTPRequestHandler):
 
         reader = self.server.reader
 
+        if path == "/api/config":
+            self._handle_config("read", head_only=head_only)
+            return
+
         if path == "/api/overview":
             self._send_json(reader.overview(), head_only=head_only)
             return
@@ -1510,6 +1518,50 @@ class _Handler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self._dispatch(head_only=True)
 
+    def _config_access_allowed(self) -> bool:
+        return is_loopback_host(str(self.server.server_address[0])) or bool(
+            self.server.auth_token or (self.server.trust_proxy_auth and self.server.trusted_proxies)
+        )
+
+    def _handle_config(self, action: str, *, head_only: bool = False) -> None:
+        editor = self.server.config_editor
+        try:
+            if editor is None:
+                raise EditorError(HTTPStatus.NOT_FOUND, "Configuration editor unavailable.")
+            if not self._config_access_allowed():
+                raise EditorError(
+                    HTTPStatus.FORBIDDEN,
+                    "Remote configuration access requires a UI token or a configured trusted proxy.",
+                )
+            if action == "read":
+                result = editor.read()
+            else:
+                if self.headers.get("X-Sadoc-Action") != "config":
+                    raise EditorError(HTTPStatus.FORBIDDEN, "forbidden")
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= MAX_REQUEST_BYTES:
+                        raise ValueError
+                    body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    raise EditorError(
+                        HTTPStatus.BAD_REQUEST, "Invalid configuration request."
+                    ) from None
+                result = editor.save(body) if action == "save" else editor.chat(body)
+        except EditorError as exc:
+            self._send_json({"error": str(exc)}, status=exc.status, head_only=head_only)
+        except OSError:
+            message = "Could not read the configuration file."
+            if action == "save":
+                message = "Could not write the configuration file. Check its permissions and mount."
+            self._send_json(
+                {"error": message}, status=HTTPStatus.SERVICE_UNAVAILABLE, head_only=head_only
+            )
+        else:
+            self._send_json(result, head_only=head_only)
+
     def _limiter_key(self) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
         proxies = self.server.trusted_proxies
@@ -1529,7 +1581,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
-        if path not in ("/api/auth", "/api/run"):
+        config_action = {"/api/config/save": "save", "/api/config/chat": "chat"}.get(path)
+        if path not in ("/api/auth", "/api/run") and config_action is None:
             self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
             return
@@ -1552,13 +1605,16 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/api/run":
+        if path == "/api/run" or config_action is not None:
             self.close_connection = True
             if not self._authorized():
                 self.server.record_auth_failure(client_ip)
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return
             self.server.clear_auth_failures(client_ip)
+            if config_action is not None:
+                self._handle_config(config_action)
+                return
             # A browser cannot send this header cross-origin without a CORS preflight.
             if self.headers.get("X-Sadoc-Action") != "run":
                 self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
@@ -1639,6 +1695,7 @@ class UIServer:
         hub: ActivityHub,
         *,
         request_run: Callable[[str | None], str | None] | None = None,
+        config_path: Path | None = None,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
         trust_proxy_auth: bool | None = None,
@@ -1649,6 +1706,7 @@ class UIServer:
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
         self.request_run = request_run
+        self.config_editor = ConfigEditor(config_path, cfg) if config_path is not None else None
         self.auth_token = token.strip()
         if trust_proxy_auth is None:
             raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
@@ -1681,6 +1739,7 @@ class UIServer:
             self.reader,
             self.hub,
             request_run=self.request_run,
+            config_editor=self.config_editor,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
             trust_proxy_auth=self.trust_proxy_auth,

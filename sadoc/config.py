@@ -8,6 +8,7 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from datetime import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Everything sadoc owns lives under one root: the configuration, the secrets,
@@ -201,6 +202,31 @@ class Config:
 def _model_from(
     data: dict, section: str, default_effort: int | float | str | None = None
 ) -> ModelSpec:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{section} must be a table")
+    provider = data.get("provider", "local")
+    model = data.get("model", "local-model")
+    base_url = data.get("base_url", "http://127.0.0.1:8080/v1")
+    for key, value in (("provider", provider), ("model", model)):
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{section}.{key} must be a non-empty string")
+    try:
+        if not isinstance(base_url, str):
+            raise ValueError
+        url = urlsplit(base_url)
+        if (
+            url.scheme not in ("http", "https")
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or url.port == 0
+        ):
+            raise ValueError
+    except ValueError:
+        raise ConfigError(
+            f"{section}.base_url must be an HTTP(S) URL without credentials"
+        ) from None
     effort = data.get("reasoning_effort", default_effort)
     levels = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     if effort is not None and not (
@@ -211,9 +237,9 @@ def _model_from(
             f"or one of: {', '.join(levels)}"
         )
     return ModelSpec(
-        provider=data.get("provider", "local"),
-        model=data.get("model", "local-model"),
-        base_url=data.get("base_url", "http://127.0.0.1:8080/v1"),
+        provider=provider,
+        model=model,
+        base_url=base_url,
         context=int(data.get("context", 262144)),
         max_tokens=int(data.get("max_tokens", 16384)),
         reasoning=bool(data.get("reasoning", True)),
@@ -239,21 +265,95 @@ def _timeouts_from(data: object) -> Timeouts:
     return limits
 
 
+def _strings(data: object, key: str) -> list[str]:
+    if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+        raise ConfigError(f"{key} must be an array of strings")
+    return data
+
+
+def _notify_from(data: dict) -> dict:
+    notify = dict(data)
+    for key in (
+        "backend",
+        "from",
+        "resend_api_key_env",
+        "smtp_host",
+        "smtp_user",
+        "smtp_password_env",
+    ):
+        if key in data and not isinstance(data[key], str):
+            raise ConfigError(f"notify.{key} must be a string")
+    if data.get("backend", "").lower() not in ("", "none", "console", "smtp", "resend"):
+        raise ConfigError("notify.backend must be 'none', 'console', 'smtp' or 'resend'")
+    if "to" in data and not isinstance(data["to"], str):
+        _strings(data["to"], "notify.to")
+    if "smtp_port" in data:
+        try:
+            port = int(data["smtp_port"])
+        except (ValueError, TypeError, OverflowError):
+            port = -1
+        if not 1 <= port <= 65535:
+            raise ConfigError("notify.smtp_port must be an integer from 1 to 65535")
+    notify.setdefault("enabled", False)
+    notify.setdefault("backend", "none")
+    notify.setdefault("review_reminder_hours", 24)
+    notify.setdefault("merge_reminder_hours", 48)
+    # Env overrides, handy for testing without sending real mail.
+    override = os.environ.get("SADOC_NOTIFY_BACKEND")
+    if override:
+        notify["backend"] = override
+    if os.environ.get("SADOC_NOTIFY_ENABLED") in ("0", "false", "no"):
+        notify["enabled"] = False
+    return notify
+
+
 def load(path: str | Path | None = None) -> Config:
     path = Path(path) if path else DEFAULT_CONFIG
-    cfg = Config()
-    if not path.exists():
-        return cfg
     try:
-        with path.open("rb") as fh:
-            raw = tomllib.load(fh)
-    except tomllib.TOMLDecodeError as exc:
+        text = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return Config()
+    except UnicodeDecodeError as exc:
+        raise ConfigError("configuration must be UTF-8") from exc
+    return parse(text)
+
+
+def parse(text: str) -> Config:
+    """Validate a TOML draft using the same loader as the service."""
+    try:
+        raw = tomllib.loads(text)
+    except (ValueError, RecursionError) as exc:
         raise ConfigError(f"invalid TOML: {exc}") from exc
+    try:
+        return _from_raw(raw)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"invalid configuration value: {exc}") from exc
+
+
+def _from_raw(raw: dict) -> Config:
+    cfg = Config()
+    for section in (
+        "github",
+        "schedule",
+        "scope",
+        "merge",
+        "sandbox",
+        "behaviour",
+        "persona",
+        "notify",
+        "model",
+        "models",
+        "repos",
+    ):
+        if section in raw and not isinstance(raw[section], dict):
+            raise ConfigError(f"{section} must be a table")
 
     cfg.timeouts = _timeouts_from(raw.get("timeouts", {}))
     cfg.service = _service_from(raw.get("service", {}))
     cfg.owner = raw.get("owner", cfg.owner)
-    cfg.owners = list(raw.get("owners", []) or [])
+    if not isinstance(cfg.owner, str):
+        raise ConfigError("owner must be a string")
+    cfg.owners = _strings(raw.get("owners", []), "owners")
     github = raw.get("github", {})
     mode = github.get("mode", "gh")
     if mode not in ("gh", "app"):
@@ -292,14 +392,16 @@ def load(path: str | Path | None = None) -> Config:
     cfg.run_require_slots = require_slots
 
     scope = raw.get("scope", {})
-    cfg.include = list(scope.get("include", []))
-    cfg.exclude = list(scope.get("exclude", []))
+    cfg.include = _strings(scope.get("include", []), "scope.include")
+    cfg.exclude = _strings(scope.get("exclude", []), "scope.exclude")
     cfg.skip_forks = bool(scope.get("skip_forks", True))
     cfg.max_inactive_days = int(scope.get("max_inactive_days", cfg.max_inactive_days))
     cfg.min_outdated_count = int(scope.get("min_outdated_count", 1))
 
     merge = raw.get("merge", {})
-    cfg.auto_merge_tiers = list(merge.get("auto_merge_tier", cfg.auto_merge_tiers))
+    cfg.auto_merge_tiers = _strings(
+        merge.get("auto_merge_tier", cfg.auto_merge_tiers), "merge.auto_merge_tier"
+    )
     cfg.require_checks = bool(merge.get("require_checks", True))
     cfg.require_no_review_requests = bool(merge.get("require_no_review_requests", True))
     cfg.require_no_unresolved_threads = bool(merge.get("require_no_unresolved_threads", True))
@@ -327,17 +429,7 @@ def load(path: str | Path | None = None) -> Config:
     cfg.persona = dict(raw.get("persona", {}) or {})
     cfg.disable_dependabot = bool(raw.get("disable_dependabot", True))
 
-    cfg.notify = dict(raw.get("notify", {}) or {})
-    cfg.notify.setdefault("enabled", False)
-    cfg.notify.setdefault("backend", "none")
-    cfg.notify.setdefault("review_reminder_hours", 24)
-    cfg.notify.setdefault("merge_reminder_hours", 48)
-    # Env overrides, handy for testing without sending real mail.
-    override = os.environ.get("SADOC_NOTIFY_BACKEND")
-    if override:
-        cfg.notify["backend"] = override
-    if os.environ.get("SADOC_NOTIFY_ENABLED") in ("0", "false", "no"):
-        cfg.notify["enabled"] = False
+    cfg.notify = _notify_from(raw.get("notify", {}))
 
     model_raw = raw.get("model", {})
     cfg.default_model = _model_from(model_raw, "model")
@@ -349,12 +441,14 @@ def load(path: str | Path | None = None) -> Config:
     cfg.models.setdefault("base", cfg.default_model)
 
     cfg.repos = raw.get("repos", {}) or {}
-    if not isinstance(cfg.repos, dict):
-        raise ConfigError("repos must be a table")
     for name, overrides in cfg.repos.items():
         if not isinstance(overrides, dict):
             raise ConfigError(f"repos.{name} must be a table")
         priority = overrides.get("priority", 0)
         if type(priority) is not int or not -10 <= priority <= 10:
             raise ConfigError(f"repos.{name}.priority must be an integer from -10 to 10")
+        if "verify" in overrides and not isinstance(overrides["verify"], str):
+            raise ConfigError(f"repos.{name}.verify must be a string")
+        if "hold_major" in overrides:
+            _strings(overrides["hold_major"], f"repos.{name}.hold_major")
     return cfg

@@ -35,6 +35,7 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const loadConfig = window.SadocConfigEditor.init(showAuthGate);
 
   function esc(val) {
     return String(val ?? "")
@@ -276,6 +277,7 @@
       else if (state.view === "prs") await refreshPrs();
       else if (state.view === "repos") await refreshRepos();
       else if (state.view === "logs") await refreshActivitySubtab();
+      else if (state.view === "config") await loadConfig();
       if (state.lastSyncAt) {
         $("last-sync").textContent = `Synced ${fmtClock(state.lastSyncAt)}`;
       }
@@ -1266,13 +1268,14 @@
   }
 
   // ---- VIEW SWITCHING & EVENTS ----
-  const VIEW_ORDER = ["overview", "queue", "prs", "repos", "logs"];
+  const VIEW_ORDER = ["overview", "queue", "prs", "repos", "logs", "config"];
   const VIEW_TITLES = {
     overview: "Ledger",
     queue: "Queue",
     prs: "Pull Requests",
     repos: "Repositories",
     logs: "Chronicle",
+    config: "Configuration",
   };
 
   function switchView(view, subtab = null) {
@@ -1544,7 +1547,7 @@
         if (el && !el.classList.contains("hidden")) el.focus();
       } else if (ev.key === "r") {
         refreshActiveView();
-      } else if (ev.key >= "1" && ev.key <= "5") {
+      } else if (ev.key >= "1" && ev.key <= "6") {
         const nextView = VIEW_ORDER[Number(ev.key) - 1];
         if (nextView) switchView(nextView);
       }

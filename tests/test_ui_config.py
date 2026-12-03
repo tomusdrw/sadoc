@@ -1,0 +1,218 @@
+"""HTTP contract for configuration edits and model-proposed repairs."""
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from sadoc.config import Config, ModelSpec, Service, load
+from sadoc.ui import ActivityHub, UIServer
+
+TOKEN = "config-ui-test"
+
+
+def call(url, path="/api/config", body=None, *, auth=True, action=True):
+    headers = {"Authorization": f"Bearer {TOKEN}"} if auth else {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        if action:
+            headers["X-Sadoc-Action"] = "config"
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url + path, data=data, headers=headers)
+    try:
+        response = urllib.request.urlopen(request, timeout=5)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        return response.status, json.load(response)
+
+
+@pytest.fixture
+def model():
+    requests = []
+    replies = []
+
+    class ModelHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            assert self.headers.get("Authorization") is None
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            content = json.dumps(replies.pop(0))
+            body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests, replies
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.fixture
+def editor(tmp_path, model):
+    path = tmp_path / "custom.toml"
+    path.write_bytes(b"# Keep this comment\r\n[run]\r\nworkers = 1\r\n")
+    path.chmod(0o640)
+    cfg = Config(service=Service(ui_port=0), default_model=ModelSpec(base_url=model[0]))
+    server = UIServer(cfg, tmp_path / "state.db", ActivityHub(), config_path=path, auth_token=TOKEN)
+    try:
+        yield server.start(), path
+    finally:
+        server.stop()
+
+
+def test_save_preserves_text_and_rejects_stale_drafts(editor):
+    url, path = editor
+    status, config = call(url)
+    assert status == 200
+    assert config["text"] == path.read_bytes().decode()
+    update = {"text": config["text"].replace("= 1", "= 2"), "revision": config["revision"]}
+    status, saved = call(url, "/api/config/save", update)
+    assert status == 200
+    assert saved["revision"] != config["revision"]
+    assert path.read_bytes() == update["text"].encode()
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert load(path).run_workers == 2
+
+    assert call(url, "/api/config/save", update)[0] == 409
+    path.write_text("[run]\nworkers = 3\n")
+    assert call(url, "/api/config/save", {**update, "revision": saved["revision"]})[0] == 409
+    assert load(path).run_workers == 3
+
+
+def test_retargeted_config_link_protects_the_old_file(editor):
+    url, path = editor
+    old_target = path.with_name("old.toml")
+    path.rename(old_target)
+    path.symlink_to(old_target)
+    _, first = call(url)
+    new_target = path.with_name("new.toml")
+    new_target.write_text("[run]\nworkers = 2\n")
+    path.unlink()
+    path.symlink_to(new_target)
+
+    update = {"text": "[run]\nworkers = 3\n", "revision": first["revision"]}
+    assert call(url, "/api/config/save", update)[0] == 409
+    _, current = call(url)
+    assert call(url, "/api/config/save", {**update, "revision": current["revision"]})[0] == 200
+    assert load(old_target).run_workers == 1
+    assert path.is_symlink()
+    assert load(new_target).run_workers == 3
+
+
+def test_preserves_existing_unrecognized_settings(editor):
+    url, path = editor
+    path.write_text("legacy_setting = true\n")
+    _, current = call(url)
+    text = current["text"] + "dry_run = true\n"
+    assert call(url, "/api/config/save", {"text": text, "revision": current["revision"]})[0] == 200
+    assert path.read_text() == text
+
+
+@pytest.mark.parametrize(
+    ("text", "diagnostic"),
+    [
+        ("[run", "invalid TOML"),
+        ("[run]\nworkers = 4", "run.workers"),
+        ("scope = false", "scope"),
+        ("[models.config]\nbase_url = 42", "models.config.base_url"),
+        ("[notify]\nenabled = true\nbackend = 42", "notify.backend"),
+        ("[scope]\ninclude = 'one-repo'", "scope.include"),
+        ("[merge]\nauto_merge_tiers = []", "merge.auto_merge_tiers"),
+    ],
+)
+def test_invalid_draft_is_rejected_with_diagnostic(editor, text, diagnostic):
+    url, path = editor
+    _, config = call(url)
+    status, result = call(url, "/api/config/save", {"text": text, "revision": config["revision"]})
+    assert status == 422
+    assert diagnostic in result["error"]
+    assert path.read_bytes().decode() == config["text"]
+
+
+def test_repair_uses_validation_error_and_leaves_save_to_operator(editor, model):
+    url, path = editor
+    _, requests, replies = model
+    original = path.read_bytes()
+    draft = "[run]\nworkers = 4\n"
+    repaired = draft.replace("4", "3")
+    replies.append({"reply": "Sadoc supports up to three workers.", "text": repaired})
+    status, proposal = call(
+        url, "/api/config/chat", {"text": draft, "messages": [], "repair": True}
+    )
+    assert status == 200
+    assert proposal == {"reply": "Sadoc supports up to three workers.", "text": repaired}
+    assert "run.workers must be" in requests[0]["messages"][-1]["content"]
+    assert draft.strip().replace("\n", "\\n") in requests[0]["messages"][-1]["content"]
+    assert "tools" not in requests[0]
+    assert path.read_bytes() == original
+
+
+def test_chat_uses_history_and_refuses_invalid_model_output(editor, model):
+    url, path = editor
+    _, requests, replies = model
+    replies.append({"reply": "Changed the limit.", "text": "[run]\nworkers = 5"})
+    history = [
+        {"role": "user", "content": "Help me change the worker limit."},
+        {"role": "assistant", "content": "How many workers?"},
+        {"role": "user", "content": "Use two."},
+    ]
+    status, result = call(url, "/api/config/chat", {"text": path.read_text(), "messages": history})
+    assert status == 502
+    assert "run.workers" in result["error"]
+    assert requests[0]["messages"][1:3] == history[:2]
+    assert json.loads(requests[0]["messages"][-1]["content"])["request"] == "Use two."
+    assert load(path).run_workers == 1
+
+
+def test_config_requires_auth_and_action_header(editor, model, monkeypatch):
+    url, _ = editor
+    _, requests, _ = model
+    body = {"text": "", "messages": [{"role": "user", "content": "Can you help?"}]}
+    assert call(url, auth=False)[0] == 401
+    assert call(url, "/api/config/chat", body, auth=False)[0] == 401
+    assert call(url, "/api/config/save", body, action=False)[0] == 403
+    monkeypatch.setenv("GH_TOKEN", "test-token-with-mutation-scope")
+    body["text"] = "# test-token-with-mutation-scope"
+    assert call(url, "/api/config/chat", body)[0] == 422
+    assert requests == []
+
+
+def test_remote_editor_requires_verified_auth(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("")
+    cfg = Config(service=Service(ui_host="0.0.0.0", ui_port=0))
+    server = UIServer(
+        cfg,
+        tmp_path / "state.db",
+        ActivityHub(),
+        config_path=path,
+        auth_token="",
+        trust_proxy_auth=True,
+        trusted_proxies="",
+    )
+    try:
+        server.start()
+        url = f"http://127.0.0.1:{server.port}"
+        assert call(url, auth=False)[0] == 403
+        assert call(url, "/api/config/chat", {"text": ""}, auth=False)[0] == 403
+        assert (
+            call(
+                url,
+                "/api/config/save",
+                {"text": "dry_run = true", "revision": "missing"},
+                auth=False,
+            )[0]
+            == 403
+        )
+        assert path.read_text() == ""
+    finally:
+        server.stop()

@@ -206,7 +206,8 @@ use the [recipe replay guide](recipe-replay.md).
    offline pi session through the real bubblewrap sandbox before replacing the
    running worker. A host that blocks nested namespaces fails this check.
 4. Inspect the queue with `docker exec SERVICE sadoc status`, substituting your
-   service name. To change the configuration, edit the host TOML and redeploy.
+   service name. To change the default configuration, edit the host TOML and
+   redeploy. To enable saving from the UI, use the editable mount below.
 
 Nori keeps the queue, state database and reports on the named volume
 `SERVICE-state` at `/home/node/.sadoc`. The default worker also stores its
@@ -214,11 +215,26 @@ disposable checkouts and tool cache there. Host recipe mode uses the shared
 host work and cache directories for those two paths. Keep one service per
 volume and back it up with the worker stopped.
 
-Configuration is a read-only bind mount. The default profile mounts the App
+The default configuration bind mount is read-only. The default profile mounts the App
 key for the orchestrator. Host recipe mode mounts the signer socket. Pi starts
 with a fresh environment and filesystem containing the current checkout,
 package cache, generated model settings and image tools. Keep the worker free
 of Docker and Podman engine socket mounts.
+
+### Enable configuration editing
+
+On the container host, create a directory containing only a copy of the active
+`config.toml`. Make the worker's mapped UID the owner of the directory and
+the file, with write access to both. Set `SADOC_EDITABLE_CONFIG_DIR` to that
+directory's absolute host path in the custom deployment script, before the mount
+options are assembled, and redeploy with the updated script. The worker atomically replaces
+`config.toml` in that directory when you save.
+
+Remote access to **Configuration** requires `SADOC_UI_TOKEN`, or proxy authentication with both
+`SADOC_UI_TRUST_PROXY_AUTH=1` and `SADOC_UI_TRUSTED_PROXIES` set to the
+authenticated proxy's address or network. After a save in **Configuration**,
+restart the worker to load the new settings. For CLI inspection in this mode,
+use `docker exec SERVICE sadoc --config /home/node/.sadoc/editable-config/config.toml status`.
 
 To test a local checkout with the same offline sandbox and service startup
 checks, run `deploy/check-image` from the repository root. Use

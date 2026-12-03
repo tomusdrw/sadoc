@@ -672,7 +672,8 @@ def cmd_serve(args, cfg, gh, state) -> int:
         cfg = replace(cfg, service=svc)
 
     notifier = _make_notifier(cfg, state, cfg.dry_run)
-    return serve(pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier))
+    path = Path(args.config) if args.config else config_mod.DEFAULT_CONFIG
+    return serve(pipeline.Worker(cfg, gh, state, log=_log, notifier=notifier), config_path=path)
 
 
 def cmd_status(args, cfg, gh, state) -> int:

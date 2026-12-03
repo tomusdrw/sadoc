@@ -10,6 +10,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 from threading import Event
 
 from . import detect, planner, workspaces
@@ -266,7 +267,7 @@ class Service:
         return True
 
 
-def serve(worker):
+def serve(worker, *, config_path: Path | None = None):
     state = worker.state
     with state.path.with_name(state.path.name + ".serve.lock").open("a") as lock:
         try:
@@ -294,7 +295,9 @@ def serve(worker):
             return key
 
         if hub is not None:
-            ui_server = UIServer(worker.cfg, state.path, hub, request_run=request_run)
+            ui_server = UIServer(
+                worker.cfg, state.path, hub, request_run=request_run, config_path=config_path
+            )
             try:
                 url = ui_server.start()
             except (OSError, ValueError) as exc:

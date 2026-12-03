@@ -41,22 +41,33 @@ sandbox=(--cap-drop ALL --security-opt no-new-privileges
 if [[ -n ${SADOC_APPARMOR_PROFILE:-} ]]; then
     sandbox+=(--security-opt "apparmor=$SADOC_APPARMOR_PROFILE")
 fi
-settings+=(--mount "type=bind,src=$config_dir/config.toml,dst=$data/config.toml,readonly")
+config_path=$data/config.toml
+launch=(serve)
+if [[ -n ${SADOC_EDITABLE_CONFIG_DIR:-} ]]; then
+    config_path=$data/editable-config/config.toml
+    # Mount the directory so atomic replacement persists on the daemon host.
+    # Keep it separate from the GitHub App key and other operator files.
+    settings+=(--mount "type=bind,src=$SADOC_EDITABLE_CONFIG_DIR,dst=$data/editable-config")
+    launch=(--config "$config_path" serve)
+else
+    settings+=(--mount "type=bind,src=$config_dir/config.toml,dst=$config_path,readonly")
+fi
 "${engine[@]}" run --rm --network none "${flags[@]}" "${sandbox[@]}" --entrypoint python3 \
     "$TARGET_IMAGE" /opt/sadoc/image-smoke.py
 
 # Exercise the configured identity and broker before interrupting the old worker.
 "${engine[@]}" run --rm -i --network none "${flags[@]}" "${sandbox[@]}" "${settings[@]}" \
-    --entrypoint python3 "$TARGET_IMAGE" - <<'PY_CHECK'
+    --entrypoint python3 "$TARGET_IMAGE" - "$config_path" <<'PY_CHECK'
 import os
 import secrets
 import stat
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from sadoc.config import load
 from sadoc.github_app import GitHubApp
 
-cfg = load()
+cfg = load(sys.argv[1])
 host = os.environ.get("SADOC_HOST_RECIPES") == "1"
 if not cfg.github_app_id or cfg.allow_containers != host:
     raise SystemExit("Set GitHub App mode and enable sandbox.allow_containers only for host recipes.")
@@ -103,7 +114,7 @@ fi
 candidate=$("${engine[@]}" create "${flags[@]}" "${network_flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
     "${sandbox[@]}" --env-file "$ENV_FILE" \
     --add-host host.docker.internal:host-gateway \
-    --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE")
+    --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE" "${launch[@]}")
 restore() {
     local result=$?
     trap - EXIT
@@ -132,7 +143,7 @@ import fcntl
 import sys
 from pathlib import Path
 from sadoc.config import load
-db = load().state_db
+db = load(sys.argv[1]).state_db
 path = db.with_name(db.name + ".serve.lock")
 try:
     if not any(path.samefile(fd) for fd in Path("/proc/1/fd").iterdir()):
@@ -144,7 +155,7 @@ except BlockingIOError:
 except FileNotFoundError:
     pass
 sys.exit(1)
-' 2>/dev/null; then ready=true; break; fi
+' "$config_path" 2>/dev/null; then ready=true; break; fi
     sleep 1
 done
 if [[ $ready != true ]]; then
