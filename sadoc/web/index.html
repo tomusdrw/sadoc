@@ -3,331 +3,314 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sadoc — The Star-book</title>
+  <title>Sadoc — Dependency Ledger</title>
   <link rel="icon" type="image/png" href="/assets/logo.png">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <div class="app-shell">
-    <aside class="sidebar" aria-label="Primary navigation">
-      <div class="brand">
-        <svg class="brand-stars-bg" viewBox="0 0 240 120" fill="none" aria-hidden="true">
-          <path d="M16 94 Q 88 22, 162 46 T 232 18" stroke="currentColor" stroke-width="1" stroke-dasharray="3 5" opacity="0.32"/>
-          <path d="M58 24 L60 30 L66 32 L60 34 L58 40 L56 34 L50 32 L56 30 Z" fill="currentColor" opacity="0.45"/>
-          <path d="M196 14 L198 19 L203 21 L198 23 L196 28 L194 23 L189 21 L194 19 Z" fill="currentColor" opacity="0.5"/>
-          <circle cx="122" cy="36" r="1.8" fill="currentColor" opacity="0.4"/>
-          <circle cx="218" cy="54" r="1.5" fill="currentColor" opacity="0.35"/>
-          <circle cx="34" cy="72" r="1.5" fill="currentColor" opacity="0.35"/>
-        </svg>
+  <div class="page-frame">
+    <!-- MASTHEAD & COLOPHON -->
+    <header class="masthead">
+      <div class="colophon-bar">
+        <div class="colophon-group">
+          <span class="colophon-item">
+            <span class="colophon-key">Window</span>
+            <span class="mono" id="meta-window">—</span>
+          </span>
+          <span class="colophon-sep" aria-hidden="true">/</span>
+          <span class="colophon-item">
+            <span class="colophon-key">Zone</span>
+            <span class="mono" id="meta-tz">—</span>
+          </span>
+          <span class="colophon-sep" aria-hidden="true">/</span>
+          <span class="colophon-item colophon-model">
+            <span class="colophon-key">Model</span>
+            <span class="mono truncate" id="meta-model" title="">—</span>
+          </span>
+          <span class="stamp stamp-ochre-solid hidden" id="dry-run-badge">DRY RUN</span>
+        </div>
 
-        <p class="brand-realm">From the havens of Middle-earth</p>
+        <div class="colophon-group colophon-actions">
+          <span class="conn-indicator mono" id="conn-indicator" data-state="connecting">
+            <span class="conn-mark" aria-hidden="true"></span>
+            <span id="conn-label">Connecting</span>
+          </span>
+          <span class="colophon-sep" aria-hidden="true">/</span>
+          <span class="last-sync mono" id="last-sync">Syncing…</span>
+          <button class="tool-btn" id="refresh-btn" type="button" title="Refresh now (r)">Refresh</button>
+          <button class="tool-btn" id="theme-toggle" type="button" title="Toggle Day / Night paper">
+            <span id="theme-label">Night</span>
+          </button>
+        </div>
+      </div>
 
-        <div class="brand-row">
-          <div class="brand-frame">
-            <img class="brand-logo" src="/assets/logo.png" alt="Sadoc" width="54" height="54">
+      <div class="masthead-main">
+        <div class="masthead-identity">
+          <div class="masthead-mark-wrap">
+            <img class="masthead-mark" src="/assets/logo.png" alt="Sadoc" width="46" height="46">
           </div>
-          <div class="brand-text">
-            <div class="brand-title-row">
-              <span class="brand-name" id="brand-name">Sadoc</span>
-              <span class="badge badge-gold-solid hidden" id="dry-run-badge">DRY RUN</span>
-            </div>
-            <div class="brand-ornament" aria-hidden="true">✦ &nbsp; ✦ &nbsp; ✦</div>
-            <p class="brand-tagline" id="brand-tagline">reading the signs, and the stars</p>
+          <div class="masthead-wording">
+            <h1 class="masthead-title" id="brand-name">Sadoc</h1>
+            <p class="masthead-tagline" id="brand-tagline">reading the signs, and the stars</p>
           </div>
         </div>
 
-        <div class="service-pill" id="service-pill" data-phase="starting">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span class="service-pill-label" id="service-phase-label">Charting the sky…</span>
+        <div class="service-readout" id="service-pill" data-phase="starting">
+          <span class="phase-glyph" aria-hidden="true"></span>
+          <span class="service-phase-label" id="service-phase-label">Starting</span>
           <span class="service-uptime mono" id="service-uptime"></span>
         </div>
       </div>
 
-      <nav class="nav-list">
-        <button class="nav-item active" data-view="overview" type="button">
-          <span class="nav-icon" aria-hidden="true">✦</span>
-          <span class="nav-label">Overview</span>
-        </button>
-        <button class="nav-item" data-view="queue" type="button">
-          <span class="nav-icon" aria-hidden="true">✧</span>
-          <span class="nav-label">Work Queue</span>
-          <span class="nav-count mono" id="nav-count-queue">0</span>
-        </button>
-        <button class="nav-item" data-view="prs" type="button">
-          <span class="nav-icon" aria-hidden="true">⎇</span>
-          <span class="nav-label">Pull Requests</span>
-          <span class="nav-count mono" id="nav-count-prs">0</span>
-        </button>
-        <button class="nav-item" data-view="repos" type="button">
-          <span class="nav-icon" aria-hidden="true">◈</span>
-          <span class="nav-label">Repositories</span>
-          <span class="nav-count mono" id="nav-count-repos">0</span>
-        </button>
-        <button class="nav-item" data-view="logs" type="button">
-          <span class="nav-icon" aria-hidden="true">❯_</span>
-          <span class="nav-label">Activity &amp; Logs</span>
-          <span class="nav-count mono" id="nav-count-logs">0</span>
-        </button>
+      <nav class="index-nav" aria-label="Primary navigation">
+        <div class="index-tabs">
+          <button class="index-tab active" data-view="overview" type="button">
+            <span class="index-num mono" aria-hidden="true">01</span>
+            <span class="index-label">Ledger</span>
+          </button>
+          <button class="index-tab" data-view="queue" type="button">
+            <span class="index-num mono" aria-hidden="true">02</span>
+            <span class="index-label">Queue</span>
+            <span class="index-count mono" id="nav-count-queue">0</span>
+          </button>
+          <button class="index-tab" data-view="prs" type="button">
+            <span class="index-num mono" aria-hidden="true">03</span>
+            <span class="index-label">Pull Requests</span>
+            <span class="index-count mono" id="nav-count-prs">0</span>
+          </button>
+          <button class="index-tab" data-view="repos" type="button">
+            <span class="index-num mono" aria-hidden="true">04</span>
+            <span class="index-label">Repositories</span>
+            <span class="index-count mono" id="nav-count-repos">0</span>
+          </button>
+          <button class="index-tab" data-view="logs" type="button">
+            <span class="index-num mono" aria-hidden="true">05</span>
+            <span class="index-label">Chronicle</span>
+            <span class="index-count mono" id="nav-count-logs">0</span>
+          </button>
+        </div>
+        <div class="index-sub mono" id="topbar-sub"></div>
       </nav>
+    </header>
 
-      <div class="sidebar-footer">
-        <div class="meta-block">
-          <div class="meta-row">
-            <span class="meta-key">Watch Window</span>
-            <span class="meta-val mono" id="meta-window">—</span>
-          </div>
-          <div class="meta-row">
-            <span class="meta-key">Realm Time</span>
-            <span class="meta-val mono" id="meta-tz">—</span>
-          </div>
-          <div class="meta-row">
-            <span class="meta-key">Model</span>
-            <span class="meta-val mono truncate" id="meta-model" title="">—</span>
-          </div>
+    <!-- MAIN FOLIO -->
+    <main class="folio">
+      <!-- 01: LEDGER (OVERVIEW) -->
+      <section class="view active" id="view-overview" aria-label="Ledger Overview">
+        <div class="dispatch-band" id="hero-card" data-active="false">
+          <div class="dispatch-empty">Opening ledger…</div>
         </div>
-        <div class="sidebar-controls">
-          <div class="conn-indicator" id="conn-indicator" data-state="connecting">
-            <span class="conn-dot"></span>
-            <span id="conn-label">Connecting</span>
-          </div>
-          <button class="theme-btn" id="theme-toggle" type="button" title="Switch between Parchment and Night Watch themes">
-            <span id="theme-icon">☾</span>
-            <span id="theme-label">Night Watch</span>
-          </button>
+
+        <div class="telemetry-strip" id="kpi-grid">
+          <article class="telemetry-cell">
+            <div class="telemetry-head">
+              <span class="telemetry-label">Daily PR Budget</span>
+              <span class="telemetry-meta mono" id="kpi-budget-day">—</span>
+            </div>
+            <div class="telemetry-value" id="kpi-budget-val">0 / 0</div>
+            <div class="meter-track" id="kpi-budget-meter"><div class="meter-fill"></div></div>
+            <div class="telemetry-foot" id="kpi-budget-foot">—</div>
+          </article>
+
+          <article class="telemetry-cell">
+            <div class="telemetry-head">
+              <span class="telemetry-label">Open Pull Requests</span>
+              <span class="telemetry-meta mono" id="kpi-prs-merged">0 merged</span>
+            </div>
+            <div class="telemetry-value" id="kpi-prs-val">0</div>
+            <div class="seg-meter" id="kpi-prs-bar"></div>
+            <div class="telemetry-foot" id="kpi-prs-foot">—</div>
+          </article>
+
+          <article class="telemetry-cell">
+            <div class="telemetry-head">
+              <span class="telemetry-label">Outdated Packages</span>
+              <span class="telemetry-meta mono" id="kpi-deps-repos">0 repos</span>
+            </div>
+            <div class="telemetry-value" id="kpi-deps-val">0</div>
+            <div class="seg-meter" id="kpi-deps-bar"></div>
+            <div class="telemetry-foot" id="kpi-deps-foot">—</div>
+          </article>
+
+          <article class="telemetry-cell">
+            <div class="telemetry-head">
+              <span class="telemetry-label">Queue &amp; 24h Runs</span>
+              <span class="telemetry-meta mono" id="kpi-queue-24h">0 runs (24h)</span>
+            </div>
+            <div class="telemetry-value" id="kpi-queue-val">0</div>
+            <div class="seg-meter" id="kpi-queue-bar"></div>
+            <div class="telemetry-foot" id="kpi-queue-foot">—</div>
+          </article>
         </div>
-      </div>
-    </aside>
 
-    <main class="main-area">
-      <header class="topbar">
-        <div class="topbar-left">
-          <span class="topbar-star" aria-hidden="true">✦</span>
-          <h1 class="view-title" id="view-title">Overview</h1>
-          <span class="topbar-divider" aria-hidden="true">·</span>
-          <span class="topbar-sub" id="topbar-sub">The Star-book Ledger</span>
-        </div>
-        <div class="topbar-right">
-          <span class="last-sync mono" id="last-sync">Syncing…</span>
-          <button class="btn btn-subtle" id="refresh-btn" type="button" title="Refresh now (r)">
-            ↻ Refresh
-          </button>
-        </div>
-      </header>
-
-      <div class="content-wrap">
-        <!-- OVERVIEW VIEW -->
-        <section class="view active" id="view-overview" aria-label="Overview">
-          <div class="hero-card" id="hero-card">
-            <div class="hero-empty">Consulting the Star-book…</div>
-          </div>
-
-          <div class="kpi-grid" id="kpi-grid">
-            <article class="kpi-card">
-              <div class="kpi-head">
-                <span class="kpi-label">Daily PR Budget</span>
-                <span class="kpi-sub mono" id="kpi-budget-day">—</span>
-              </div>
-              <div class="kpi-value mono" id="kpi-budget-val">0 / 0</div>
-              <div class="progress-track"><div class="progress-fill" id="kpi-budget-bar"></div></div>
-              <div class="kpi-foot" id="kpi-budget-foot">—</div>
-            </article>
-
-            <article class="kpi-card">
-              <div class="kpi-head">
-                <span class="kpi-label">Open Pull Requests</span>
-                <span class="kpi-sub" id="kpi-prs-merged">0 merged</span>
-              </div>
-              <div class="kpi-value mono" id="kpi-prs-val">0</div>
-              <div class="seg-bar" id="kpi-prs-bar"></div>
-              <div class="kpi-foot" id="kpi-prs-foot">—</div>
-            </article>
-
-            <article class="kpi-card">
-              <div class="kpi-head">
-                <span class="kpi-label">Outdated Dependencies</span>
-                <span class="kpi-sub" id="kpi-deps-repos">0 repos in scope</span>
-              </div>
-              <div class="kpi-value mono" id="kpi-deps-val">0</div>
-              <div class="seg-bar" id="kpi-deps-bar"></div>
-              <div class="kpi-foot" id="kpi-deps-foot">—</div>
-            </article>
-
-            <article class="kpi-card">
-              <div class="kpi-head">
-                <span class="kpi-label">Trail Queue</span>
-                <span class="kpi-sub" id="kpi-queue-24h">0 attempts (24h)</span>
-              </div>
-              <div class="kpi-value mono" id="kpi-queue-val">0</div>
-              <div class="seg-bar" id="kpi-queue-bar"></div>
-              <div class="kpi-foot" id="kpi-queue-foot">—</div>
-            </article>
-          </div>
-
-          <div class="two-col">
-            <section class="panel">
-              <div class="panel-head">
-                <h2><span class="head-star" aria-hidden="true">✦</span> Up Next on the Trail</h2>
-                <button class="link-btn" data-jump="queue" type="button">Full schedule →</button>
-              </div>
-              <div class="panel-body" id="overview-queue"></div>
+        <div class="broadsheet">
+          <div class="broadsheet-main">
+            <section class="ledger-section">
+              <header class="section-bar">
+                <h2>Open Pull Requests</h2>
+                <button class="inline-action" data-jump="prs" type="button">All pull requests →</button>
+              </header>
+              <div class="ledger-list" id="overview-prs"></div>
             </section>
 
-            <section class="panel panel-stream">
-              <div class="panel-head">
-                <h2><span class="head-star" aria-hidden="true">✦</span> Star-watch Stream</h2>
-                <button class="link-btn" data-jump="logs" type="button">Open chronicle →</button>
-              </div>
-              <div class="terminal terminal-mini" id="overview-logs"></div>
+            <section class="ledger-section">
+              <header class="section-bar">
+                <h2>Up Next in Queue</h2>
+                <button class="inline-action" data-jump="queue" type="button">Full schedule →</button>
+              </header>
+              <div class="ledger-list" id="overview-queue"></div>
+            </section>
+
+            <section class="ledger-section">
+              <header class="section-bar">
+                <h2>Recent Runs</h2>
+                <button class="inline-action" data-jump="attempts" type="button">Full history →</button>
+              </header>
+              <div class="ledger-list" id="overview-attempts"></div>
             </section>
           </div>
 
-          <div class="two-col">
-            <section class="panel">
-              <div class="panel-head">
-                <h2><span class="head-star" aria-hidden="true">✦</span> Open Dispatches</h2>
-                <button class="link-btn" data-jump="prs" type="button">All pull requests →</button>
-              </div>
-              <div class="panel-body" id="overview-prs"></div>
+          <aside class="broadsheet-rail" aria-label="Live service output">
+            <section class="wire-frame">
+              <header class="wire-bar">
+                <div class="wire-title-group">
+                  <h2>Live Wire</h2>
+                  <span class="wire-hint mono">tail · 40 lines</span>
+                </div>
+                <button class="inline-action inline-action-dark" data-jump="logs" type="button">Expand →</button>
+              </header>
+              <div class="terminal terminal-rail" id="overview-logs"></div>
             </section>
+          </aside>
+        </div>
+      </section>
 
-            <section class="panel">
-              <div class="panel-head">
-                <h2><span class="head-star" aria-hidden="true">✦</span> Recent Attempts</h2>
-                <button class="link-btn" data-jump="attempts" type="button">Full history →</button>
-              </div>
-              <div class="panel-body" id="overview-attempts"></div>
-            </section>
+      <!-- 02: QUEUE -->
+      <section class="view" id="view-queue" aria-label="Work Queue">
+        <div class="filter-bar">
+          <div class="filter-tabs" id="queue-status-chips">
+            <button class="filter-tab active" data-qstatus="all" type="button">All <span class="mono" data-count="total">0</span></button>
+            <button class="filter-tab" data-qstatus="running" type="button">Running <span class="mono" data-count="running">0</span></button>
+            <button class="filter-tab" data-qstatus="ready" type="button">Ready <span class="mono" data-count="ready">0</span></button>
+            <button class="filter-tab" data-qstatus="scheduled" type="button">Scheduled <span class="mono" data-count="scheduled">0</span></button>
+            <button class="filter-tab" data-qstatus="retrying" type="button">Retrying <span class="mono" data-count="retrying">0</span></button>
+            <button class="filter-tab" data-qstatus="blocked" type="button">Blocked <span class="mono" data-count="blocked">0</span></button>
           </div>
-        </section>
-
-        <!-- QUEUE VIEW -->
-        <section class="view" id="view-queue" aria-label="Work Queue">
-          <div class="toolbar">
-            <div class="chip-group" id="queue-status-chips">
-              <button class="chip active" data-qstatus="all" type="button">All <span class="mono" data-count="total">0</span></button>
-              <button class="chip" data-qstatus="running" type="button">Running <span class="mono" data-count="running">0</span></button>
-              <button class="chip" data-qstatus="ready" type="button">Ready <span class="mono" data-count="ready">0</span></button>
-              <button class="chip" data-qstatus="scheduled" type="button">Scheduled <span class="mono" data-count="scheduled">0</span></button>
-              <button class="chip" data-qstatus="retrying" type="button">Retrying <span class="mono" data-count="retrying">0</span></button>
-              <button class="chip" data-qstatus="blocked" type="button">Blocked <span class="mono" data-count="blocked">0</span></button>
+          <div class="filter-controls">
+            <div class="kind-switch" id="queue-kind-seg">
+              <button class="kind-btn active" data-qkind="all" type="button">All</button>
+              <button class="kind-btn" data-qkind="update" type="button">Update</button>
+              <button class="kind-btn" data-qkind="monitor" type="button">Monitor</button>
+              <button class="kind-btn" data-qkind="scan" type="button">Scan</button>
             </div>
-            <div class="toolbar-right">
-              <div class="seg-control" id="queue-kind-seg">
-                <button class="seg-btn active" data-qkind="all" type="button">All</button>
-                <button class="seg-btn" data-qkind="update" type="button">Update</button>
-                <button class="seg-btn" data-qkind="monitor" type="button">Monitor</button>
-                <button class="seg-btn" data-qkind="scan" type="button">Scan</button>
-              </div>
-              <input class="search-input" id="queue-search" type="search" placeholder="Filter repo, reason… (/)">
-            </div>
+            <input class="field-input" id="queue-search" type="search" placeholder="Filter repo, reason… (/)">
           </div>
-          <div class="panel">
-            <div class="table-wrap" id="queue-table-wrap"></div>
-          </div>
-        </section>
+        </div>
+        <div class="table-sheet" id="queue-table-wrap"></div>
+      </section>
 
-        <!-- PULL REQUESTS VIEW -->
-        <section class="view" id="view-prs" aria-label="Pull Requests">
-          <div class="toolbar">
-            <div class="chip-group" id="pr-state-chips">
-              <button class="chip active" data-prstate="open" type="button">Open <span class="mono" data-count="open">0</span></button>
-              <button class="chip" data-prstate="merged" type="button">Merged <span class="mono" data-count="merged">0</span></button>
-              <button class="chip" data-prstate="closed" type="button">Closed <span class="mono" data-count="closed">0</span></button>
-              <button class="chip" data-prstate="all" type="button">All <span class="mono" data-count="all">0</span></button>
-            </div>
-            <div class="toolbar-right">
-              <input class="search-input" id="pr-search" type="search" placeholder="Search repo, title, #number… (/)">
-            </div>
+      <!-- 03: PULL REQUESTS -->
+      <section class="view" id="view-prs" aria-label="Pull Requests">
+        <div class="filter-bar">
+          <div class="filter-tabs" id="pr-state-chips">
+            <button class="filter-tab active" data-prstate="open" type="button">Open <span class="mono" data-count="open">0</span></button>
+            <button class="filter-tab" data-prstate="merged" type="button">Merged <span class="mono" data-count="merged">0</span></button>
+            <button class="filter-tab" data-prstate="closed" type="button">Closed <span class="mono" data-count="closed">0</span></button>
+            <button class="filter-tab" data-prstate="all" type="button">All <span class="mono" data-count="all">0</span></button>
           </div>
-          <div class="panel">
-            <div class="table-wrap" id="prs-table-wrap"></div>
+          <div class="filter-controls">
+            <input class="field-input" id="pr-search" type="search" placeholder="Filter repo, title, #number… (/)">
           </div>
-        </section>
+        </div>
+        <div class="table-sheet" id="prs-table-wrap"></div>
+      </section>
 
-        <!-- REPOSITORIES VIEW -->
-        <section class="view" id="view-repos" aria-label="Repositories">
-          <div class="toolbar">
-            <div class="chip-group" id="repo-scope-chips">
-              <button class="chip active" data-rscope="in" type="button">In Scope <span class="mono" data-count="in">0</span></button>
-              <button class="chip" data-rscope="out" type="button">Excluded <span class="mono" data-count="out">0</span></button>
-              <button class="chip" data-rscope="all" type="button">All <span class="mono" data-count="all">0</span></button>
-            </div>
-            <div class="toolbar-right">
-              <select class="select-input" id="repo-sort" aria-label="Sort repositories">
-                <option value="outdated">Sort: Most outdated</option>
-                <option value="name">Sort: Name (A–Z)</option>
-                <option value="scanned">Sort: Recently scanned</option>
-              </select>
-              <input class="search-input" id="repo-search" type="search" placeholder="Search repository… (/)">
-            </div>
+      <!-- 04: REPOSITORIES -->
+      <section class="view" id="view-repos" aria-label="Repositories">
+        <div class="filter-bar">
+          <div class="filter-tabs" id="repo-scope-chips">
+            <button class="filter-tab active" data-rscope="in" type="button">In Scope <span class="mono" data-count="in">0</span></button>
+            <button class="filter-tab" data-rscope="out" type="button">Excluded <span class="mono" data-count="out">0</span></button>
+            <button class="filter-tab" data-rscope="all" type="button">All <span class="mono" data-count="all">0</span></button>
           </div>
-          <div class="panel">
-            <div class="table-wrap" id="repos-table-wrap"></div>
+          <div class="filter-controls">
+            <select class="field-select" id="repo-sort" aria-label="Sort repositories">
+              <option value="outdated">Sort: Most outdated</option>
+              <option value="name">Sort: Name (A–Z)</option>
+              <option value="scanned">Sort: Recently scanned</option>
+            </select>
+            <input class="field-input" id="repo-search" type="search" placeholder="Filter repository… (/)">
           </div>
-        </section>
+        </div>
+        <div class="table-sheet" id="repos-table-wrap"></div>
+      </section>
 
-        <!-- ACTIVITY & LOGS VIEW -->
-        <section class="view" id="view-logs" aria-label="Activity and Logs">
-          <div class="toolbar">
-            <div class="seg-control" id="activity-tabs">
-              <button class="seg-btn active" data-atab="console" type="button">Live Console</button>
-              <button class="seg-btn" data-atab="events" type="button">Persisted Events</button>
-              <button class="seg-btn" data-atab="attempts" type="button">Attempts</button>
-              <button class="seg-btn" data-atab="notifications" type="button">Notifications</button>
-            </div>
-            <div class="toolbar-right" id="activity-controls">
-              <select class="select-input" id="log-level-filter" aria-label="Filter by level">
-                <option value="all">Level: All</option>
-                <option value="info">Info</option>
-                <option value="warning">Warning</option>
-                <option value="error">Error</option>
-              </select>
-              <select class="select-input hidden" id="attempt-status-filter" aria-label="Filter by status">
-                <option value="all">Status: All</option>
-                <option value="pr_opened">PR Opened</option>
-                <option value="failed">Failed</option>
-                <option value="skipped">Skipped</option>
-                <option value="running">Running</option>
-                <option value="dry-run">Dry Run</option>
-              </select>
-              <input class="search-input" id="activity-search" type="search" placeholder="Filter repo or text… (/)">
-              <button class="btn btn-subtle" id="log-autoscroll-btn" type="button">Auto-scroll: On</button>
-            </div>
+      <!-- 05: CHRONICLE (ACTIVITY & LOGS) -->
+      <section class="view" id="view-logs" aria-label="Chronicle and Logs">
+        <div class="filter-bar">
+          <div class="filter-tabs" id="activity-tabs">
+            <button class="filter-tab active" data-atab="console" type="button">Live Wire</button>
+            <button class="filter-tab" data-atab="events" type="button">Events</button>
+            <button class="filter-tab" data-atab="attempts" type="button">Attempts</button>
+            <button class="filter-tab" data-atab="notifications" type="button">Notifications</button>
           </div>
+          <div class="filter-controls" id="activity-controls">
+            <select class="field-select" id="log-level-filter" aria-label="Filter by level">
+              <option value="all">Level: All</option>
+              <option value="info">Info</option>
+              <option value="warning">Warning</option>
+              <option value="error">Error</option>
+            </select>
+            <select class="field-select hidden" id="attempt-status-filter" aria-label="Filter by status">
+              <option value="all">Status: All</option>
+              <option value="pr_opened">PR Opened</option>
+              <option value="failed">Failed</option>
+              <option value="skipped">Skipped</option>
+              <option value="running">Running</option>
+              <option value="dry-run">Dry Run</option>
+            </select>
+            <input class="field-input" id="activity-search" type="search" placeholder="Filter repo or text… (/)">
+            <button class="tool-btn" id="log-autoscroll-btn" type="button">Auto-scroll: On</button>
+          </div>
+        </div>
 
-          <div class="panel panel-stream" id="panel-console">
-            <div class="terminal terminal-full" id="console-output"></div>
-          </div>
+        <div class="wire-frame wire-frame-full" id="panel-console">
+          <div class="terminal terminal-full" id="console-output"></div>
+        </div>
 
-          <div class="panel hidden" id="panel-events">
-            <div class="table-wrap" id="events-table-wrap"></div>
-          </div>
+        <div class="table-sheet hidden" id="panel-events">
+          <div id="events-table-wrap"></div>
+        </div>
 
-          <div class="panel hidden" id="panel-attempts">
-            <div class="table-wrap" id="attempts-table-wrap"></div>
-          </div>
+        <div class="table-sheet hidden" id="panel-attempts">
+          <div id="attempts-table-wrap"></div>
+        </div>
 
-          <div class="panel hidden" id="panel-notifications">
-            <div class="table-wrap" id="notifications-table-wrap"></div>
-          </div>
-        </section>
-      </div>
+        <div class="table-sheet hidden" id="panel-notifications">
+          <div id="notifications-table-wrap"></div>
+        </div>
+      </section>
     </main>
+
+    <footer class="folio-foot mono">
+      <span>Keys: <kbd>1</kbd>–<kbd>5</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
+      <span id="view-title" class="sr-only">Ledger</span>
+    </footer>
   </div>
 
-  <!-- SLIDE-OVER DETAIL DRAWER -->
+  <!-- FOLIO INSPECTOR DRAWER -->
   <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
   <aside class="drawer hidden" id="detail-drawer" aria-label="Details inspector">
-    <div class="drawer-head">
+    <header class="drawer-head">
       <div class="drawer-head-text">
-        <div class="drawer-eyebrow" id="drawer-eyebrow">Star-book Entry</div>
+        <div class="drawer-eyebrow mono" id="drawer-eyebrow">Entry</div>
         <h2 class="drawer-title" id="drawer-title">—</h2>
       </div>
       <div class="drawer-actions">
-        <a class="btn btn-gold-outline hidden" id="drawer-ext-link" href="#" target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>
-        <button class="icon-btn icon-btn-header" id="drawer-close" type="button" aria-label="Close details">✕</button>
+        <a class="tool-btn tool-btn-ink hidden" id="drawer-ext-link" href="#" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <button class="icon-btn" id="drawer-close" type="button" aria-label="Close details">×</button>
       </div>
-    </div>
+    </header>
     <div class="drawer-tabs" id="drawer-tabs"></div>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
@@ -335,15 +318,15 @@
   <!-- AUTH GATE MODAL (shown only when SADOC_UI_TOKEN is enabled) -->
   <div class="auth-backdrop hidden" id="auth-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <form class="auth-card" id="auth-form">
-      <div class="auth-head">
-        <div class="drawer-eyebrow">✦ Protected Star-book</div>
-        <h2 class="drawer-title" id="auth-title">Enter Access Token</h2>
-      </div>
+      <header class="auth-head">
+        <div class="auth-eyebrow mono">Authentication required</div>
+        <h2 class="auth-title" id="auth-title">Unlock Sadoc</h2>
+      </header>
       <div class="auth-body">
-        <p class="auth-desc">This Sadoc service requires the <code>SADOC_UI_TOKEN</code> secret to view live status and transcripts.</p>
-        <input class="search-input auth-input" id="auth-token-input" type="password" autocomplete="current-password" placeholder="SADOC_UI_TOKEN" required>
+        <p class="auth-desc">This instance requires the <code>SADOC_UI_TOKEN</code> secret to read live status and transcripts.</p>
+        <input class="field-input auth-input" id="auth-token-input" type="password" autocomplete="current-password" placeholder="SADOC_UI_TOKEN" required>
         <div class="auth-error hidden" id="auth-error"></div>
-        <button class="btn auth-submit" type="submit">Unlock Console</button>
+        <button class="tool-btn auth-submit" type="submit">Unlock</button>
       </div>
     </form>
   </div>
