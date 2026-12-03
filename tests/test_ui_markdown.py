@@ -199,6 +199,8 @@ _ATOMS = [
     *("[", "]", "(", ")", "![", "<", ">", "|", "|---|", ":--", '"', "'", "&"),
     *("https://a.example/c_d", "mailto:a@b", "javascript:alert(1)", "<script>", " onerror="),
     *("x", "word ", "<a href=x>", "&lt;"),
+    # Link destinations next to code spans and autolinks.
+    *("](", "[a](https://x/", "<https://y>", "`id`"),
 ]
 _TAGS = {"p", "br", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "del"}
 _TAGS |= {
@@ -221,17 +223,38 @@ _ATTRS = re.compile(
 )
 
 
+def _assert_own_markup(source: str, html: str) -> None:
+    assert "\x00" not in html, source
+    for tag in re.findall(r"<[^>]*>", html):
+        m = re.fullmatch(r"<(/?)([a-z][a-z0-9]*)(?: (.*))?>", tag)
+        assert m and m[2] in _TAGS, (tag, source)
+        assert not m[3] or (not m[1] and _ATTRS.fullmatch(m[3])), (tag, source)
+    text = re.sub(r"<[^>]*>", "", html)
+    assert "<" not in text and ">" not in text, source
+
+
 def test_random_input_only_ever_produces_the_renderers_own_markup():
     rng = random.Random(20261203)
     sources = ["".join(rng.choice(_ATOMS) for _ in range(rng.randrange(40))) for _ in range(3000)]
     for source, html in zip(sources, render(*sources), strict=True):
-        assert "\x00" not in html, source
-        for tag in re.findall(r"<[^>]*>", html):
-            m = re.fullmatch(r"<(/?)([a-z][a-z0-9]*)(?: (.*))?>", tag)
-            assert m and m[2] in _TAGS, (tag, source)
-            assert not m[3] or (not m[1] and _ATTRS.fullmatch(m[3])), (tag, source)
-        text = re.sub(r"<[^>]*>", "", html)
-        assert "<" not in text and ">" not in text, source
+        _assert_own_markup(source, html)
+
+
+def test_code_spans_and_autolinks_never_end_up_inside_an_href():
+    sources = (
+        "[a](https://x/`id`)",
+        "[a](https://x/<https://y>)",
+        "<https://x/`id`>",
+        "<https://x/<https://y>>",
+    )
+    for source, html in zip(sources, render(*sources), strict=True):
+        _assert_own_markup(source, html)
+        for href in re.findall(r'href="([^"]*)"', html):
+            assert "<" not in href and "&quot;" not in href, (href, source)
+    code_in_link, autolink_in_link, code_in_autolink, _ = render(*sources)
+    assert "<code>id</code>" in code_in_link
+    assert '<a href="https://y"' in autolink_in_link
+    assert "<code>id</code>" in code_in_autolink
 
 
 def test_the_ui_loads_the_renderer_before_the_app_and_uses_it_for_notes():

@@ -32,9 +32,10 @@
       .replace(/'/g, "&#39;");
   }
 
+  // A URL holding a stash marker would have HTML restored into its attribute.
   function safeHref(url) {
     const href = String(url || "").trim();
-    return /^(?:https?:\/\/|mailto:)[^\s]+$/i.test(href) ? href : "";
+    return /^(?:https?:\/\/|mailto:)[^\s\u0000]+$/i.test(href) ? href : "";
   }
 
   function anchor(url, labelHtml) {
@@ -87,10 +88,12 @@
     });
     out = out.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, (_, ch) => hold(esc(ch)));
 
+    // URLs never span a stash marker: a code span or autolink inside a link
+    // destination wins, as in CommonMark, and the text stays text.
     if (links) {
-      out = out.replace(/<((?:https?:\/\/|mailto:)[^\s<>]+)>/gi, (_, url) => hold(anchor(url, esc(url))));
+      out = out.replace(/<((?:https?:\/\/|mailto:)[^\s<>\u0000]+)>/gi, (_, url) => hold(anchor(url, esc(url))));
       out = out.replace(
-        /(!?)\[((?:[^[\]]|\[[^[\]]*\])*)\]\(\s*<?([^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g,
+        /(!?)\[((?:[^[\]]|\[[^[\]]*\])*)\]\(\s*<?([^\s()<>\u0000]*(?:\([^\s()<>\u0000]*\)[^\s()<>\u0000]*)*)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g,
         (_, bang, label, url) => hold(anchor(url, inline(label, stash, false))),
       );
       out = out.replace(/\bhttps?:\/\/[^\s<>\u0000]+/gi, (match) => {
