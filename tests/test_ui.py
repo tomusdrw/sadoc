@@ -986,3 +986,266 @@ def test_run_endpoint_requires_auth_and_explicit_action_header(tmp_path):
         submit.assert_called_once_with("scan:o/a")
     finally:
         server.stop()
+
+
+def test_ui_static_assets_preserve_palette_bindings_and_accessibility():
+    import re
+    from pathlib import Path
+
+    from sadoc import email_template
+
+    web_dir = Path(__file__).resolve().parent.parent / "sadoc" / "web"
+    html = (web_dir / "index.html").read_text(encoding="utf-8")
+    css = (web_dir / "app.css").read_text(encoding="utf-8")
+    js = (web_dir / "app.js").read_text(encoding="utf-8")
+
+    # Every static DOM id queried by app.js must exist in index.html.
+    html_ids = set(re.findall(r'id="([^"]+)"', html))
+    js_ids = set(re.findall(r'\$\("([^"]+)"\)', js))
+    assert js_ids - html_ids - {"hero-elapsed"} == set()
+
+    # #view-title must stay outside <footer class="folio-foot"> (hidden <= 720px).
+    footer_match = re.search(r'<footer class="folio-foot[^"]*">.*?</footer>', html, re.S)
+    assert footer_match is not None
+    assert 'id="view-title"' not in footer_match.group(0)
+    assert 'id="view-title"' in html
+    assert 'data-view="overview" aria-current="page"' in html
+
+    # Shared palette tokens stay aligned with sadoc/email_template.py.
+    assert f"--gold-bright: {email_template.GOLD};" in css
+    assert f"--parchment-pure: {email_template.PAPER};" in css
+    assert "--forest: #244538;" in css
+    assert "email_template.py" in css
+
+
+def test_ui_frontend_shortcuts_and_budget_meter():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+
+    web_dir = Path(__file__).resolve().parent.parent / "sadoc" / "web"
+    harness = textwrap.dedent(
+        """
+        const assert = require("node:assert/strict");
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const vm = require("node:vm");
+
+        const webDir = process.argv[1];
+        const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+        const js = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+
+        function makeClassList(initial = "") {
+          const set = new Set(initial.split(/\\s+/).filter(Boolean));
+          return {
+            add: (...c) => c.forEach((x) => set.add(x)),
+            remove: (...c) => c.forEach((x) => set.delete(x)),
+            toggle: (c, force) => {
+              const on = force === undefined ? !set.has(c) : Boolean(force);
+              if (on) set.add(c);
+              else set.delete(c);
+              return on;
+            },
+            contains: (c) => set.has(c),
+          };
+        }
+
+        function makeEl(tag, attrs = {}) {
+          const listeners = {};
+          const attrMap = { ...attrs };
+          const dataset = {};
+          for (const [k, v] of Object.entries(attrs)) {
+            if (k.startsWith("data-")) {
+              const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+              dataset[camel] = v;
+            }
+          }
+          const el = {
+            tagName: tag.toUpperCase(),
+            id: attrs.id || "",
+            className: attrs.class || "",
+            classList: makeClassList(attrs.class || ""),
+            dataset,
+            style: {},
+            textContent: "",
+            innerHTML: "",
+            value: "",
+            disabled: false,
+            scrollTop: 0,
+            scrollHeight: 0,
+            focused: false,
+            focus() { this.focused = true; },
+            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+            dispatch(ev, obj = {}) { (listeners[ev] || []).forEach((fn) => fn(obj)); },
+            setAttribute(k, v) { attrMap[k] = String(v); },
+            getAttribute(k) { return k in attrMap ? attrMap[k] : null; },
+            removeAttribute(k) { delete attrMap[k]; },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            closest() { return null; },
+          };
+          return el;
+        }
+
+        const elementsById = new Map();
+        const indexTabs = [];
+        const views = [];
+        for (const match of html.matchAll(/<([a-z0-9]+)([^>]*)>/gi)) {
+          const tag = match[1];
+          const rawAttrs = match[2];
+          const attrs = {};
+          for (const am of rawAttrs.matchAll(/([a-z0-9-]+)="([^"]*)"/gi)) {
+            attrs[am[1]] = am[2];
+          }
+          const el = makeEl(tag, attrs);
+          if (attrs.id) elementsById.set(attrs.id, el);
+          if (el.classList.contains("index-tab")) indexTabs.push(el);
+          if (el.classList.contains("view")) views.push(el);
+        }
+
+        const docListeners = {};
+        const document = {
+          hidden: false,
+          activeElement: null,
+          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          body: makeEl("body"),
+          getElementById: (id) => elementsById.get(id) || null,
+          querySelector: () => null,
+          querySelectorAll: (sel) => {
+            if (sel === ".index-tab") return indexTabs;
+            if (sel === ".view") return views;
+            return [];
+          },
+          addEventListener(ev, fn) { (docListeners[ev] ||= []).push(fn); },
+        };
+
+        let budgetPayload = { day: "2026-12-03", used: 3, limit: 6, remaining: 3 };
+        let fetchCount = 0;
+
+        function makeOverview() {
+          return {
+            service: {
+              phase: "idle",
+              started_at: 1000,
+              uptime_seconds: 10,
+              window: "22:00-06:00",
+              timezone: "UTC",
+              window_open: true,
+              dry_run: false,
+              models: { base: { model: "test-model" } },
+            },
+            active_job: null,
+            next_due_at: null,
+            budget: budgetPayload,
+            counts: { attempts_24h: {} },
+            next_jobs: [],
+            recent_attempts: [],
+            open_prs: [],
+          };
+        }
+
+        const sandbox = {
+          console,
+          URLSearchParams,
+          AbortController,
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 0,
+          clearInterval: () => {},
+          Date,
+          Math,
+          Number,
+          String,
+          Array,
+          Object,
+          Set,
+          JSON,
+          encodeURIComponent,
+          localStorage: { getItem: () => null, setItem: () => {} },
+          EventSource: class { addEventListener() {} close() {} },
+          fetch: async (url) => {
+            fetchCount += 1;
+            const body = url.startsWith("/api/overview")
+              ? makeOverview()
+              : { summary: {}, counts: {}, items: [] };
+            return { ok: true, status: 200, json: async () => body };
+          },
+          document,
+        };
+        sandbox.window = sandbox;
+
+        async function run() {
+          vm.runInNewContext(js, sandbox, { filename: "app.js" });
+          await new Promise((r) => setTimeout(r, 25));
+
+          // 1. Notched budget meter for limit <= 12 (6 slots, 3 filled)
+          const meter = elementsById.get("kpi-budget-meter");
+          assert.equal(meter.className, "slot-notches");
+          assert.equal((meter.innerHTML.match(/class="slot-notch filled"/g) || []).length, 3);
+          assert.equal((meter.innerHTML.match(/class="slot-notch"/g) || []).length, 3);
+
+          // 2. Re-render updates notched meter cleanly (5 of 6 filled)
+          budgetPayload = { day: "2026-12-03", used: 5, limit: 6, remaining: 1 };
+          elementsById.get("refresh-btn").dispatch("click");
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(meter.className, "slot-notches");
+          assert.equal((meter.innerHTML.match(/class="slot-notch filled"/g) || []).length, 5);
+
+          // 3. Proportional bar for limit > 12 (5 / 20 -> 25%)
+          budgetPayload = { day: "2026-12-03", used: 5, limit: 20, remaining: 15 };
+          elementsById.get("refresh-btn").dispatch("click");
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(meter.className, "meter-track");
+          assert.match(meter.innerHTML, /width:25%/);
+
+          // 4. Limit 0 renders empty bar without NaN
+          budgetPayload = { day: "2026-12-03", used: 0, limit: 0, remaining: 0 };
+          elementsById.get("refresh-btn").dispatch("click");
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(meter.className, "meter-track");
+          assert.match(meter.innerHTML, /width:0%/);
+
+          // 5. Digit shortcuts 1-5 switch views, update #view-title and aria-current
+          const sendKey = (ev) => (docListeners.keydown || []).forEach((fn) => fn({ preventDefault() {}, ...ev }));
+          sendKey({ key: "3" });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(elementsById.get("view-title").textContent, "Pull Requests");
+          assert.equal(indexTabs.find((t) => t.dataset.view === "prs").getAttribute("aria-current"), "page");
+          assert.equal(indexTabs.find((t) => t.dataset.view === "overview").getAttribute("aria-current"), null);
+
+          // 6. Modifier keys are ignored (Ctrl+1, Meta+2, Alt+4, Ctrl+r)
+          const beforeCount = fetchCount;
+          sendKey({ key: "1", ctrlKey: true });
+          sendKey({ key: "2", metaKey: true });
+          sendKey({ key: "4", altKey: true });
+          sendKey({ key: "r", ctrlKey: true });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(elementsById.get("view-title").textContent, "Pull Requests");
+          assert.equal(fetchCount, beforeCount);
+
+          // 7. Focused INPUT ignores single-key shortcuts
+          document.activeElement = { tagName: "INPUT" };
+          sendKey({ key: "1" });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(elementsById.get("view-title").textContent, "Pull Requests");
+          document.activeElement = null;
+        }
+
+        run().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+    )
+
+    result = subprocess.run(
+        [node, "-e", harness, str(web_dir)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

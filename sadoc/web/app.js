@@ -101,69 +101,69 @@
     });
   }
 
-  function badge(text, tone = "muted") {
-    return `<span class="badge badge-${tone}">${esc(text)}</span>`;
+  function stamp(text, tone = "muted") {
+    return `<span class="stamp stamp-${tone}">${esc(text)}</span>`;
   }
 
-  function tierBadge(tier) {
+  function tierStamp(tier) {
     const t = String(tier || "?").toUpperCase();
     const map = {
-      A: ["Tier A · Patch/Minor", "ok"],
+      A: ["Tier A", "ok"],
       B: ["Tier B · Major", "warn"],
       C: ["Tier C · Security", "danger"],
       D: ["Tier D · Doctor", "violet"],
     };
     const [label, tone] = map[t] || [`Tier ${t}`, "muted"];
-    return badge(label, tone);
+    return stamp(label, tone);
   }
 
-  function kindBadge(kind, priorityLabel) {
-    if (kind === "monitor") return badge("monitor", "info");
-    if (kind === "scan") return badge("scan", "muted");
-    if (priorityLabel === "security") return badge("security", "danger");
-    if (priorityLabel === "toolchain") return badge("toolchain", "violet");
-    if (priorityLabel === "major") return badge("major", "warn");
-    return badge("update", "ok");
+  function kindStamp(kind, priorityLabel) {
+    if (kind === "monitor") return stamp("monitor", "info");
+    if (kind === "scan") return stamp("scan", "muted");
+    if (priorityLabel === "security") return stamp("security", "danger");
+    if (priorityLabel === "toolchain") return stamp("toolchain", "violet");
+    if (priorityLabel === "major") return stamp("major", "warn");
+    return stamp("update", "ok");
   }
 
-  function jobStatusBadge(status) {
+  function jobStatusStamp(status) {
     const map = {
       running: ["running", "ok"],
       overdue: ["overdue", "warn"],
-      ready: ["ready", "gold"],
+      ready: ["ready", "ochre"],
       scheduled: ["scheduled", "muted"],
       retrying: ["retrying", "danger"],
       blocked: ["blocked", "violet"],
     };
     const [label, tone] = map[status] || [status || "unknown", "muted"];
-    return badge(label, tone);
+    return stamp(label, tone);
   }
 
-  function ciBadge(ci) {
+  function ciStamp(ci) {
     const raw = String(ci || "").toLowerCase();
-    if (!raw) return badge("CI: pending", "muted");
-    if (["success", "pass", "green"].includes(raw)) return badge("CI: passing", "ok");
-    if (["failure", "fail", "error", "red"].includes(raw)) return badge("CI: failing", "danger");
-    return badge(`CI: ${ci}`, "warn");
+    if (!raw) return stamp("CI pending", "muted");
+    if (["success", "pass", "green"].includes(raw)) return stamp("CI pass", "ok");
+    if (["failure", "fail", "error", "red"].includes(raw)) return stamp("CI fail", "danger");
+    return stamp(`CI ${ci}`, "warn");
   }
 
-  function attemptBadge(status) {
+  function attemptStamp(status) {
     const map = {
       pr_opened: ["PR opened", "ok"],
       running: ["running", "info"],
       failed: ["failed", "danger"],
       skipped: ["skipped", "muted"],
-      "dry-run": ["dry-run", "gold"],
+      "dry-run": ["dry-run", "ochre"],
     };
     const [label, tone] = map[status] || [status || "unknown", "muted"];
-    return badge(label, tone);
+    return stamp(label, tone);
   }
 
-  function setupBadge(status) {
-    if (!status) return badge("No recipe", "muted");
-    if (status === "ok") return badge("Recipe OK", "ok");
-    if (status === "stale") return badge("Recipe stale", "warn");
-    return badge(status, "danger");
+  function setupStamp(status) {
+    if (!status) return stamp("none", "muted");
+    if (status === "ok") return stamp("recipe ok", "ok");
+    if (status === "stale") return stamp("stale", "warn");
+    return stamp(status, "danger");
   }
 
   function repoButton(repo) {
@@ -204,9 +204,8 @@
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     const isDark = theme === "dark";
-    $("theme-icon").textContent = isDark ? "☀" : "☾";
     const lbl = $("theme-label");
-    if (lbl) lbl.textContent = isDark ? "Parchment" : "Night Watch";
+    if (lbl) lbl.textContent = isDark ? "Day" : "Night";
   }
 
   // ---- API ----
@@ -278,7 +277,7 @@
       else if (state.view === "repos") await refreshRepos();
       else if (state.view === "logs") await refreshActivitySubtab();
       if (state.lastSyncAt) {
-        $("last-sync").textContent = `Updated ${fmtClock(state.lastSyncAt)}`;
+        $("last-sync").textContent = `Synced ${fmtClock(state.lastSyncAt)}`;
       }
     } catch (err) {
       $("last-sync").textContent = `Sync error: ${err.message}`;
@@ -373,12 +372,12 @@
 
     const phase = svc.phase || "idle";
     const labels = {
-      starting: "Charting the sky",
-      refreshing: "Charting scope",
-      working: "On the trail",
-      idle: "Keeping watch",
+      starting: "Starting",
+      refreshing: "Refreshing scope",
+      working: "Working",
+      idle: "Standing watch",
       sleeping: "Window closed",
-      stopping: "Closing the book",
+      stopping: "Stopping",
     };
     $("service-pill").dataset.phase = phase;
     $("service-phase-label").textContent = labels[phase] || phase;
@@ -398,32 +397,48 @@
 
     const subMap = {
       overview: svc.window_open
-        ? `The Star-book Ledger · Window open (${svc.window} ${svc.timezone})`
-        : `The Star-book Ledger · Window closed (${svc.window} ${svc.timezone})`,
-      queue: `Trail Schedule · ${c.queue_ready ?? 0} ready, ${c.queue_scheduled ?? 0} scheduled`,
-      prs: `Dispatches · ${c.prs_open ?? 0} open, ${c.prs_merged ?? 0} merged`,
-      repos: `The Havens · ${c.repos_in_scope ?? 0} in scope, ${c.repos_excluded ?? 0} excluded`,
-      logs: "Star-watch Chronicle · Live stream & history",
+        ? `Window open · ${svc.window} ${svc.timezone}`
+        : `Window closed · ${svc.window} ${svc.timezone}`,
+      queue: `${c.queue_ready ?? 0} ready · ${c.queue_scheduled ?? 0} scheduled`,
+      prs: `${c.prs_open ?? 0} open · ${c.prs_merged ?? 0} merged`,
+      repos: `${c.repos_in_scope ?? 0} in scope · ${c.repos_excluded ?? 0} excluded`,
+      logs: `${state.logs.length} buffered lines`,
     };
     $("topbar-sub").textContent = subMap[state.view] || "";
   }
 
   // ---- RENDER OVERVIEW ----
+  function renderBudgetMeter(used, limit) {
+    const track = $("kpi-budget-meter");
+    if (!track) return;
+    if (limit > 0 && limit <= 12) {
+      track.className = "slot-notches";
+      let html = "";
+      for (let i = 0; i < limit; i++) {
+        html += `<span class="slot-notch${i < used ? " filled" : ""}"></span>`;
+      }
+      track.innerHTML = html;
+    } else {
+      track.className = "meter-track";
+      const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+      track.innerHTML = `<div class="meter-fill" style="width:${pct}%"></div>`;
+    }
+  }
+
   function renderOverview(data) {
-    renderHero(data);
+    renderDispatch(data);
     const c = data.counts || {};
     const b = data.budget || { used: 0, limit: 0, remaining: 0, day: "—" };
 
-    // KPI 1: Budget
+    // 01: Daily PR Budget
     $("kpi-budget-day").textContent = b.day;
     $("kpi-budget-val").textContent = `${b.used} / ${b.limit}`;
-    const pct = b.limit > 0 ? Math.min(100, Math.round((b.used / b.limit) * 100)) : 0;
-    $("kpi-budget-bar").style.width = `${pct}%`;
+    renderBudgetMeter(b.used, b.limit);
     $("kpi-budget-foot").textContent = b.remaining > 0
-      ? `${b.remaining} PR slot${b.remaining === 1 ? "" : "s"} remaining today`
-      : "Daily PR cap reached — monitoring & scans continue";
+      ? `${b.remaining} slot${b.remaining === 1 ? "" : "s"} left today`
+      : "Cap reached — monitoring & scans continue";
 
-    // KPI 2: Open PRs
+    // 02: Open PRs
     $("kpi-prs-val").textContent = c.prs_open ?? 0;
     $("kpi-prs-merged").textContent = `${c.prs_merged ?? 0} merged (${c.prs_auto_merged ?? 0} auto)`;
     const prTotal = Math.max(1, c.prs_open || 0);
@@ -433,11 +448,11 @@
          <span style="width:${(c.prs_ci_red / prTotal) * 100}%;background:var(--danger)"></span>`
       : "";
     $("kpi-prs-foot").innerHTML =
-      `<span>${c.prs_ci_green ?? 0} passing</span><span>${c.prs_ci_pending ?? 0} pending</span><span>${c.prs_ci_red ?? 0} failing</span>`;
+      `<span>${c.prs_ci_green ?? 0} pass</span><span>${c.prs_ci_pending ?? 0} pending</span><span>${c.prs_ci_red ?? 0} fail</span>`;
 
-    // KPI 3: Outdated deps
+    // 03: Outdated Packages
     $("kpi-deps-val").textContent = c.outdated_total ?? 0;
-    $("kpi-deps-repos").textContent = `${c.repos_in_scope ?? 0} repos in scope`;
+    $("kpi-deps-repos").textContent = `${c.repos_in_scope ?? 0} repos`;
     const depTotal = Math.max(1, c.outdated_total || 0);
     $("kpi-deps-bar").innerHTML = c.outdated_total
       ? `<span style="width:${(c.outdated_major / depTotal) * 100}%;background:var(--warn)"></span>
@@ -447,129 +462,114 @@
     $("kpi-deps-foot").innerHTML =
       `<span>${c.outdated_major ?? 0} major</span><span>${c.outdated_minor ?? 0} minor</span><span>${c.outdated_patch ?? 0} patch</span>`;
 
-    // KPI 4: Queue
+    // 04: Queue & 24h Runs
     $("kpi-queue-val").textContent = c.queue_total ?? 0;
     const att = c.attempts_24h || {};
-    $("kpi-queue-24h").textContent = `${att.total ?? 0} attempts (24h)`;
+    $("kpi-queue-24h").textContent = `${att.total ?? 0} runs (24h)`;
     const qTotal = Math.max(1, c.queue_total || 0);
     $("kpi-queue-bar").innerHTML = c.queue_total
       ? `<span style="width:${((c.queue_running || 0) / qTotal) * 100}%;background:var(--ok)"></span>
-         <span style="width:${((c.queue_ready || 0) / qTotal) * 100}%;background:var(--gold)"></span>
+         <span style="width:${((c.queue_ready || 0) / qTotal) * 100}%;background:var(--ochre)"></span>
          <span style="width:${((c.queue_scheduled || 0) / qTotal) * 100}%;background:var(--info)"></span>`
       : "";
     $("kpi-queue-foot").innerHTML =
-      `<span>${c.queue_ready ?? 0} ready</span><span>${c.queue_overdue ?? 0} overdue</span><span>${att.failed ?? 0} failed (24h)</span>`;
-
-    // Overview Queue list
-    const nextJobs = data.next_jobs || [];
-    $("overview-queue").innerHTML = nextJobs.length
-      ? nextJobs.map((j) => `
-          <div class="list-row clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
-            <div class="list-main">
-              <div class="list-title">
-                ${kindBadge(j.kind, j.priority_label)}
-                <span class="truncate">${esc(j.repo)}</span>
-                ${jobStatusBadge(j.status)}
-              </div>
-              <div class="list-sub">${esc(j.reason || "scheduled")} · est ${esc(fmtDuration(j.estimate))}</div>
-            </div>
-            <div class="list-right mono">${esc(j.status === "running" ? fmtDuration(j.elapsed_seconds) : fmtRelative(j.due))}</div>
-          </div>
-        `).join("")
-      : `<div class="empty-state">No jobs currently queued.</div>`;
+      `<span>${c.queue_ready ?? 0} ready</span><span>${c.queue_overdue ?? 0} overdue</span><span>${att.failed ?? 0} failed</span>`;
 
     // Overview Open PRs
     const prs = data.open_prs || [];
     $("overview-prs").innerHTML = prs.length
       ? prs.map((p) => `
-          <div class="list-row clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
-            <div class="list-main">
-              <div class="list-title">
-                ${tierBadge(p.tier)}
-                <span class="mono">#${esc(p.number)}</span>
+          <div class="ledger-row clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
+            <div class="ledger-row-main">
+              <div class="ledger-row-title">
+                <span class="mono row-pr-num">#${esc(p.number)}</span>
                 <span class="truncate">${esc(p.title || "(untitled)")}</span>
               </div>
-              <div class="list-sub">${esc(p.repo)} · updated ${esc(fmtRelative(p.updated_at || p.created_at))}</div>
+              <div class="ledger-row-sub">${esc(p.repo)} · updated ${esc(fmtRelative(p.updated_at || p.created_at))}</div>
             </div>
-            <div class="list-right">${ciBadge(p.checks_state)}</div>
+            <div class="ledger-row-right">${tierStamp(p.tier)}${ciStamp(p.checks_state)}</div>
           </div>
         `).join("")
       : `<div class="empty-state">No open pull requests tracked.</div>`;
 
-    // Overview Attempts
+    // Overview Queue list
+    const nextJobs = data.next_jobs || [];
+    $("overview-queue").innerHTML = nextJobs.length
+      ? nextJobs.map((j) => `
+          <div class="ledger-row clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
+            <div class="ledger-row-main">
+              <div class="ledger-row-title">
+                <span class="row-tag-col">${kindStamp(j.kind, j.priority_label)}</span>
+                <span class="truncate">${esc(j.repo)}</span>
+                ${jobStatusStamp(j.status)}
+              </div>
+              <div class="ledger-row-sub">${esc(j.reason || "scheduled")} · est ${esc(fmtDuration(j.estimate))}</div>
+            </div>
+            <div class="ledger-row-right mono">${esc(j.status === "running" ? fmtDuration(j.elapsed_seconds) : fmtRelative(j.due))}</div>
+          </div>
+        `).join("")
+      : `<div class="empty-state">Queue is clear.</div>`;
+
+    // Overview Recent Runs
     const attempts = data.recent_attempts || [];
     $("overview-attempts").innerHTML = attempts.length
       ? attempts.slice(0, 8).map((a) => {
           const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
           return `
-            <div class="list-row clickable" data-open-repo="${esc(a.repo || "")}" role="button" tabindex="0">
-              <div class="list-main">
-                <div class="list-title">
-                  ${attemptBadge(a.status)}
+            <div class="ledger-row clickable" data-open-repo="${esc(a.repo || "")}" role="button" tabindex="0">
+              <div class="ledger-row-main">
+                <div class="ledger-row-title">
+                  <span class="row-tag-col">${attemptStamp(a.status)}</span>
                   <span class="truncate">${esc(a.repo || "—")}</span>
-                  <span class="badge badge-muted">${esc(a.stage || "")}</span>
+                  ${stamp(a.stage || "—", "muted")}
                 </div>
-                <div class="list-sub">${esc((a.detail || "").split("\n")[0] || fmtDateTime(a.started_at))}</div>
+                <div class="ledger-row-sub">${esc((a.detail || "").split("\n")[0] || fmtDateTime(a.started_at))}</div>
               </div>
-              <div class="list-right mono">${esc(dur)}</div>
+              <div class="ledger-row-right mono">${esc(dur)}</div>
             </div>
           `;
         }).join("")
-      : `<div class="empty-state">No attempts recorded yet.</div>`;
+      : `<div class="empty-state">No runs recorded yet.</div>`;
 
     renderOverviewLogs();
   }
 
-  const HERO_CONSTELLATION = `
-    <svg class="hero-constellation" viewBox="0 0 340 160" fill="none" aria-hidden="true">
-      <path d="M24 138 Q 112 44, 198 68 T 322 22" stroke="currentColor" stroke-width="1.2" stroke-dasharray="4 6"/>
-      <path d="M90 128 Q 176 92, 278 118" stroke="currentColor" stroke-width="0.9" stroke-dasharray="2 6" opacity="0.65"/>
-      <path d="M198 58 L201 66 L209 69 L201 72 L198 80 L195 72 L187 69 L195 66 Z" fill="currentColor"/>
-      <path d="M294 24 L296 30 L302 32 L296 34 L294 40 L292 34 L286 32 L292 30 Z" fill="currentColor" opacity="0.85"/>
-      <path d="M114 48 L116 53 L121 55 L116 57 L114 62 L112 57 L107 55 L112 53 Z" fill="currentColor" opacity="0.7"/>
-      <circle cx="246" cy="96" r="2.2" fill="currentColor" opacity="0.75"/>
-      <circle cx="156" cy="98" r="1.8" fill="currentColor" opacity="0.6"/>
-      <circle cx="310" cy="76" r="1.6" fill="currentColor" opacity="0.55"/>
-    </svg>
-  `;
-
-  function renderHero(data) {
-    const hero = $("hero-card");
+  function renderDispatch(data) {
+    const band = $("hero-card");
     const svc = data.service || {};
     const active = data.active_job;
     const last = svc.last_job;
 
-    hero.dataset.active = active ? "true" : "false";
-    hero.dataset.error = !active && svc.last_error ? "true" : "false";
+    band.dataset.active = active ? "true" : "false";
+    band.dataset.error = !active && svc.last_error ? "true" : "false";
 
     if (active) {
       const elapsed = active.started_at
         ? Math.max(0, Date.now() / 1000 - active.started_at)
         : (active.elapsed_seconds || 0);
       const est = active.estimate || 0;
-      const pct = est > 0 ? Math.min(96, Math.max(8, Math.round((elapsed / est) * 100))) : 25;
-      hero.innerHTML = `
-        ${HERO_CONSTELLATION}
-        <div class="hero-top">
-          <div>
-            <div class="hero-eyebrow"><span class="pulse-dot" style="background:#6ee0a1"></span>✦ On the Trail · Active Job in Progress</div>
-            <h2 class="hero-headline">
-              ${kindBadge(active.kind, active.priority_label)}
+      const pct = est > 0 ? Math.min(96, Math.max(6, Math.round((elapsed / est) * 100))) : 22;
+      band.innerHTML = `
+        <div class="dispatch-active-top">
+          <div style="min-width:0;flex:1">
+            <div class="dispatch-kicker">Active job</div>
+            <h2 class="dispatch-active-title">
+              ${kindStamp(active.kind, active.priority_label)}
               ${repoButton(active.repo)}
-              ${active.attempts ? badge(`attempt #${active.attempts + 1}`, "warn") : ""}
+              ${active.attempts ? stamp(`attempt #${active.attempts + 1}`, "warn") : ""}
             </h2>
-            <p class="hero-step mono">${esc(active.step || active.reason || "Running…")}</p>
+            <p class="dispatch-step mono">${esc(active.step || active.reason || "Running…")}</p>
             ${payloadChips(active.payload)}
           </div>
           <div>
-            <button class="btn btn-gold-outline" data-jump="logs" type="button">Watch Star-watch Stream →</button>
+            <button class="tool-btn tool-btn-on-dark" data-jump="logs" type="button">Open live wire →</button>
           </div>
         </div>
-        <div class="hero-progress-wrap">
-          <div class="star-track"><div class="star-fill" style="width:${pct}%"><span class="star-marker" aria-hidden="true">✦</span></div></div>
-          <div class="hero-progress-meta mono">
-            <span>Elapsed: <strong id="hero-elapsed">${esc(fmtDuration(elapsed))}</strong></span>
-            <span>Estimated: ${esc(est ? fmtDuration(est) : "learning")}</span>
+        <div class="dispatch-progress">
+          <div class="dispatch-track"><div class="dispatch-fill" style="width:${pct}%"></div></div>
+          <div class="dispatch-progress-meta mono">
+            <span>Elapsed <strong id="hero-elapsed">${esc(fmtDuration(elapsed))}</strong></span>
+            <span>Estimated ${esc(est ? fmtDuration(est) : "learning")}</span>
           </div>
         </div>
       `;
@@ -577,43 +577,37 @@
     }
 
     const phase = svc.phase || "idle";
-    let eyebrow = "Keeping Watch Over the Stars";
-    let headline = "The trail is clear — awaiting the next due mark";
+    let kicker = "Standing watch";
+    let summary = data.next_due_at
+      ? `Next job due ${fmtRelative(data.next_due_at)} (${fmtDateTime(data.next_due_at)}).`
+      : "No upcoming jobs scheduled.";
+
     if (phase === "sleeping") {
-      eyebrow = "Camped Outside the Watch Window";
-      headline = `At rest outside ${svc.window} (${svc.timezone})`;
+      kicker = "Window closed";
+      summary = `Paused outside ${svc.window} (${svc.timezone}).`;
     } else if (phase === "refreshing") {
-      eyebrow = "Charting the Havens";
-      headline = "Refreshing GitHub repositories and open dispatches…";
+      kicker = "Refreshing";
+      summary = "Syncing repositories and open pull requests from GitHub.";
     }
 
-    const nextText = data.next_due_at
-      ? `Next scheduled mark ${fmtRelative(data.next_due_at)} (${fmtDateTime(data.next_due_at)})`
-      : "No upcoming marks in the Star-book";
-
     const lastHtml = last
-      ? `<span>Last dispatch: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? badge("ok", "ok") : badge("failed", "danger")} (${esc(fmtDuration(last.duration_seconds))}, ${esc(fmtRelative(last.finished_at))})</span>`
-      : `<span>${svc.last_refresh_at ? `Last scope charting ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope charting"}</span>`;
+      ? `<span>Last: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? stamp("ok", "ok") : stamp("failed", "danger")} <span class="mono">${esc(fmtDuration(last.duration_seconds))} · ${esc(fmtRelative(last.finished_at))}</span></span>`
+      : `<span class="mono">${svc.last_refresh_at ? `Last scope sync ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope sync"}</span>`;
 
-    const errHtml = svc.last_error
-      ? `<p class="hero-step" style="color:var(--danger)">Last error: ${esc(svc.last_error)}</p>`
-      : `<p class="hero-step">${esc(nextText)}</p>`;
+    const bodyHtml = svc.last_error
+      ? `<span class="dispatch-error-text mono">Error: ${esc(svc.last_error)}</span>`
+      : `<span class="dispatch-summary">${esc(summary)}</span>`;
 
-    hero.innerHTML = `
-      ${HERO_CONSTELLATION}
-      <div class="hero-top">
-        <div>
-          <div class="hero-eyebrow">✦ ${esc(eyebrow)}</div>
-          <h2 class="hero-headline">${esc(headline)}</h2>
-          ${errHtml}
+    band.innerHTML = `
+      <div class="dispatch-idle">
+        <div class="dispatch-idle-main">
+          <span class="dispatch-kicker">${esc(kicker)}</span>
+          ${bodyHtml}
         </div>
-        <div>
-          <button class="btn btn-subtle" data-jump="queue" type="button">Inspect Trail Schedule →</button>
+        <div class="dispatch-idle-meta">
+          ${lastHtml}
+          <button class="inline-action" data-jump="queue" type="button">Inspect queue →</button>
         </div>
-      </div>
-      <div class="hero-footer">
-        ${lastHtml}
-        <span class="mono">Window: ${esc(svc.window || "24/7")} ${esc(svc.timezone || "UTC")}</span>
       </div>
     `;
   }
@@ -636,9 +630,9 @@
             <th>Status</th>
             <th>Kind</th>
             <th>Repository &amp; Target</th>
-            <th>Score</th>
+            <th class="num">Score</th>
             <th>Due</th>
-            <th>Est.</th>
+            <th class="num">Est.</th>
             <th>Reason</th>
             <th>Actions</th>
           </tr>
@@ -646,23 +640,23 @@
         <tbody>
           ${items.map((j) => `
             <tr class="clickable" data-open-repo="${esc(j.repo)}">
-              <td>${jobStatusBadge(j.status)}</td>
-              <td>${kindBadge(j.kind, j.priority_label)}</td>
+              <td>${jobStatusStamp(j.status)}</td>
+              <td>${kindStamp(j.kind, j.priority_label)}</td>
               <td>
                 <div>${repoButton(j.repo)}</div>
                 ${payloadChips(j.payload)}
               </td>
-              <td class="mono" title="base ${j.priority} + repo ${j.repo_priority}">${esc(j.score.toFixed(1))}</td>
+              <td class="mono num" title="base ${j.priority} + repo ${j.repo_priority}">${esc(j.score.toFixed(1))}</td>
               <td>
                 <div class="mono">${esc(j.status === "running" ? `running ${fmtDuration(j.elapsed_seconds)}` : fmtRelative(j.due))}</div>
-                <div class="list-sub mono">${esc(fmtDateTime(j.due))}</div>
+                <div class="cell-sub mono">${esc(fmtDateTime(j.due))}</div>
               </td>
-              <td class="mono">${esc(fmtDuration(j.estimate))}</td>
+              <td class="mono num">${esc(fmtDuration(j.estimate))}</td>
               <td>
                 <div>${esc(j.reason)}</div>
-                ${j.attempts ? `<div class="list-sub">${esc(j.attempts)} failed attempt${j.attempts === 1 ? "" : "s"}</div>` : ""}
+                ${j.attempts ? `<div class="cell-sub">${esc(j.attempts)} failed attempt${j.attempts === 1 ? "" : "s"}</div>` : ""}
               </td>
-              <td>${j.status !== "running" ? `<button type="button" class="chip" data-run="job" data-key="${esc(j.key)}">Run now</button>` : ""}</td>
+              <td>${j.status !== "running" ? `<button type="button" class="tool-btn" data-run="job" data-key="${esc(j.key)}">Run now</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -685,12 +679,12 @@
       <table class="data-table">
         <thead>
           <tr>
-            <th>PR</th>
+            <th>Pull Request</th>
             <th>Tier</th>
             <th>Checks &amp; Review</th>
             <th>State</th>
-            <th>Updated</th>
-            <th></th>
+            <th class="num">Updated</th>
+            <th class="num"></th>
           </tr>
         </thead>
         <tbody>
@@ -700,29 +694,29 @@
             return `
               <tr class="clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
                 <td>
-                  <div class="list-title">
+                  <div class="cell-row">
                     <span class="mono">#${esc(p.number)}</span>
-                    <span>${esc(p.title || "(untitled)")}</span>
+                    <strong>${esc(p.title || "(untitled)")}</strong>
                   </div>
-                  <div class="list-sub">
+                  <div class="cell-sub">
                     ${esc(p.repo)} · <span class="mono">${esc(p.branch || "")}</span>
-                    ${p.has_details ? " · ✦ transcript saved" : ""}
+                    ${p.has_details ? " · transcript" : ""}
                   </div>
                 </td>
-                <td>${tierBadge(p.tier)}</td>
+                <td>${tierStamp(p.tier)}</td>
                 <td>
-                  <div style="display:flex;gap:5px;flex-wrap:wrap">
-                    ${ciBadge(p.checks_state)}
-                    ${p.review_decision ? badge(p.review_decision, "info") : ""}
-                    ${p.mergeable && p.mergeable !== "MERGEABLE" ? badge(p.mergeable, "warn") : ""}
-                    ${p.ci_attempts ? badge(`CI fixes: ${p.ci_attempts}`, "muted") : ""}
+                  <div class="cell-row">
+                    ${ciStamp(p.checks_state)}
+                    ${p.review_decision ? stamp(p.review_decision, "info") : ""}
+                    ${p.mergeable && p.mergeable !== "MERGEABLE" ? stamp(p.mergeable, "warn") : ""}
+                    ${p.ci_attempts ? stamp(`CI fixes: ${p.ci_attempts}`, "muted") : ""}
                   </div>
                 </td>
                 <td>
-                  ${badge(p.auto_merged ? "auto-merged" : (p.state || "open"), stateTone)}
+                  ${stamp(p.auto_merged ? "auto-merged" : (p.state || "open"), stateTone)}
                 </td>
-                <td class="mono">${esc(fmtRelative(p.updated_at || p.created_at))}</td>
-                <td style="text-align:right;white-space:nowrap">
+                <td class="mono num">${esc(fmtRelative(p.updated_at || p.created_at))}</td>
+                <td class="num" style="white-space:nowrap">
                   ${url ? `<a class="ext-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" data-stop="1">GitHub ↗</a>` : ""}
                 </td>
               </tr>
@@ -756,10 +750,10 @@
           <tr>
             <th>Repository</th>
             <th>Outdated</th>
-            <th>Open PRs</th>
+            <th class="num">Open PRs</th>
             <th>Build Recipe</th>
-            <th>Last Scan</th>
-            <th>Scope / Next Job</th>
+            <th class="num">Last Scan</th>
+            <th class="num">Scope / Next Job</th>
             <th>Actions</th>
           </tr>
         </thead>
@@ -767,30 +761,30 @@
           ${items.map((r) => `
             <tr class="clickable" data-open-repo="${esc(r.repo)}">
               <td>
-                <div class="list-title">
-                  ${r.is_running ? '<span class="pulse-dot" style="background:var(--ok)"></span>' : ""}
-                  <button type="button" class="link-btn" data-open-repo="${esc(r.repo)}">${esc(r.repo)}</button>
+                <div class="cell-row">
+                  ${r.is_running ? '<span class="running-sq" aria-label="Running"></span>' : ""}
+                  ${repoButton(r.repo)}
                 </div>
-                <div class="list-sub mono">${esc(r.default_branch || "—")} ${r.pushed_at ? `· pushed ${esc(r.pushed_at.slice(0, 10))}` : ""}</div>
+                <div class="cell-sub mono">${esc(r.default_branch || "—")} ${r.pushed_at ? `· pushed ${esc(r.pushed_at.slice(0, 10))}` : ""}</div>
               </td>
               <td>
                 ${r.outdated_total
-                  ? `<div style="display:flex;gap:5px;flex-wrap:wrap">
-                      ${r.major ? badge(`${r.major} major`, "warn") : ""}
-                      ${r.minor ? badge(`${r.minor} minor`, "info") : ""}
-                      ${r.patch ? badge(`${r.patch} patch`, "ok") : ""}
+                  ? `<div class="cell-row">
+                      ${r.major ? stamp(`${r.major} major`, "warn") : ""}
+                      ${r.minor ? stamp(`${r.minor} minor`, "info") : ""}
+                      ${r.patch ? stamp(`${r.patch} patch`, "ok") : ""}
                      </div>`
-                  : `<span class="list-sub">Up to date</span>`}
+                  : `<span class="cell-sub">Up to date</span>`}
               </td>
-              <td class="mono">${r.open_prs ? badge(`${r.open_prs} open`, "gold") : "0"}</td>
-              <td>${setupBadge(r.setup_status)}</td>
-              <td class="mono">${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never")}</td>
-              <td>
+              <td class="mono num">${r.open_prs ? stamp(`${r.open_prs} open`, "ochre") : "0"}</td>
+              <td>${setupStamp(r.setup_status)}</td>
+              <td class="mono num">${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never")}</td>
+              <td class="num">
                 ${r.in_scope
                   ? `<span class="mono">${r.next_due ? `next ${esc(fmtRelative(r.next_due))}` : "—"}</span>`
-                  : `<span class="list-sub">${esc(r.scope_reason || "excluded")}</span>`}
+                  : `<span class="cell-sub">${esc(r.scope_reason || "excluded")}</span>`}
               </td>
-              <td>${r.in_scope ? `<button type="button" class="chip" data-run="job" data-key="scan:${esc(r.repo)}">Scan now</button>` : ""}</td>
+              <td>${r.in_scope ? `<button type="button" class="tool-btn" data-run="job" data-key="scan:${esc(r.repo)}">Scan now</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -798,7 +792,7 @@
     `;
   }
 
-  // ---- RENDER LOGS & ACTIVITY ----
+  // ---- RENDER LOGS & CHRONICLE ----
   function formatLogLine(entry) {
     const lvl = (entry.level || "info").toLowerCase();
     const repoTag = entry.repo ? `<span class="log-repo">${esc(entry.repo)}</span>` : "";
@@ -815,7 +809,7 @@
     const el = $("overview-logs");
     const tail = state.logs.slice(-40);
     if (!tail.length) {
-      el.innerHTML = `<div class="empty-state" style="color:#718177">Waiting for live service output…</div>`;
+      el.innerHTML = `<div class="empty-state">Waiting for live service output…</div>`;
       return;
     }
     el.innerHTML = tail.map(formatLogLine).join("");
@@ -832,7 +826,7 @@
       return true;
     });
     if (!filtered.length) {
-      el.innerHTML = `<div class="empty-state" style="color:#718177">No live log lines match the current filter.</div>`;
+      el.innerHTML = `<div class="empty-state">No live log lines match the current filter.</div>`;
       return;
     }
     el.innerHTML = filtered.map(formatLogLine).join("");
@@ -855,7 +849,7 @@
             return `
               <tr>
                 <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(e.ts))}</td>
-                <td>${badge(lvl, tone)}</td>
+                <td>${stamp(lvl, tone)}</td>
                 <td>${e.repo ? repoButton(e.repo) : "—"}</td>
                 <td class="mono" style="font-size:12px;overflow-wrap:anywhere">${esc(e.message)}</td>
               </tr>
@@ -874,7 +868,7 @@
     }
     $("attempts-table-wrap").innerHTML = `
       <table class="data-table">
-        <thead><tr><th>Status</th><th>Repository</th><th>Stage</th><th>Duration</th><th>Started</th><th>Detail</th></tr></thead>
+        <thead><tr><th>Status</th><th>Repository</th><th>Stage</th><th class="num">Duration</th><th>Started</th><th>Detail</th></tr></thead>
         <tbody>
           ${items.map((a) => {
             const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
@@ -882,10 +876,10 @@
             const firstLine = (a.detail || "").split("\n")[0];
             return `
               <tr class="clickable" data-toggle-attempt="${esc(a.id)}" role="button" tabindex="0">
-                <td>${attemptBadge(a.status)}</td>
+                <td>${attemptStamp(a.status)}</td>
                 <td>${a.repo ? repoButton(a.repo) : "—"}</td>
-                <td><span class="badge badge-muted">${esc(a.stage || "—")}</span></td>
-                <td class="mono">${esc(dur)}</td>
+                <td>${stamp(a.stage || "—", "muted")}</td>
+                <td class="mono num">${esc(dur)}</td>
                 <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(a.started_at))}</td>
                 <td class="truncate" style="max-width:340px">${esc(firstLine || "—")}</td>
               </tr>
@@ -914,8 +908,8 @@
           ${items.map((n) => `
             <tr>
               <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(n.ts))}</td>
-              <td>${n.ok ? badge("sent", "ok") : badge("failed", "danger")}</td>
-              <td>${badge(n.kind || "alert", "muted")}</td>
+              <td>${n.ok ? stamp("sent", "ok") : stamp("failed", "danger")}</td>
+              <td>${stamp(n.kind || "alert", "muted")}</td>
               <td>${n.repo ? repoButton(n.repo) : "—"}${n.pr_number ? ` <span class="mono">#${esc(n.pr_number)}</span>` : ""}</td>
               <td>${esc(n.subject || "")}</td>
             </tr>
@@ -925,7 +919,7 @@
     `;
   }
 
-  // ---- DRAWER ----
+  // ---- FOLIO DOSSIER DRAWER ----
   function closeDrawer() {
     reqSeq.drawer += 1;
     state.drawer = null;
@@ -961,7 +955,10 @@
       $("drawer-title").textContent = `#${data.pr.number} ${data.pr.title || ""}`;
       const link = $("drawer-ext-link");
       const safe = safeUrl(data.pr.url);
-      if (safe) { link.href = safe; link.classList.remove("hidden"); }
+      if (safe) {
+        link.href = safe;
+        link.classList.remove("hidden");
+      }
       renderPrDrawer();
     } catch (err) {
       if (token !== reqSeq.drawer) return;
@@ -977,7 +974,7 @@
       { id: "summary", label: "Summary & Packages" },
       { id: "verify", label: "Verify Output" },
       { id: "transcript", label: "Agent Transcript" },
-      { id: "activity", label: `Comments & Attempts (${(data.comments || []).length + (data.attempts || []).length})` },
+      { id: "activity", label: `Comments & Runs (${(data.comments || []).length + (data.attempts || []).length})` },
     ];
     $("drawer-tabs").innerHTML = tabs.map((t) =>
       `<button class="drawer-tab ${tab === t.id ? "active" : ""}" data-dtab="${t.id}" type="button">${esc(t.label)}</button>`
@@ -986,17 +983,17 @@
     if (tab === "summary") {
       const updates = Array.isArray(d?.updates) ? d.updates : [];
       $("drawer-body").innerHTML = `
-        <div class="kv-grid">
-          <div class="kv-card"><div class="kv-label">Status</div><div class="kv-value">${tierBadge(pr.tier)} ${ciBadge(pr.checks_state)}</div></div>
-          <div class="kv-card"><div class="kv-label">Branch</div><div class="kv-value mono">${esc(pr.branch || "—")}</div></div>
-          <div class="kv-card"><div class="kv-label">Model</div><div class="kv-value mono">${esc(d?.model || "not recorded")}</div></div>
-          <div class="kv-card"><div class="kv-label">Reference / Mergeable</div><div class="kv-value mono">${esc(d?.ref_id || "—")} · ${esc(pr.mergeable || "?")}</div></div>
-        </div>
-        ${d?.agent_notes ? `<div><h3 class="section-label">Agent Notes</h3>${proseBox(d.agent_notes)}</div>` : ""}
+        <dl class="spec-list">
+          <div class="spec-row"><dt class="spec-key">Status</dt><dd class="spec-val">${tierStamp(pr.tier)} ${ciStamp(pr.checks_state)}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Branch</dt><dd class="spec-val mono">${esc(pr.branch || "—")}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Model</dt><dd class="spec-val mono">${esc(d?.model || "not recorded")}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Ref / Mergeable</dt><dd class="spec-val mono">${esc(d?.ref_id || "—")} · ${esc(pr.mergeable || "?")}</dd></div>
+        </dl>
+        ${d?.agent_notes ? `<div><h3 class="drawer-section-label">Agent Notes</h3>${proseBox(d.agent_notes)}</div>` : ""}
         <div>
-          <h3 class="section-label">Updated Packages (${updates.length})</h3>
+          <h3 class="drawer-section-label">Updated Packages (${updates.length})</h3>
           ${updates.length ? `
-            <div class="panel"><div class="table-wrap"><table class="data-table">
+            <div class="table-sheet"><table class="data-table">
               <thead><tr><th>Package</th><th>Manifest</th><th>Change</th></tr></thead>
               <tbody>
                 ${updates.map((u) => {
@@ -1006,39 +1003,39 @@
                   return `<tr><td class="mono">${esc(text)}</td><td class="mono">${esc(manifest)}</td><td class="mono">${esc(change)}</td></tr>`;
                 }).join("")}
               </tbody>
-            </table></div></div>
+            </table></div>
           ` : `<div class="empty-state">No package metadata stored for this PR.</div>`}
         </div>
       `;
     } else if (tab === "verify") {
       $("drawer-body").innerHTML = d?.verify_output
-        ? `<h3 class="section-label">Local Verification Output</h3><pre class="code-block">${esc(d.verify_output)}</pre>`
+        ? `<h3 class="drawer-section-label">Local Verification Output</h3><pre class="code-block">${esc(d.verify_output)}</pre>`
         : `<div class="empty-state">No verification output stored for this PR.</div>`;
     } else if (tab === "transcript") {
       $("drawer-body").innerHTML = d?.transcript
-        ? `<h3 class="section-label">Agent Transcript</h3><pre class="code-block">${esc(d.transcript)}</pre>`
+        ? `<h3 class="drawer-section-label">Agent Transcript</h3><pre class="code-block">${esc(d.transcript)}</pre>`
         : `<div class="empty-state">No agent transcript stored for this PR.</div>`;
     } else {
       const comments = data.comments || [];
       const attempts = data.attempts || [];
       $("drawer-body").innerHTML = `
         <div>
-          <h3 class="section-label">Processed Review Comments (${comments.length})</h3>
-          ${comments.length ? comments.map((c) => `
-            <div class="kv-card" style="margin-bottom:8px">
-              <div class="kv-label mono">Comment ${esc(c.comment_id)} · ${esc(fmtDateTime(c.processed_at || c.created_at))}</div>
-              <div class="kv-value">${esc(c.outcome || "processed")}</div>
+          <h3 class="drawer-section-label">Processed Review Comments (${comments.length})</h3>
+          ${comments.length ? `<div class="entry-stack">${comments.map((c) => `
+            <div class="entry-item">
+              <div class="cell-sub mono">Comment ${esc(c.comment_id)} · ${esc(fmtDateTime(c.processed_at || c.created_at))}</div>
+              <div>${esc(c.outcome || "processed")}</div>
             </div>
-          `).join("") : `<div class="empty-state">No review comments handled yet.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No review comments handled yet.</div>`}
         </div>
         <div>
-          <h3 class="section-label">Related Attempts (${attempts.length})</h3>
-          ${attempts.length ? attempts.map((a) => `
-            <div class="kv-card" style="margin-bottom:8px">
-              <div class="kv-label">${attemptBadge(a.status)} <span class="mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
-              <div class="kv-value mono" style="font-size:12px;margin-top:6px">${esc(a.detail || "—")}</div>
+          <h3 class="drawer-section-label">Related Runs (${attempts.length})</h3>
+          ${attempts.length ? `<div class="entry-stack">${attempts.map((a) => `
+            <div class="entry-item">
+              <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="mono" style="font-size:12px">${esc(a.detail || "—")}</div>
             </div>
-          `).join("") : `<div class="empty-state">No related attempts recorded.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No related runs recorded.</div>`}
         </div>
       `;
     }
@@ -1071,7 +1068,7 @@
     const events = data.events || [];
 
     const tabs = [
-      { id: "deps", label: `Outdated Deps (${deps.length})` },
+      { id: "deps", label: `Outdated (${deps.length})` },
       { id: "setup", label: "Build Recipe" },
       { id: "work", label: `Queue & PRs (${jobs.length + prs.length})` },
       { id: "history", label: `History (${attempts.length})` },
@@ -1082,15 +1079,15 @@
 
     if (tab === "deps") {
       $("drawer-body").innerHTML = `
-        <div class="kv-grid">
-          <div class="kv-card"><div class="kv-label">Scope</div><div class="kv-value">${r.in_scope ? badge("In scope", "ok") : badge("Excluded", "muted")} ${esc(r.scope_reason || "")}</div></div>
-          <div class="kv-card"><div class="kv-label">Default Branch / Scan</div><div class="kv-value mono">${esc(r.default_branch || "—")} · ${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never scanned")}</div></div>
-        </div>
+        <dl class="spec-list">
+          <div class="spec-row"><dt class="spec-key">Scope</dt><dd class="spec-val">${r.in_scope ? stamp("in scope", "ok") : stamp("excluded", "muted")} ${esc(r.scope_reason || "")}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Branch / Scan</dt><dd class="spec-val mono">${esc(r.default_branch || "—")} · ${esc(r.last_scan_at ? fmtRelative(r.last_scan_at) : "never scanned")}</dd></div>
+        </dl>
         <div>
-          <h3 class="section-label">Outdated Dependencies (${deps.length})</h3>
+          <h3 class="drawer-section-label">Outdated Dependencies (${deps.length})</h3>
           ${deps.length ? `
-            <div class="panel"><div class="table-wrap"><table class="data-table">
-              <thead><tr><th>Package</th><th>Manifest</th><th>Current → Latest</th><th>Kind</th></tr></thead>
+            <div class="table-sheet"><table class="data-table">
+              <thead><tr><th>Package</th><th>Manifest</th><th>Version</th><th>Kind</th></tr></thead>
               <tbody>
                 ${deps.map((d) => {
                   const tone = d.bump_kind === "major" ? "warn" : d.bump_kind === "minor" ? "info" : "ok";
@@ -1098,77 +1095,77 @@
                     <tr>
                       <td>
                         <div class="mono" style="font-weight:500">${esc(d.name)}</div>
-                        <div class="list-sub">${esc(d.ecosystem)} · ${esc(d.action || "manifest")}</div>
+                        <div class="cell-sub">${esc(d.ecosystem)} · ${esc(d.action || "manifest")}</div>
                       </td>
                       <td class="mono" style="font-size:12px">${esc(d.manifest)}</td>
                       <td class="mono" style="font-size:12px">${esc(d.current || "?")} → <strong>${esc(d.latest || "?")}</strong></td>
-                      <td>${badge(d.bump_kind || "update", tone)}</td>
+                      <td>${stamp(d.bump_kind || "update", tone)}</td>
                     </tr>
                   `;
                 }).join("")}
               </tbody>
-            </table></div></div>
+            </table></div>
           ` : `<div class="empty-state">No outdated dependencies detected.</div>`}
         </div>
       `;
     } else if (tab === "setup") {
       $("drawer-body").innerHTML = setup ? `
-        <div class="kv-grid">
-          <div class="kv-card"><div class="kv-label">Status</div><div class="kv-value">${setupBadge(setup.status)}</div></div>
-          <div class="kv-card"><div class="kv-label">Updated</div><div class="kv-value mono">${esc(fmtDateTime(setup.updated_at))}</div></div>
-        </div>
-        ${setup.setup_command ? `<div><h3 class="section-label">Setup Command</h3><pre class="code-block">${esc(setup.setup_command)}</pre></div>` : ""}
-        ${setup.verify_command ? `<div><h3 class="section-label">Verify Command</h3><pre class="code-block">${esc(setup.verify_command)}</pre></div>` : ""}
-        ${setup.notes ? `<div><h3 class="section-label">Notes</h3>${proseBox(setup.notes)}</div>` : ""}
-        ${setup.diagnostics ? `<div><h3 class="section-label">Diagnostics</h3><pre class="code-block">${esc(setup.diagnostics)}</pre></div>` : ""}
-        ${setup.verify_output ? `<div><h3 class="section-label">Last Verify Output</h3><pre class="code-block">${esc(setup.verify_output)}</pre></div>` : ""}
+        <dl class="spec-list">
+          <div class="spec-row"><dt class="spec-key">Status</dt><dd class="spec-val">${setupStamp(setup.status)}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Updated</dt><dd class="spec-val mono">${esc(fmtDateTime(setup.updated_at))}</dd></div>
+        </dl>
+        ${setup.setup_command ? `<div><h3 class="drawer-section-label">Setup Command</h3><pre class="code-block">${esc(setup.setup_command)}</pre></div>` : ""}
+        ${setup.verify_command ? `<div><h3 class="drawer-section-label">Verify Command</h3><pre class="code-block">${esc(setup.verify_command)}</pre></div>` : ""}
+        ${setup.notes ? `<div><h3 class="drawer-section-label">Notes</h3>${proseBox(setup.notes)}</div>` : ""}
+        ${setup.diagnostics ? `<div><h3 class="drawer-section-label">Diagnostics</h3><pre class="code-block">${esc(setup.diagnostics)}</pre></div>` : ""}
+        ${setup.verify_output ? `<div><h3 class="drawer-section-label">Last Verify Output</h3><pre class="code-block">${esc(setup.verify_output)}</pre></div>` : ""}
       ` : `<div class="empty-state">No build recipe discovered yet for this repository.</div>`;
     } else if (tab === "work") {
       $("drawer-body").innerHTML = `
         <div>
-          <h3 class="section-label">Queued Jobs (${jobs.length})</h3>
-          ${jobs.length ? jobs.map((j) => `
-            <div class="kv-card" style="margin-bottom:8px">
-              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-                <div>${kindBadge(j.kind, j.priority_label)} ${jobStatusBadge(j.status)}</div>
-                <span class="mono" style="font-size:12px">due ${esc(fmtRelative(j.due))} · est ${esc(fmtDuration(j.estimate))}</span>
+          <h3 class="drawer-section-label">Queued Jobs (${jobs.length})</h3>
+          ${jobs.length ? `<div class="entry-stack">${jobs.map((j) => `
+            <div class="entry-item">
+              <div class="entry-item-head">
+                <div class="cell-row">${kindStamp(j.kind, j.priority_label)} ${jobStatusStamp(j.status)}</div>
+                <span class="mono cell-sub">due ${esc(fmtRelative(j.due))} · est ${esc(fmtDuration(j.estimate))}</span>
               </div>
-              <div class="list-sub" style="margin-top:6px">${esc(j.reason)}</div>
+              <div class="cell-sub">${esc(j.reason)}</div>
               ${payloadChips(j.payload)}
             </div>
-          `).join("") : `<div class="empty-state">No jobs queued for this repository.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No jobs queued for this repository.</div>`}
         </div>
         <div>
-          <h3 class="section-label">Pull Requests (${prs.length})</h3>
-          ${prs.length ? prs.map((p) => `
-            <div class="kv-card clickable" style="margin-bottom:8px;cursor:pointer" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
-              <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-                <div>${tierBadge(p.tier)} <strong class="mono">#${esc(p.number)}</strong> ${esc(p.title || "")}</div>
-                ${ciBadge(p.checks_state)}
+          <h3 class="drawer-section-label">Pull Requests (${prs.length})</h3>
+          ${prs.length ? `<div class="entry-stack">${prs.map((p) => `
+            <div class="entry-item clickable" data-open-pr="${esc(p.repo)}" data-pr-num="${esc(p.number)}" role="button" tabindex="0">
+              <div class="entry-item-head">
+                <div class="cell-row">${tierStamp(p.tier)} <strong class="mono">#${esc(p.number)}</strong> <span>${esc(p.title || "")}</span></div>
+                ${ciStamp(p.checks_state)}
               </div>
             </div>
-          `).join("") : `<div class="empty-state">No pull requests recorded for this repository.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No pull requests recorded for this repository.</div>`}
         </div>
       `;
     } else {
       $("drawer-body").innerHTML = `
         <div>
-          <h3 class="section-label">Recent Attempts (${attempts.length})</h3>
-          ${attempts.length ? attempts.map((a) => `
-            <div class="kv-card" style="margin-bottom:8px">
-              <div class="kv-label">${attemptBadge(a.status)} <span class="mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
-              <div class="kv-value mono" style="font-size:12px;margin-top:5px">${esc(a.detail || "—")}</div>
+          <h3 class="drawer-section-label">Recent Runs (${attempts.length})</h3>
+          ${attempts.length ? `<div class="entry-stack">${attempts.map((a) => `
+            <div class="entry-item">
+              <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="mono" style="font-size:12px">${esc(a.detail || "—")}</div>
             </div>
-          `).join("") : `<div class="empty-state">No attempts yet.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No runs yet.</div>`}
         </div>
         <div>
-          <h3 class="section-label">Recent Events (${events.length})</h3>
-          ${events.length ? events.map((e) => `
-            <div class="kv-card" style="margin-bottom:6px">
-              <div class="kv-label mono">${esc(fmtDateTime(e.ts))} · ${esc(e.level || "info")}</div>
-              <div class="kv-value mono" style="font-size:12px">${esc(e.message)}</div>
+          <h3 class="drawer-section-label">Recent Events (${events.length})</h3>
+          ${events.length ? `<div class="entry-stack">${events.map((e) => `
+            <div class="entry-item">
+              <div class="cell-sub mono">${esc(fmtDateTime(e.ts))} · ${esc(e.level || "info")}</div>
+              <div class="mono" style="font-size:12px">${esc(e.message)}</div>
             </div>
-          `).join("") : `<div class="empty-state">No events recorded.</div>`}
+          `).join("")}</div>` : `<div class="empty-state">No events recorded.</div>`}
         </div>
       `;
     }
@@ -1202,7 +1199,7 @@
 
     es.onopen = () => {
       conn.dataset.state = "live";
-      $("conn-label").textContent = "Live · SSE";
+      $("conn-label").textContent = "Live";
     };
 
     es.addEventListener("state", (ev) => {
@@ -1212,7 +1209,7 @@
           state.overview.service = { ...state.overview.service, ...snap };
           state.overview.active_job = snap.active_job;
           renderChrome(state.overview);
-          renderHero(state.overview);
+          renderDispatch(state.overview);
         }
         scheduleRefresh(350);
       } catch (err) {
@@ -1230,7 +1227,7 @@
         $("nav-count-logs").textContent = state.logs.length;
         if (state.overview && state.overview.active_job && entry.message) {
           state.overview.active_job.step = entry.message.split("\n")[0].slice(0, 200);
-          const stepEl = document.querySelector(".hero-step");
+          const stepEl = document.querySelector(".dispatch-step");
           if (stepEl && state.overview.active_job) stepEl.textContent = state.overview.active_job.step;
         }
         renderOverviewLogs();
@@ -1269,30 +1266,35 @@
   }
 
   // ---- VIEW SWITCHING & EVENTS ----
+  const VIEW_ORDER = ["overview", "queue", "prs", "repos", "logs"];
   const VIEW_TITLES = {
-    overview: "Overview",
-    queue: "Work Queue",
+    overview: "Ledger",
+    queue: "Queue",
     prs: "Pull Requests",
     repos: "Repositories",
-    logs: "Activity & Logs",
+    logs: "Chronicle",
   };
 
   function switchView(view, subtab = null) {
     state.view = view;
-    document.querySelectorAll(".nav-item").forEach((b) =>
-      b.classList.toggle("active", b.dataset.view === view)
-    );
+    document.querySelectorAll(".index-tab").forEach((b) => {
+      const isActive = b.dataset.view === view;
+      b.classList.toggle("active", isActive);
+      if (isActive) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
     document.querySelectorAll(".view").forEach((s) =>
       s.classList.toggle("active", s.id === `view-${view}`)
     );
-    $("view-title").textContent = VIEW_TITLES[view] || view;
+    const titleEl = $("view-title");
+    if (titleEl) titleEl.textContent = VIEW_TITLES[view] || view;
     if (view === "logs" && subtab) setActivityTab(subtab);
     refreshActiveView();
   }
 
   function setActivityTab(tab) {
     state.filters.activityTab = tab;
-    document.querySelectorAll("#activity-tabs .seg-btn").forEach((b) =>
+    document.querySelectorAll("#activity-tabs .filter-tab").forEach((b) =>
       b.classList.toggle("active", b.dataset.atab === tab)
     );
     ["console", "events", "attempts", "notifications"].forEach((t) => {
@@ -1306,7 +1308,7 @@
   }
 
   function bindEvents() {
-    document.querySelectorAll(".nav-item").forEach((btn) => {
+    document.querySelectorAll(".index-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
@@ -1430,7 +1432,6 @@
       }
     }
 
-    // Delegated clicks & keyboard activation for jump links, drawers, expandable rows
     document.body.addEventListener("click", (ev) => activateElement(ev.target));
     document.body.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" && ev.key !== " ") return;
@@ -1450,14 +1451,14 @@
       const chip = ev.target.closest("[data-qstatus]");
       if (!chip) return;
       state.filters.queueStatus = chip.dataset.qstatus;
-      $("queue-status-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      $("queue-status-chips").querySelectorAll(".filter-tab").forEach((c) => c.classList.toggle("active", c === chip));
       refreshQueue();
     });
     $("queue-kind-seg").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-qkind]");
       if (!btn) return;
       state.filters.queueKind = btn.dataset.qkind;
-      $("queue-kind-seg").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      $("queue-kind-seg").querySelectorAll(".kind-btn").forEach((b) => b.classList.toggle("active", b === btn));
       refreshQueue();
     });
     $("queue-search").addEventListener("input", (ev) => {
@@ -1470,7 +1471,7 @@
       const chip = ev.target.closest("[data-prstate]");
       if (!chip) return;
       state.filters.prState = chip.dataset.prstate;
-      $("pr-state-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      $("pr-state-chips").querySelectorAll(".filter-tab").forEach((c) => c.classList.toggle("active", c === chip));
       refreshPrs();
     });
     $("pr-search").addEventListener("input", (ev) => {
@@ -1483,7 +1484,7 @@
       const chip = ev.target.closest("[data-rscope]");
       if (!chip) return;
       state.filters.repoScope = chip.dataset.rscope;
-      $("repo-scope-chips").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
+      $("repo-scope-chips").querySelectorAll(".filter-tab").forEach((c) => c.classList.toggle("active", c === chip));
       refreshRepos();
     });
     $("repo-sort").addEventListener("change", (ev) => {
@@ -1495,7 +1496,7 @@
       debouncedRepos();
     });
 
-    // Activity filters
+    // Chronicle filters
     $("activity-tabs").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-atab]");
       if (btn) setActivityTab(btn.dataset.atab);
@@ -1524,6 +1525,7 @@
         closeDrawer();
         return;
       }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
       if (ev.key === "/") {
         ev.preventDefault();
@@ -1532,6 +1534,9 @@
         if (el && !el.classList.contains("hidden")) el.focus();
       } else if (ev.key === "r") {
         refreshActiveView();
+      } else if (ev.key >= "1" && ev.key <= "5") {
+        const nextView = VIEW_ORDER[Number(ev.key) - 1];
+        if (nextView) switchView(nextView);
       }
     });
   }
@@ -1550,7 +1555,6 @@
       }
     }, 1000);
 
-    // Periodic background refresh for SQLite state (queue due times, attempts, PRs)
     state.refreshTimer = setInterval(() => {
       if (!document.hidden) refreshActiveView();
     }, 10000);
