@@ -64,7 +64,7 @@
 
       <nav class="index-nav" aria-label="Primary navigation">
         <div class="index-tabs">
-          <button class="index-tab active" data-view="overview" type="button">
+          <button class="index-tab active" data-view="overview" aria-current="page" type="button">
             <span class="index-num mono" aria-hidden="true">01</span>
             <span class="index-label">Ledger</span>
           </button>
@@ -292,9 +292,9 @@
       </section>
     </main>
 
+    <span id="view-title" class="sr-only" aria-live="polite">Ledger</span>
     <footer class="folio-foot mono">
       <span>Keys: <kbd>1</kbd>–<kbd>5</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
-      <span id="view-title" class="sr-only">Ledger</span>
     </footer>
   </div>
 

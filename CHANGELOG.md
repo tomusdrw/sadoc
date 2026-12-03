@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Web UI layout.** Replaced the sidebar-and-KPI-card dashboard in `sadoc serve`
+  with an editorial ledger layout: double-ruled masthead with colophon bar,
+  numbered horizontal view navigation (`1`–`5` keyboard shortcuts), hairline
+  telemetry strip with slot notches for daily PR budgets, compact idle watch
+  band, asymmetric overview with a sticky Live Wire rail, and a ruled
+  specification list in the detail drawer while preserving the Parchment and
+  Night Watch color palettes.
+
 ## [1.0.0]
 
 First public release. Named after Sadoc Burrows, the Trailfinder of the Harfoots

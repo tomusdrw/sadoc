@@ -1264,9 +1264,12 @@
 
   function switchView(view, subtab = null) {
     state.view = view;
-    document.querySelectorAll(".index-tab").forEach((b) =>
-      b.classList.toggle("active", b.dataset.view === view)
-    );
+    document.querySelectorAll(".index-tab").forEach((b) => {
+      const isActive = b.dataset.view === view;
+      b.classList.toggle("active", isActive);
+      if (isActive) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
     document.querySelectorAll(".view").forEach((s) =>
       s.classList.toggle("active", s.id === `view-${view}`)
     );

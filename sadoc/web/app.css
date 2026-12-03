@@ -6,103 +6,112 @@
   --radius-xs: 2px;
   --radius-sm: 3px;
 
-  /* Fixed spruce & brass accents used on dark active bands */
-  --spruce-band: #1a352a;
-  --spruce-band-deep: #132820;
-  --band-ink: #f3ede0;
-  --band-muted: rgba(243, 237, 224, 0.72);
-  --brass: #c9a456;
-  --brass-pale: #ead6a4;
+  /* Fixed forest & gold binding shared across both themes (matches sadoc/logo.png & sadoc/email_template.py) */
+  --forest: #244538;
+  --forest-deep: #1a3329;
+  --forest-bright: #2e5948;
+  --gold-bright: #d9bd78;
+  --gold-pale: #efe0b4;
+  --parchment-pure: #faf5e8;
+
+  /* Aliases used on dark active bands */
+  --spruce-band: var(--forest);
+  --spruce-band-deep: var(--forest-deep);
+  --band-ink: var(--parchment-pure);
+  --band-muted: rgba(250, 245, 232, 0.74);
+  --brass: var(--gold-bright);
+  --brass-pale: var(--gold-pale);
 }
 
 /* ==========================================================================
-   DAY PAPER — Unbleached Rag Stock & Spruce / Iron-Gall Ink
+   THEME 1: THE STAR-BOOK (Parchment & Woodland Ink — Default)
+   Matches sadoc/logo.png & sadoc/email_template.py
    ========================================================================== */
 html[data-theme="parchment"] {
   color-scheme: light;
-  --paper: #f4efe3;
-  --paper-raised: #fbf8f1;
-  --paper-inset: #ebe4d4;
-  --paper-deep: #dfd6c2;
+  --paper: #eae2cf;
+  --paper-raised: #faf5e8;
+  --paper-inset: #f2ead7;
+  --paper-deep: #e7dcc3;
 
-  --ink: #1e2621;
-  --ink-2: #52594e;
-  --ink-3: #757c70;
+  --ink: #2e291f;
+  --ink-2: #625946;
+  --ink-3: #837860;
 
-  --rule: #cfc4ac;
-  --rule-strong: #92876f;
-  --rule-heavy: #1e2621;
-  --rule-subtle: rgba(30, 38, 33, 0.1);
+  --rule: #d8c9a6;
+  --rule-strong: #c5b182;
+  --rule-heavy: #2e291f;
+  --rule-subtle: rgba(112, 102, 80, 0.18);
 
-  --spruce: #1f4435;
-  --spruce-soft: rgba(31, 68, 53, 0.09);
-  --ochre: #875f1a;
-  --ochre-soft: rgba(135, 95, 26, 0.11);
+  --spruce: #284b3c;
+  --spruce-soft: #e6eee4;
+  --ochre: #9a7424;
+  --ochre-soft: rgba(154, 116, 36, 0.13);
 
-  --ok: #21593a;
-  --ok-soft: rgba(33, 89, 58, 0.1);
-  --warn: #8a5013;
-  --warn-soft: rgba(138, 80, 19, 0.11);
-  --danger: #923127;
-  --danger-soft: rgba(146, 49, 39, 0.1);
-  --info: #22546e;
-  --info-soft: rgba(34, 84, 110, 0.1);
-  --violet: #5a3c78;
-  --violet-soft: rgba(90, 60, 120, 0.1);
+  --ok: #29573b;
+  --ok-soft: #e6efe2;
+  --warn: #7d4c17;
+  --warn-soft: #f5e9ce;
+  --danger: #7f342b;
+  --danger-soft: #f5e4db;
+  --info: #265973;
+  --info-soft: #e2edf2;
+  --violet: #5c3f7a;
+  --violet-soft: #ede6f4;
 
-  --wire-bg: #151c18;
-  --wire-bar: #101613;
-  --wire-fg: #e2dccd;
-  --wire-muted: #849186;
-  --wire-rule: rgba(201, 164, 86, 0.22);
+  --wire-bg: #15211b;
+  --wire-bar: #101a15;
+  --wire-fg: #e6dfd0;
+  --wire-muted: #8c998b;
+  --wire-rule: rgba(217, 189, 120, 0.25);
 
-  --scrim: rgba(20, 26, 22, 0.48);
-  --drawer-shadow: -18px 0 42px rgba(20, 26, 22, 0.18);
+  --scrim: rgba(18, 28, 22, 0.56);
+  --drawer-shadow: -12px 0 40px rgba(26, 33, 28, 0.28);
 }
 
 /* ==========================================================================
-   NIGHT PAPER — Lamp-lit Slate-Pine Folio & Antique Brass
+   THEME 2: NIGHT WATCH (Starlit Woodland & Old Brass)
    ========================================================================== */
 html[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #111613;
-  --paper-raised: #171e1a;
-  --paper-inset: #1d2621;
-  --paper-deep: #27322b;
+  --paper: #0e1613;
+  --paper-raised: #15211c;
+  --paper-inset: #1b2a24;
+  --paper-deep: #23362e;
 
-  --ink: #ece6d8;
-  --ink-2: #a8afa3;
-  --ink-3: #747d72;
+  --ink: #f3ede0;
+  --ink-2: #b4b9aa;
+  --ink-3: #7f8a7d;
 
-  --rule: rgba(214, 199, 168, 0.18);
-  --rule-strong: rgba(214, 199, 168, 0.36);
-  --rule-heavy: rgba(236, 230, 216, 0.72);
-  --rule-subtle: rgba(214, 199, 168, 0.09);
+  --rule: rgba(217, 189, 120, 0.2);
+  --rule-strong: rgba(217, 189, 120, 0.36);
+  --rule-heavy: rgba(243, 237, 224, 0.72);
+  --rule-subtle: rgba(217, 189, 120, 0.1);
 
-  --spruce: #64bf90;
-  --spruce-soft: rgba(100, 191, 144, 0.12);
-  --ochre: #d8b56b;
-  --ochre-soft: rgba(216, 181, 107, 0.14);
+  --spruce: #44b580;
+  --spruce-soft: rgba(68, 181, 128, 0.14);
+  --ochre: #dfc27d;
+  --ochre-soft: rgba(223, 194, 125, 0.14);
 
-  --ok: #68cb93;
-  --ok-soft: rgba(104, 203, 147, 0.13);
-  --warn: #e3ad54;
-  --warn-soft: rgba(227, 173, 84, 0.14);
-  --danger: #e47467;
-  --danger-soft: rgba(228, 116, 103, 0.14);
-  --info: #7ab6d8;
-  --info-soft: rgba(122, 182, 216, 0.14);
-  --violet: #b694e8;
-  --violet-soft: rgba(182, 148, 232, 0.14);
+  --ok: #58c98e;
+  --ok-soft: rgba(88, 201, 142, 0.15);
+  --warn: #e8b45a;
+  --warn-soft: rgba(232, 180, 90, 0.16);
+  --danger: #eb7365;
+  --danger-soft: rgba(235, 115, 101, 0.16);
+  --info: #74b4dc;
+  --info-soft: rgba(116, 180, 220, 0.15);
+  --violet: #ba98f2;
+  --violet-soft: rgba(186, 152, 242, 0.16);
 
-  --wire-bg: #0b100d;
-  --wire-bar: #080c0a;
-  --wire-fg: #dfd9c9;
-  --wire-muted: #768378;
-  --wire-rule: rgba(216, 181, 107, 0.22);
+  --wire-bg: #0b120f;
+  --wire-bar: #080d0b;
+  --wire-fg: #e6dfd0;
+  --wire-muted: #8c998b;
+  --wire-rule: rgba(217, 189, 120, 0.22);
 
-  --scrim: rgba(4, 7, 5, 0.68);
-  --drawer-shadow: -20px 0 48px rgba(0, 0, 0, 0.52);
+  --scrim: rgba(14, 22, 19, 0.72);
+  --drawer-shadow: -14px 0 44px rgba(0, 0, 0, 0.55);
 }
 
 *, *::before, *::after {
@@ -302,7 +311,7 @@ html[data-theme="parchment"] .masthead-mark {
 html[data-theme="dark"] .masthead-mark-wrap {
   width: 46px;
   height: 42px;
-  background: #ede5d2;
+  background: var(--parchment-pure);
   padding: 2px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--rule-strong);
@@ -1095,9 +1104,9 @@ html[data-theme="dark"] .masthead-mark {
   letter-spacing: 0.04em;
 }
 
-.log-lvl.info { color: #7bbbe0; }
-.log-lvl.warning { color: #e5b75c; }
-.log-lvl.error { color: #eb7a6d; }
+.log-lvl.info { color: #7ac0e8; }
+.log-lvl.warning { color: #ebc068; }
+.log-lvl.error { color: #ef7c70; }
 
 .log-msg {
   white-space: pre-wrap;
