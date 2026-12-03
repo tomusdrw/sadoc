@@ -1,9 +1,38 @@
 (() => {
   "use strict";
 
+  const tokenPattern = new RegExp([
+    /^(?<table>[ \t]*\[\[?[^\n\]]+\]\]?)/,
+    /^(?<key>[ \t]*(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[\w-]+)(?:[ \t]*\.[ \t]*(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[\w-]+))*(?=[ \t]*=))/,
+    /(?<comment>#[^\n]*)/,
+    /(?<string>"""(?:\\[\s\S]|[^"\\]|"(?!""))*(?:"""|(?![\s\S]))|'''[\s\S]*?(?:'''|(?![\s\S]))|"(?:\\.|[^"\\\n])*"?|'[^'\n]*'?)/,
+    /(?<literal>\b(?:true|false|inf|nan|\d[\w.+:-]*)\b)/,
+  ].map((pattern) => pattern.source).join("|"), "gm");
+
+  function escapeText(text) {
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function highlightedToml(text, errorLine) {
+    let markup = "";
+    let offset = 0;
+    for (const token of text.matchAll(tokenPattern)) {
+      markup += escapeText(text.slice(offset, token.index));
+      const kind = Object.keys(token.groups).find((key) => token.groups[key] !== undefined);
+      markup += token[0].split("\n")
+        .map((line) => `<span class="toml-${kind}">${escapeText(line)}</span>`).join("\n");
+      offset = token.index + token[0].length;
+    }
+    markup += escapeText(text.slice(offset));
+    return markup.split("\n").map((line, index) => (
+      index + 1 === errorLine ? `<span class="toml-error">${line || " "}</span>` : line
+    )).join("\n") + "\u200b";
+  }
+
   function initConfigEditor(onUnauthorized) {
     const $ = (id) => document.getElementById(id);
     const editor = $("config-text");
+    const highlight = $("config-highlight");
     const input = $("config-message");
     const conversation = $("config-messages");
     const history = [];
@@ -12,6 +41,16 @@
     let preserveCrlf = false;
     let writable = false;
     let busy = false;
+
+    function syncHighlightScroll() {
+      highlight.style.transform = `translate(${-editor.scrollLeft}px, ${-editor.scrollTop}px)`;
+    }
+
+    function paint(diagnostic = null) {
+      highlight.innerHTML = highlightedToml(editor.value, diagnostic?.line);
+      editor.setAttribute("aria-invalid", String(diagnostic !== null));
+      syncHighlightScroll();
+    }
 
     function syncControls() {
       const loaded = revision !== null;
@@ -41,6 +80,7 @@
       if (!response.ok) {
         throw Object.assign(new Error(data.error || `Request failed (HTTP ${response.status}).`), {
           status: response.status,
+          location: data.location,
         });
       }
       return data;
@@ -57,6 +97,7 @@
         const data = await request("/api/config");
         revision = data.revision;
         editor.value = data.text;
+        paint();
         savedText = editor.value;
         preserveCrlf = data.text.includes("\r\n") && !data.text.replace(/\r\n/g, "").includes("\n");
         writable = data.writable;
@@ -94,6 +135,7 @@
             return;
           }
           editor.value = proposal;
+          paint();
           status("config-status", "Proposal in editor. Review it before saving.");
           status("config-chat-status", "");
           syncControls();
@@ -138,6 +180,7 @@
       const draft = editor.value;
       busy = true;
       syncControls();
+      paint();
       status("config-status", "Saving…");
       try {
         const data = await request("/api/config/save", { text: draftText(draft), revision });
@@ -145,8 +188,10 @@
         savedText = draft;
         status("config-status", "Saved to disk.");
       } catch (error) {
-        status("config-status", error.message, true);
+        const location = error.location;
+        status("config-status", location ? `Line ${location.line} · ${error.message}` : error.message, true);
         if (error.status === 422) {
+          if (editor.value === draft) paint(location ?? {});
           appendTurn("Validation", error.message);
           await ask(draft, "", true);
         }
@@ -172,7 +217,12 @@
       }
     });
 
-    editor.addEventListener("input", syncControls);
+    editor.addEventListener("input", () => {
+      if (editor.getAttribute("aria-invalid") === "true") status("config-status", "");
+      paint();
+      syncControls();
+    });
+    editor.addEventListener("scroll", syncHighlightScroll);
     input.addEventListener("input", syncControls);
     $("config-reload").addEventListener("click", () => load(true));
     return load;

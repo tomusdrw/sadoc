@@ -667,10 +667,64 @@ html[data-theme="dark"] .masthead-mark {
   resize: vertical;
 }
 
-.config-panel .config-text {
-  min-height: 28rem;
+.config-code {
+  position: relative;
+}
+
+.config-panel .config-text,
+.config-highlight {
   font-family: var(--font-mono);
+  font-size: 13px;
   line-height: 1.6;
+  letter-spacing: normal;
+  tab-size: 4;
+  white-space: pre;
+}
+
+.config-panel .config-text {
+  position: relative;
+  display: block;
+  min-height: 28rem;
+  color: transparent;
+  caret-color: var(--ink);
+  background: transparent;
+}
+
+.config-panel .config-text::selection {
+  background: var(--spruce-soft);
+  color: var(--ink);
+}
+
+.config-highlight {
+  position: absolute;
+  inset: 1px;
+  margin: 0;
+  padding: 10px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.config-highlight code {
+  display: block;
+  font: inherit;
+}
+
+.toml-table { color: var(--violet); }
+.toml-key { color: var(--info); }
+.toml-string { color: var(--ok); }
+.toml-literal { color: var(--warn); }
+.toml-comment { color: var(--ink-3); }
+.toml-error {
+  background: var(--danger-soft);
+  text-decoration: underline wavy var(--danger);
+  text-underline-offset: 3px;
+}
+
+.config-panel .config-text[aria-invalid="true"] { border-color: var(--danger); }
+
+@media (forced-colors: active) {
+  .config-highlight { display: none; }
+  .config-panel .config-text { color: CanvasText; background: Canvas; }
 }
 
 .config-message {

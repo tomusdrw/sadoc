@@ -1083,6 +1083,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             append(...children) { this.children.push(...children); },
             disabled: false,
             scrollTop: 0,
+            scrollLeft: 0,
             scrollHeight: 0,
             focused: false,
             focus() { this.focused = true; },
@@ -1189,7 +1190,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true }) };
               }
               if (url === "/api/config/save" && payload.text === invalidTOML) {
-                return { ok: false, status: 422, json: async () => ({ error: configError }) };
+                return { ok: false, status: 422, json: async () => ({ error: configError, location: { line: 2, column: 1 } }) };
               }
               const body = url === "/api/config/chat"
                 ? { reply: "Use three workers.", text: fixedTOML }
@@ -1269,6 +1270,12 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(elementsById.get("view-title").textContent, "Configuration");
           const draft = elementsById.get("config-text");
           assert.equal(draft.value, savedTOML);
+          const highlight = elementsById.get("config-highlight");
+          assert.match(highlight.innerHTML, /toml-table/);
+          assert.match(highlight.innerHTML, /toml-key/);
+          draft.value = savedTOML + "# <img>";
+          await draft.dispatch("input");
+          assert.match(highlight.innerHTML, /toml-comment.*&lt;img&gt;/);
           draft.value = invalidTOML;
           await draft.dispatch("input");
           const editor = elementsById.get("config-editor");
@@ -1277,6 +1284,8 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             ["/api/config", "/api/config/save", "/api/config/chat"]);
           assert.equal(configCalls[2].payload.repair, true);
           assert.equal(configCalls[2].payload.text, invalidTOML);
+          assert.match(highlight.innerHTML, /toml-error/);
+          assert.equal(draft.getAttribute("aria-invalid"), "true");
           const turns = elementsById.get("config-messages").children;
           assert.equal(turns[0].children[1].textContent, configError);
           assert.equal(turns[1].children[1].textContent, "Use three workers.");
@@ -1284,6 +1293,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(proposal.children[1].textContent, fixedTOML);
           await proposal.children[2].dispatch("click");
           assert.equal(draft.value, fixedTOML);
+          assert.doesNotMatch(highlight.innerHTML, /toml-error/);
           assert.equal(configCalls.length, 3);
           await editor.dispatch("submit", { preventDefault() {} });
           assert.deepEqual(configCalls[3].payload, { text: fixedTOML, revision: "first" });

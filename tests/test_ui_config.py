@@ -126,7 +126,9 @@ def test_preserves_existing_unrecognized_settings(editor):
     ("text", "diagnostic"),
     [
         ("[run", "invalid TOML"),
+        ("[run]\nworkers = @", "invalid TOML"),
         ("[run]\nworkers = 4", "run.workers"),
+        ("[service]\nwindow = '29:00-06:00'", "service.window"),
         ("scope = false", "scope"),
         ("[models.config]\nbase_url = 42", "models.config.base_url"),
         ("[notify]\nenabled = true\nbackend = 42", "notify.backend"),
@@ -140,6 +142,7 @@ def test_invalid_draft_is_rejected_with_diagnostic(editor, text, diagnostic):
     status, result = call(url, "/api/config/save", {"text": text, "revision": config["revision"]})
     assert status == 422
     assert diagnostic in result["error"]
+    assert result["location"]["line"] == len(text.splitlines())
     assert path.read_bytes().decode() == config["text"]
 
 

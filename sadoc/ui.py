@@ -1551,7 +1551,10 @@ class _Handler(BaseHTTPRequestHandler):
                     ) from None
                 result = editor.save(body) if action == "save" else editor.chat(body)
         except EditorError as exc:
-            self._send_json({"error": str(exc)}, status=exc.status, head_only=head_only)
+            error = {"error": str(exc)}
+            if exc.location is not None:
+                error["location"] = exc.location
+            self._send_json(error, status=exc.status, head_only=head_only)
         except OSError:
             message = "Could not read the configuration file."
             if action == "save":

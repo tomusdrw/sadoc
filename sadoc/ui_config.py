@@ -71,9 +71,39 @@ Recognized settings by section:
 
 
 class EditorError(Exception):
-    def __init__(self, status: HTTPStatus, message: str):
+    def __init__(self, status: HTTPStatus, message: str, *, location: dict[str, int] | None = None):
         super().__init__(message)
         self.status = status
+        self.location = location
+
+
+def _error_location(text: str, error: str) -> dict[str, int] | None:
+    if error.startswith("invalid TOML:"):
+        if match := re.search(r"\(at line (\d+), column (\d+)\)$", error):
+            return {"line": int(match[1]), "column": int(match[2])}
+        if error.endswith("(at end of document)"):
+            lines = text.split("\n")
+            return {"line": len(lines), "column": len(lines[-1]) + 1}
+        return None
+
+    setting = error.removeprefix("Unknown configuration setting: ")
+    if match := re.match(r"\[([^\]]+)\] ([\w-]+)", setting):
+        setting = f"{match[1]}.{match[2]}"
+    elif match := re.search(r"\b[\w-]+(?:\.[\w/-]+)+\b", setting):
+        setting = match[0]
+    else:
+        setting = setting.partition(" ")[0]
+    section = ""
+    for line, source in enumerate(text.split("\n"), 1):
+        if match := re.match(r"\s*\[\[?([^\]]+)\]", source):
+            section = re.sub(r"\s*\.\s*", ".", match[1].strip()).replace('"', "").replace("'", "")
+            if section == setting:
+                return {"line": line, "column": source.index("[") + 1}
+        elif match := re.match(r"""\s*(["']?)([\w./-]+)\1\s*=""", source):
+            key = f"{section}.{match[2]}" if section else match[2]
+            if key == setting:
+                return {"line": line, "column": match.start(2) + 1}
+    return None
 
 
 def _unknown_settings(text: str) -> set[str]:
@@ -188,7 +218,9 @@ class ConfigEditor:
             if error := _validation_error(
                 text, (previous or b"").decode("utf-8", errors="replace")
             ):
-                raise EditorError(HTTPStatus.UNPROCESSABLE_ENTITY, error)
+                raise EditorError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY, error, location=_error_location(text, error)
+                )
             if not self._writable(path):
                 raise EditorError(HTTPStatus.FORBIDDEN, "The configuration file is read-only.")
             if previous != raw:

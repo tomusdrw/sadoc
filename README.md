@@ -127,9 +127,10 @@ worker, daily PR budget and overlapping-PR checks as scheduled work.
 
 In **Configuration**, edit the active TOML file directly or ask the configuration
 agent to propose a change. The agent sees the editor draft and uses the running
-service's base model, with an optional `[models.config]` override. A failed
-validation appears in the conversation and automatically asks the agent for a
-repair. Use **Apply to editor** to review or refine the proposal, then **Save**
+service's base model, with an optional `[models.config]` override. The editor
+highlights TOML syntax and underlines the relevant line when validation can
+locate the error. A failed save also asks the agent for a repair in the
+conversation. Use **Apply to editor** to review or refine the proposal, then **Save**
 to write it. Restart `sadoc serve` to load the saved settings. Keep credentials
 in the service environment. A read-only configuration mount allows previewing
 and discussing drafts in the UI, with saving disabled.

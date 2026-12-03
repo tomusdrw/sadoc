@@ -306,8 +306,11 @@
                 <button class="tool-btn tool-btn-ink" id="config-save" type="submit" disabled>Save</button>
               </div>
             </div>
-            <textarea class="field-input config-text" id="config-text" spellcheck="false"
-              autocapitalize="off" autocomplete="off" aria-describedby="config-status config-help" disabled></textarea>
+            <div class="config-code">
+              <pre class="config-highlight" aria-hidden="true"><code id="config-highlight"></code></pre>
+              <textarea class="field-input config-text" id="config-text" spellcheck="false" wrap="off"
+                autocapitalize="off" autocomplete="off" aria-describedby="config-status config-help" disabled></textarea>
+            </div>
             <p class="config-status" id="config-status" role="status"></p>
             <p class="config-help" id="config-help">Restart Sadoc to load saved changes.</p>
           </form>
