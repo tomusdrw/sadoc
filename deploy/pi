@@ -33,4 +33,5 @@ exec bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-p
     --setenv SADOC_ALLOW_NET "${SADOC_ALLOW_NET:-0}" \
     --setenv SADOC_DISCOVERY "${SADOC_DISCOVERY:-0}" \
     --setenv SADOC_PLAYWRIGHT_RUNNER /opt/sadoc/extensions/playwright-runner.mjs \
+    --setenv SADOC_TOOL_INSTALLER /opt/sadoc/extensions/tool_install.py \
     "${recipe[@]}" /opt/pi/node_modules/.bin/pi --no-mcp "$@"

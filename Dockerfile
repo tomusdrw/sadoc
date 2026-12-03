@@ -27,7 +27,7 @@ RUN apt-get update \
     && install -d -o node -g node -m 0700 /home/node/.sadoc
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libreoffice-writer \
+    && apt-get install -y --no-install-recommends ffmpeg libreoffice-writer skopeo \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/sadoc
