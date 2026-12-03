@@ -8,6 +8,7 @@ import json
 import signal
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from threading import Event
 
@@ -50,11 +51,19 @@ class Service:
     def _day(self, now):
         return datetime.fromtimestamp(now, self.cfg.service.timezone).date().isoformat()
 
-    def budget_available(self, now):
-        row = self.state.conn.execute(
+    def budget_available(self, now, conn=None):
+        db = self.state.conn if conn is None else conn
+        row = db.execute(
             "SELECT submissions FROM service_budget WHERE day=?", (self._day(now),)
         ).fetchone()
         return (row[0] if row else 0) < self.cfg.max_prs_per_night
+
+    def request_run(self, job_key):
+        # HTTP requests run on separate threads from the worker.
+        with closing(sqlite3.connect(self.state.path)) as db:
+            db.row_factory = sqlite3.Row
+            now = time.time()
+            return Queue.request_run(db, job_key, now, self.budget_available(now, db))
 
     def reserve_submission(self):
         # Charge before the remote call. A lost GitHub response still consumes a slot.
@@ -196,7 +205,9 @@ class Service:
         now = time.time()
         if self._remind_if_due(now):
             return True
-        if not planner.remaining_window(self.cfg, now):
+        if not planner.remaining_window(self.cfg, now) and not self.queue.manual_pending(
+            self.budget_available(now)
+        ):
             if self.hub is not None:
                 self.hub.set_phase("sleeping")
             return False
@@ -223,10 +234,6 @@ class Service:
             self.sync_prs = False
         now = time.time()
         remaining = planner.remaining_window(self.cfg, now)
-        if not remaining:
-            if self.hub is not None:
-                self.hub.set_phase("sleeping")
-            return False
         job = self.queue.claim(
             now,
             remaining,
@@ -274,12 +281,20 @@ def serve(worker):
         workspaces.recover(worker.cfg.workdir)
         queue = Queue(state.conn)
         queue.recover()
-        hub: ActivityHub | None = None
+        hub = ActivityHub() if worker.cfg.service.ui else None
         ui_server: UIServer | None = None
         original_log = worker.log
-        if worker.cfg.service.ui:
-            hub = ActivityHub()
-            ui_server = UIServer(worker.cfg, state.path, hub)
+        daemon = Service(worker, queue, hub=hub)
+        wake = Event()
+
+        def request_run(job_key):
+            key = daemon.request_run(job_key)
+            if key:
+                wake.set()
+            return key
+
+        if hub is not None:
+            ui_server = UIServer(worker.cfg, state.path, hub, request_run=request_run)
             try:
                 url = ui_server.start()
             except (OSError, ValueError) as exc:
@@ -313,15 +328,18 @@ def serve(worker):
                 )
             worker.log(f"UI listening on {url}")
 
-        daemon = Service(worker, queue, hub=hub)
         stopped = Event()
 
         def stop(signum, frame):
             stopped.set()
+            wake.set()
 
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
-            while not stopped.is_set():
+            while True:
+                wake.clear()
+                if stopped.is_set():
+                    break
                 try:
                     if daemon.tick():
                         worker.reset_discovery()
@@ -330,7 +348,7 @@ def serve(worker):
                     if hub is not None:
                         hub.set_phase("idle", last_error=f"service refresh failed: {exc}")
                     worker.log(f"service refresh failed: {exc}", level="error")
-                stopped.wait(30)
+                wake.wait(30)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

@@ -634,11 +634,12 @@
             <th>Due</th>
             <th class="num">Est.</th>
             <th>Reason</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items.map((j) => `
-            <tr class="clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
+            <tr class="clickable" data-open-repo="${esc(j.repo)}">
               <td>${jobStatusStamp(j.status)}</td>
               <td>${kindStamp(j.kind, j.priority_label)}</td>
               <td>
@@ -655,6 +656,7 @@
                 <div>${esc(j.reason)}</div>
                 ${j.attempts ? `<div class="cell-sub">${esc(j.attempts)} failed attempt${j.attempts === 1 ? "" : "s"}</div>` : ""}
               </td>
+              <td>${j.status === "running" ? "" : j.run_requested ? "Requested" : `<button type="button" class="tool-btn" data-run="job" data-key="${esc(j.key)}">Run now</button>`}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -752,15 +754,16 @@
             <th>Build Recipe</th>
             <th class="num">Last Scan</th>
             <th class="num">Scope / Next Job</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items.map((r) => `
-            <tr class="clickable" data-open-repo="${esc(r.repo)}" role="button" tabindex="0">
+            <tr class="clickable" data-open-repo="${esc(r.repo)}">
               <td>
                 <div class="cell-row">
                   ${r.is_running ? '<span class="running-sq" aria-label="Running"></span>' : ""}
-                  <strong>${esc(r.repo)}</strong>
+                  ${repoButton(r.repo)}
                 </div>
                 <div class="cell-sub mono">${esc(r.default_branch || "—")} ${r.pushed_at ? `· pushed ${esc(r.pushed_at.slice(0, 10))}` : ""}</div>
               </td>
@@ -781,6 +784,7 @@
                   ? `<span class="mono">${r.next_due ? `next ${esc(fmtRelative(r.next_due))}` : "—"}</span>`
                   : `<span class="cell-sub">${esc(r.scope_reason || "excluded")}</span>`}
               </td>
+              <td>${r.in_scope ? `<button type="button" class="tool-btn" data-run="job" data-key="scan:${esc(r.repo)}">Scan now</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -1362,7 +1366,43 @@
       });
     }
 
+    const latestRun = new WeakMap();
+    async function requestRun(button) {
+      const action = button.dataset.run;
+      const status = $(button.closest("#view-queue") ? "queue-run-status" : "repo-run-status");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      latestRun.set(status, controller);
+      button.disabled = true;
+      status.textContent = "Requesting run…";
+      try {
+        const response = await fetch("/api/run", {
+          method: "POST",
+          signal: controller.signal,
+          headers: { "Content-Type": "application/json", "X-Sadoc-Action": "run" },
+          body: JSON.stringify({ action, key: button.dataset.key }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Request failed");
+        if (latestRun.get(status) === controller) {
+          status.textContent = `Request accepted · ${result.queued}`;
+        }
+      } catch (error) {
+        if (latestRun.get(status) === controller) {
+          status.textContent = controller.signal.aborted ? "Request timed out. Check the queue for its status." : error.message;
+        }
+      } finally {
+        clearTimeout(timer);
+        button.disabled = false;
+      }
+    }
+
     function activateElement(target) {
+      const run = target.closest("[data-run]");
+      if (run) {
+        requestRun(run);
+        return;
+      }
       if (target.closest("[data-stop]")) return;
 
       const jump = target.closest("[data-jump]");

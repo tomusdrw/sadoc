@@ -197,6 +197,7 @@
             <button class="filter-tab" data-qstatus="blocked" type="button">Blocked <span class="mono" data-count="blocked">0</span></button>
           </div>
           <div class="filter-controls">
+            <button type="button" class="tool-btn" data-run="next">Run next</button>
             <div class="kind-switch" id="queue-kind-seg">
               <button class="kind-btn active" data-qkind="all" type="button">All</button>
               <button class="kind-btn" data-qkind="update" type="button">Update</button>
@@ -206,6 +207,7 @@
             <input class="field-input" id="queue-search" type="search" placeholder="Filter repo, reason… (/)">
           </div>
         </div>
+        <div role="status" id="queue-run-status"></div>
         <div class="table-sheet" id="queue-table-wrap"></div>
       </section>
 
@@ -242,6 +244,7 @@
             <input class="field-input" id="repo-search" type="search" placeholder="Filter repository… (/)">
           </div>
         </div>
+        <div role="status" id="repo-run-status"></div>
         <div class="table-sheet" id="repos-table-wrap"></div>
       </section>
 

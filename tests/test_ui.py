@@ -406,7 +406,7 @@ def test_serve_runs_ui_captures_logs_and_cleans_up(tmp_path, monkeypatch):
 
     seen_url: list[str] = []
     started = threading.Event()
-    stop_event = threading.Event()
+    handlers = {}
     worker_holder: list[Mock] = []
 
     def fake_log(msg, *args, **kwargs):
@@ -415,8 +415,7 @@ def test_serve_runs_ui_captures_logs_and_cleans_up(tmp_path, monkeypatch):
             started.set()
 
     # Avoid real signal installation in background thread and stop cleanly on demand.
-    monkeypatch.setattr(service.signal, "signal", lambda *a, **kw: None)
-    monkeypatch.setattr(service, "Event", lambda: stop_event)
+    monkeypatch.setattr(service.signal, "signal", handlers.__setitem__)
     monkeypatch.setattr(service.Service, "tick", lambda self: False)
 
     rc_holder: list[int] = []
@@ -444,7 +443,7 @@ def test_serve_runs_ui_captures_logs_and_cleans_up(tmp_path, monkeypatch):
         _, logs = _get_json(f"{url}/api/logs")
         assert any(entry["message"] == "custom pipeline step" for entry in logs["items"])
     finally:
-        stop_event.set()
+        handlers[service.signal.SIGTERM](service.signal.SIGTERM, None)
         t.join(timeout=5)
 
     assert rc_holder == [0]
@@ -963,6 +962,32 @@ def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeyp
         server2.stop()
 
 
+def test_run_endpoint_requires_auth_and_explicit_action_header(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    submit = Mock(return_value="scan:o/a")
+    server = UIServer(
+        cfg, tmp_path / "state.db", ActivityHub(), auth_token="secret", request_run=submit
+    )
+    server.start()
+    try:
+        for headers, status in [
+            ({"X-Sadoc-Action": "run"}, 401),
+            ({"Authorization": "Bearer secret"}, 403),
+            ({"Authorization": "Bearer secret", "X-Sadoc-Action": "run"}, 202),
+        ]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request(
+                "POST", "/api/run", json.dumps({"action": "job", "key": "scan:o/a"}), headers
+            )
+            resp = conn.getresponse()
+            assert resp.status == status
+            resp.read()
+            conn.close()
+        submit.assert_called_once_with("scan:o/a")
+    finally:
+        server.stop()
+
+
 def test_ui_static_assets_preserve_palette_bindings_and_accessibility():
     import re
     from pathlib import Path
@@ -1224,3 +1249,48 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_run_endpoint_shares_login_failure_limit(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    submit = Mock()
+    server = UIServer(
+        cfg, tmp_path / "state.db", ActivityHub(), auth_token="secret", request_run=submit
+    )
+    server.start()
+    try:
+        for path, body in [("/api/auth", {"token": "wrong"})] * 4 + [
+            ("/api/run", {"action": "next"}),
+            ("/api/run", {"action": "next"}),
+        ]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request("POST", path, json.dumps(body), {"X-Sadoc-Action": "run"})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            if response.status == 429:
+                assert response.getheader("Retry-After")
+            else:
+                assert response.status == 401
+        assert response.status == 429
+        submit.assert_not_called()
+    finally:
+        server.stop()
+
+
+def test_queue_refresh_tracks_manual_request_and_scope_removal(tmp_path):
+    db = tmp_path / "state.db"
+    state = State(db)
+    try:
+        queue = Queue(state.conn)
+        queue.sync(["acme/web"], [], 900)
+        reader = UIServer(Config(), db, ActivityHub()).reader
+        assert not reader.queue_list()["items"][0]["run_requested"]
+        assert Queue.request_run(state.conn, "scan:acme/web", 100, True)
+        assert reader.queue_list()["items"][0]["run_requested"]
+        queue.sync([], [], 101)
+        assert reader.queue_list()["items"] == []
+        queue.sync(["acme/web"], [], 102)
+        assert not reader.queue_list()["items"][0]["run_requested"]
+    finally:
+        state.close()

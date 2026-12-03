@@ -119,6 +119,12 @@ when work starts. Active jobs may finish after closing. The service runs one
 job at a time, learns costs per repository and job type, and raises priority
 as work ages. CI and review checks return to the queue as separate jobs.
 
+In **Repositories**, **Scan now** checks dependencies and queues detected update
+groups for normal scheduling. In **Work Queue**, **Run now** dispatches the selected
+job even outside the work window. **Run next** dispatches one eligible job,
+choosing the earliest deadline if none are due. Manual runs use the same single
+worker, daily PR budget and overlapping-PR checks as scheduled work.
+
 The existing `schedule.max_prs_per_night` setting limits service submissions
 per calendar day in the service time zone. A submission with an unknown
 GitHub outcome consumes a slot. Use a dedicated database and work directory

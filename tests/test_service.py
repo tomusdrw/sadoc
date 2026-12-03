@@ -51,13 +51,24 @@ def test_scan_update_restart_and_daily_limit(tmp_path, monkeypatch):
     state.close()
 
 
-def test_closed_window_performs_no_network_or_queue_work(monkeypatch):
-    worker = SimpleNamespace(cfg=Config(), state=Mock(), gh=Mock())
-    daemon = service.Service(worker, Mock())
+def test_closed_window_only_dispatches_requested_work(tmp_path, monkeypatch):
+    state = State(tmp_path / "state.db")
+    worker = SimpleNamespace(cfg=Config(), state=state, gh=Mock(), log=Mock())
+    queue = Queue(state.conn)
+    daemon = service.Service(worker, queue)
     monkeypatch.setattr(service.planner, "remaining_window", lambda cfg, now: 0)
+    scope = Mock(return_value=[{"repo": "o/a", "pushed_at": ""}])
+    monkeypatch.setattr(service.detect, "resolve_scope", scope)
+    queue.sync(["o/a"], [], 0)
     assert not daemon.tick()
-    assert not worker.gh.mock_calls
-    assert not daemon.queue.mock_calls
+    scope.assert_not_called()
+    monkeypatch.setattr(daemon, "_groups", lambda repo: ([], []))
+    assert daemon.request_run("scan:o/a") == "scan:o/a"
+    assert daemon.tick()
+    scope.assert_called_once()
+    assert queue.status(0)[0]["interval"] > 0
+    assert not daemon.tick()
+    state.close()
 
 
 def test_unlimited_scope_keeps_projects_beyond_first_batch():

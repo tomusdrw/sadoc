@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
@@ -747,6 +747,10 @@ class StateReader:
                 params,
             )
 
+            requested = {
+                row["key"] for row in self._fetchall(conn, "SELECT key FROM service_manual")
+            }
+
         summary = {
             "total": int((agg["total"] or 0) if agg else 0),
             "running": int((agg["running"] or 0) if agg else 0),
@@ -766,7 +770,9 @@ class StateReader:
             "timezone": str(tz),
             "summary": summary,
             "total": int((count_row["n"] or 0) if count_row else 0),
-            "items": [_job_dict(r, now, tz) for r in rows],
+            "items": [
+                _job_dict(r, now, tz) | {"run_requested": r["key"] in requested} for r in rows
+            ],
         }
 
     def prs_list(self, *, state: str = "open", query: str = "", limit: int = 100) -> dict[str, Any]:
@@ -1106,6 +1112,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         reader: StateReader,
         hub: ActivityHub,
         *,
+        request_run: Callable[[str | None], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
         trust_proxy_auth: bool = False,
@@ -1115,6 +1122,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         self.reader = reader
         self.hub = hub
+        self.request_run = request_run
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
         self.trust_proxy_auth = bool(trust_proxy_auth)
@@ -1521,12 +1529,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
-        if path != "/api/auth":
+        if path not in ("/api/auth", "/api/run"):
             self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
             return
         expected = self.server.auth_token
-        if not expected:
+        if path == "/api/auth" and not expected:
             self.close_connection = True
             self._send_json({"authenticated": True})
             return
@@ -1543,6 +1551,50 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/api/run":
+            self.close_connection = True
+            if not self._authorized():
+                self.server.record_auth_failure(client_ip)
+                self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+                return
+            self.server.clear_auth_failures(client_ip)
+            # A browser cannot send this header cross-origin without a CORS preflight.
+            if self.headers.get("X-Sadoc-Action") != "run":
+                self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= _MAX_AUTH_BODY:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                action = data["action"]
+                job_key = data.get("key")
+                if action == "next" and job_key is None:
+                    pass
+                elif action != "job" or not isinstance(job_key, str) or not job_key:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                self._send_json({"error": "invalid run request"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if self.server.request_run is None:
+                self._send_json(
+                    {"error": "worker unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                return
+            try:
+                key = self.server.request_run(job_key)
+            except sqlite3.Error:
+                self._send_json(
+                    {"error": "queue unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                return
+            if key is None:
+                self._send_json(
+                    {"error": "No eligible job is waiting."}, status=HTTPStatus.CONFLICT
+                )
+            else:
+                self._send_json({"queued": key}, status=HTTPStatus.ACCEPTED)
             return
         try:
             length = int(self.headers.get("Content-Length") or "0")
@@ -1586,6 +1638,7 @@ class UIServer:
         db_path: Path,
         hub: ActivityHub,
         *,
+        request_run: Callable[[str | None], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
         trust_proxy_auth: bool | None = None,
@@ -1595,6 +1648,7 @@ class UIServer:
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
+        self.request_run = request_run
         self.auth_token = token.strip()
         if trust_proxy_auth is None:
             raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
@@ -1626,6 +1680,7 @@ class UIServer:
             (host, port),
             self.reader,
             self.hub,
+            request_run=self.request_run,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
             trust_proxy_auth=self.trust_proxy_auth,
