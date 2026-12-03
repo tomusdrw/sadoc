@@ -478,22 +478,26 @@ def test_serve_returns_error_when_ui_port_is_busy(tmp_path, monkeypatch):
 def test_cli_cmd_serve_forwards_ui_flags(tmp_path, monkeypatch):
     captured = {}
 
-    def fake_serve(worker):
+    def fake_serve(worker, *, config_path):
         captured["service"] = worker.cfg.service
+        captured["config_path"] = config_path
         return 0
 
     monkeypatch.setattr(service, "serve", fake_serve)
     cfg = Config(state_db=tmp_path / "state.db")
     state = State(cfg.state_db)
     try:
-        args = Mock(host="0.0.0.0", port=9090, no_ui=False)
+        config_path = tmp_path / "custom.toml"
+        args = Mock(host="0.0.0.0", port=9090, no_ui=False, config=str(config_path))
         assert cli.cmd_serve(args, cfg, Mock(), state) == 0
+        assert captured["config_path"] == config_path
         assert captured["service"].ui is True
         assert captured["service"].ui_host == "0.0.0.0"
         assert captured["service"].ui_port == 9090
 
-        args_disabled = Mock(host=None, port=None, no_ui=True)
+        args_disabled = Mock(host=None, port=None, no_ui=True, config=None)
         assert cli.cmd_serve(args_disabled, cfg, Mock(), state) == 0
+        assert captured["config_path"] == config_mod.DEFAULT_CONFIG
         assert captured["service"].ui is False
 
         args_bad_port = Mock(host=None, port=70000, no_ui=False)
@@ -1038,6 +1042,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const webDir = process.argv[1];
         const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
         const js = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+        const configJs = fs.readFileSync(path.join(webDir, "config.js"), "utf8");
 
         function makeClassList(initial = "") {
           const set = new Set(initial.split(/\\s+/).filter(Boolean));
@@ -1074,13 +1079,16 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             textContent: "",
             innerHTML: "",
             value: "",
+            children: [],
+            append(...children) { this.children.push(...children); },
             disabled: false,
             scrollTop: 0,
+            scrollLeft: 0,
             scrollHeight: 0,
             focused: false,
             focus() { this.focused = true; },
             addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
-            dispatch(ev, obj = {}) { (listeners[ev] || []).forEach((fn) => fn(obj)); },
+            dispatch(ev, obj = {}) { return Promise.all((listeners[ev] || []).map((fn) => fn(obj))); },
             setAttribute(k, v) { attrMap[k] = String(v); },
             getAttribute(k) { return k in attrMap ? attrMap[k] : null; },
             removeAttribute(k) { delete attrMap[k]; },
@@ -1113,6 +1121,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           activeElement: null,
           documentElement: makeEl("html", { "data-theme": "parchment" }),
           body: makeEl("body"),
+          createElement: (tag) => makeEl(tag),
           getElementById: (id) => elementsById.get(id) || null,
           querySelector: () => null,
           querySelectorAll: (sel) => {
@@ -1125,6 +1134,13 @@ def test_ui_frontend_shortcuts_and_budget_meter():
 
         let budgetPayload = { day: "2026-12-03", used: 3, limit: 6, remaining: 3 };
         let fetchCount = 0;
+        const configCalls = [];
+        const savedTOML = "[run]\\nworkers = 1\\n";
+        const invalidTOML = "[run]\\nworkers = 4\\n";
+        const fixedTOML = "[run]\\nworkers = 3\\n";
+        const configError = "run.workers must be an integer from 1 to 3";
+        let badConfigBody = false;
+        let hangChat = false;
 
         function makeOverview() {
           return {
@@ -1152,7 +1168,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
-          setTimeout,
+          setTimeout: (callback, delay) => setTimeout(callback, hangChat ? 1 : delay),
           clearTimeout,
           setInterval: () => 0,
           clearInterval: () => {},
@@ -1167,8 +1183,31 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           encodeURIComponent,
           localStorage: { getItem: () => null, setItem: () => {} },
           EventSource: class { addEventListener() {} close() {} },
-          fetch: async (url) => {
+          fetch: async (url, options) => {
             fetchCount += 1;
+            if (url.startsWith("/api/config")) {
+              const payload = options.body ? JSON.parse(options.body) : null;
+              configCalls.push({ url, payload });
+              if (url === "/api/config") {
+                if (badConfigBody) {
+                  return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
+                }
+                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true }) };
+              }
+              if (url === "/api/config/chat" && hangChat) {
+                assert.ok(options.signal, "the chat request must be abortable");
+                return new Promise((resolve, reject) => {
+                  options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+                });
+              }
+              if (url === "/api/config/save" && payload.text === invalidTOML) {
+                return { ok: false, status: 422, json: async () => ({ error: configError, location: { line: 2, column: 1 } }) };
+              }
+              const body = url === "/api/config/chat"
+                ? { reply: "Use three workers.", text: fixedTOML }
+                : { revision: "second" };
+              return { ok: true, json: async () => body };
+            }
             const body = url.startsWith("/api/overview")
               ? makeOverview()
               : { summary: {}, counts: {}, items: [] };
@@ -1179,6 +1218,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         sandbox.window = sandbox;
 
         async function run() {
+          vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
           vm.runInNewContext(js, sandbox, { filename: "app.js" });
           await new Promise((r) => setTimeout(r, 25));
 
@@ -1233,6 +1273,59 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           await new Promise((r) => setTimeout(r, 25));
           assert.equal(elementsById.get("view-title").textContent, "Pull Requests");
           document.activeElement = null;
+
+          // A failed save starts a repair in the conversation. Applying it
+          // updates the draft, and only a second save sends the corrected TOML.
+          sendKey({ key: "6" });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(elementsById.get("view-title").textContent, "Configuration");
+          const draft = elementsById.get("config-text");
+          assert.equal(draft.value, savedTOML);
+          const highlight = elementsById.get("config-highlight");
+          assert.match(highlight.innerHTML, /toml-table/);
+          assert.match(highlight.innerHTML, /toml-key/);
+          draft.value = savedTOML + "# <img>";
+          await draft.dispatch("input");
+          assert.match(highlight.innerHTML, /toml-comment.*&lt;img&gt;/);
+          draft.value = invalidTOML;
+          await draft.dispatch("input");
+          const editor = elementsById.get("config-editor");
+          await editor.dispatch("submit", { preventDefault() {} });
+          assert.deepEqual(configCalls.map((call) => call.url),
+            ["/api/config", "/api/config/save", "/api/config/chat"]);
+          assert.equal(configCalls[2].payload.repair, true);
+          assert.equal(configCalls[2].payload.text, invalidTOML);
+          assert.match(highlight.innerHTML, /toml-error/);
+          assert.equal(draft.getAttribute("aria-invalid"), "true");
+          const turns = elementsById.get("config-messages").children;
+          assert.equal(turns[0].children[1].textContent, configError);
+          assert.equal(turns[1].children[1].textContent, "Use three workers.");
+          const proposal = turns[1].children[2];
+          assert.equal(proposal.children[1].textContent, fixedTOML);
+          await proposal.children[2].dispatch("click");
+          assert.equal(draft.value, fixedTOML);
+          assert.doesNotMatch(highlight.innerHTML, /toml-error/);
+          assert.equal(configCalls.length, 3);
+          await editor.dispatch("submit", { preventDefault() {} });
+          assert.deepEqual(configCalls[3].payload, { text: fixedTOML, revision: "first" });
+
+          badConfigBody = true;
+          await elementsById.get("config-reload").dispatch("click");
+          assert.equal(draft.value, fixedTOML);
+          assert.match(elementsById.get("config-status").textContent, /Unexpected response/);
+
+          const input = elementsById.get("config-message");
+          const chat = elementsById.get("config-chat");
+          input.value = "Use two workers instead.";
+          hangChat = true;
+          await chat.dispatch("submit", { preventDefault() {} });
+          assert.match(elementsById.get("config-chat-status").textContent, /timed out/);
+          assert.equal(input.value, "Use two workers instead.");
+          assert.equal(elementsById.get("config-send").disabled, false);
+          hangChat = false;
+          await chat.dispatch("submit", { preventDefault() {} });
+          assert.equal(configCalls.at(-1).payload.messages.at(-1).content, "Use two workers instead.");
+          assert.equal(input.value, "");
         }
 
         run().catch((err) => {

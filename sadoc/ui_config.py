@@ -1,0 +1,357 @@
+"""Edit the service's TOML file and ask a tool-free model for proposed changes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import tomllib
+import urllib.request
+from http import HTTPStatus
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from urllib.parse import urlsplit
+
+from . import config
+from .piworker import SECRET_PATTERNS
+
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_CHAT_MESSAGES = 12
+MAX_MESSAGE_CHARS = 4000
+# JSON escaping can take up to six bytes per byte of draft or conversation text.
+MAX_REQUEST_BYTES = 6 * (MAX_CONFIG_BYTES + MAX_CHAT_MESSAGES * MAX_MESSAGE_CHARS * 4) + 4096
+_MAX_COMPLETION_BYTES = 512 * 1024
+_CREDENTIAL = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    r"|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
+)
+_MODEL_KEYS = "provider model base_url context max_tokens reasoning reasoning_effort"
+_SETTINGS = {
+    "top level": (
+        "owner owners state_db workdir agent_dir report_dir dry_run disable_dependabot "
+        "allow_containers container_runtime"
+    ),
+    "github": "mode app_id",
+    "schedule": "window max_prs_per_night max_attempts max_repos_per_night",
+    "service": "window timezone reminder_time min_interval_hours max_interval_hours ui ui_host ui_port",
+    "timeouts": "prompt_wall_clock prompt_inactivity note_generation",
+    "run": "workers require_slots",
+    "scope": "include exclude skip_forks max_inactive_days min_outdated_count",
+    "merge": "auto_merge_tier require_checks require_no_review_requests require_no_unresolved_threads",
+    "sandbox": "allow_network scrub_env allow_containers container_runtime",
+    "behaviour": "tier_b_major tier_c_security",
+    "model": _MODEL_KEYS,
+    "models.<task>": _MODEL_KEYS,
+    "notify": (
+        "enabled backend from to review_reminder_hours merge_reminder_hours resend_api_key_env "
+        "smtp_host smtp_port smtp_user smtp_password_env smtp_starttls"
+    ),
+    "persona": "name tagline subject_prefix attention_tag pr_flourish pr_flourishes comment_signoff",
+    'repos."owner/name"': "verify priority hold_major",
+}
+_INSTRUCTIONS = """You help the operator edit Sadoc's TOML configuration.
+Reply in the user's language. Return a JSON object with "reply" (brief explanation)
+and "text" (the complete proposed TOML, or null if discussing or asking a question).
+The latest draft is authoritative. Preserve its comments and unrelated settings.
+For validation repairs, make the smallest change that addresses the reported error.
+For a change request, propose the edited TOML and explain what changed.
+Use recognized settings. Keep credentials in the environment. Ask for details
+when the operator has not specified the repository or command for an override.
+service.window is "24/7" or "HH:MM-HH:MM" daily in an IANA timezone.
+run.workers is 1 to 3. merge.auto_merge_tier = [] disables automatic merging.
+github.mode is "gh" or "app"; App mode needs a single owner and an app_id.
+scope.include, scope.exclude and repos.*.hold_major are arrays of strings.
+The operator reviews proposals in the editor and saves them separately.
+Recognized settings by section:
+""" + "\n".join(f"{section}: {keys}" for section, keys in _SETTINGS.items())
+
+
+class EditorError(Exception):
+    def __init__(self, status: HTTPStatus, message: str, *, location: dict[str, int] | None = None):
+        super().__init__(message)
+        self.status = status
+        self.location = location
+
+
+def _error_location(text: str, error: str) -> dict[str, int] | None:
+    if error.startswith("invalid TOML:"):
+        if match := re.search(r"\(at line (\d+), column (\d+)\)$", error):
+            return {"line": int(match[1]), "column": int(match[2])}
+        if error.endswith("(at end of document)"):
+            lines = text.split("\n")
+            return {"line": len(lines), "column": len(lines[-1]) + 1}
+        return None
+
+    setting = error.removeprefix("Unknown configuration setting: ")
+    if match := re.match(r"\[([^\]]+)\] ([\w-]+)", setting):
+        setting = f"{match[1]}.{match[2]}"
+    elif match := re.search(r"\b[\w-]+(?:\.[\w/-]+)+\b", setting):
+        setting = match[0]
+    else:
+        setting = setting.partition(" ")[0]
+    section = ""
+    for line, source in enumerate(text.split("\n"), 1):
+        if match := re.match(r"\s*\[\[?([^\]]+)\]", source):
+            section = re.sub(r"\s*\.\s*", ".", match[1].strip()).replace('"', "").replace("'", "")
+            if section == setting:
+                return {"line": line, "column": source.index("[") + 1}
+        elif match := re.match(r"""\s*(["']?)([\w./-]+)\1\s*=""", source):
+            key = f"{section}.{match[2]}" if section else match[2]
+            if key == setting:
+                return {"line": line, "column": match.start(2) + 1}
+    return None
+
+
+def _unknown_settings(text: str) -> set[str]:
+    try:
+        raw = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        return set()
+    unknown = (
+        raw.keys() - set(_SETTINGS["top level"].split()) - _SETTINGS.keys() - {"models", "repos"}
+    )
+    for section, values in raw.items():
+        if not isinstance(values, dict):
+            continue
+        if section in ("models", "repos"):
+            pattern = "models.<task>" if section == "models" else 'repos."owner/name"'
+            keys = set(_SETTINGS[pattern].split())
+            for name, table in values.items():
+                if isinstance(table, dict):
+                    unknown.update(f"{section}.{name}.{key}" for key in table.keys() - keys)
+        elif section in _SETTINGS and section != "top level":
+            unknown.update(
+                f"{section}.{key}" for key in values.keys() - set(_SETTINGS[section].split())
+            )
+    return unknown
+
+
+def _validation_error(text: str, previous: str) -> str | None:
+    try:
+        config.parse(text)
+    except config.ConfigError as exc:
+        return str(exc)
+    if unknown := _unknown_settings(text) - _unknown_settings(previous):
+        return f"Unknown configuration setting: {min(unknown)}"
+    return None
+
+
+def _draft_bytes(text: object) -> bytes:
+    if isinstance(text, str):
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeEncodeError:
+            pass
+        else:
+            if len(raw) <= MAX_CONFIG_BYTES:
+                return raw
+    raise EditorError(HTTPStatus.BAD_REQUEST, "Expected a UTF-8 TOML draft up to 64 KiB.")
+
+
+def _revision(path: Path, raw: bytes | None) -> str:
+    digest = hashlib.sha256(os.fsencode(path) + b"\0")
+    if raw is not None:
+        digest.update(b"\1" + raw)
+    return digest.hexdigest()
+
+
+def _contains_credentials(text: str, secret_names: set[str]) -> bool:
+    if _CREDENTIAL.search(text):
+        return True
+    return any(
+        value and value in text
+        for key, value in os.environ.items()
+        if key in secret_names or key.endswith("_API_KEY")
+    )
+
+
+class ConfigEditor:
+    def __init__(self, path: Path, cfg: config.Config):
+        self.path = path.absolute()
+        self.model = cfg.model_for("config")
+        self.secret_names = set(SECRET_PATTERNS).union(cfg.notify_secret_names())
+        self.save_lock = Lock()
+        self.chat_lock = Lock()
+
+    @staticmethod
+    def _read_bytes(path: Path) -> bytes | None:
+        try:
+            with path.open("rb") as source:
+                raw = source.read(MAX_CONFIG_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise EditorError(HTTPStatus.CONFLICT, "The configuration exceeds 64 KiB.")
+        return raw
+
+    @staticmethod
+    def _writable(path: Path) -> bool:
+        return os.access(path.parent, os.W_OK) and (not path.exists() or os.access(path, os.W_OK))
+
+    def read(self) -> dict:
+        path = self.path.resolve()
+        raw = self._read_bytes(path)
+        try:
+            text = (raw or b"").decode("utf-8")
+        except UnicodeDecodeError:
+            raise EditorError(HTTPStatus.CONFLICT, "The configuration must be UTF-8.") from None
+        return {"text": text, "revision": _revision(path, raw), "writable": self._writable(path)}
+
+    def save(self, body: dict) -> dict:
+        text = body.get("text")
+        raw = _draft_bytes(text)
+        revision = body.get("revision")
+        if not isinstance(revision, str):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Missing configuration revision.")
+        with self.save_lock:
+            path = self.path.resolve()
+            previous = self._read_bytes(path)
+            if revision != _revision(path, previous):
+                raise EditorError(
+                    HTTPStatus.CONFLICT,
+                    "The file changed on disk. Copy your draft before reloading the saved file.",
+                )
+            if error := _validation_error(
+                text, (previous or b"").decode("utf-8", errors="replace")
+            ):
+                raise EditorError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY, error, location=_error_location(text, error)
+                )
+            if not self._writable(path):
+                raise EditorError(HTTPStatus.FORBIDDEN, "The configuration file is read-only.")
+            if previous != raw:
+                self._replace(path, raw, previous)
+        return {"revision": _revision(path, raw)}
+
+    def _replace(self, path: Path, raw: bytes, previous: bytes | None) -> None:
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, prefix=".config-", delete=False) as out:
+                temporary = Path(out.name)
+                out.write(raw)
+                out.flush()
+                if previous is not None:
+                    os.fchmod(out.fileno(), stat.S_IMODE(path.stat().st_mode) & 0o777)
+                os.fsync(out.fileno())
+            if self.path.resolve() != path or previous != self._read_bytes(path):
+                raise EditorError(HTTPStatus.CONFLICT, "The configuration changed during save.")
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def chat(self, body: dict) -> dict:
+        text = body.get("text")
+        _draft_bytes(text)
+        history = body.get("messages")
+        repair = body.get("repair", False)
+        if (
+            not isinstance(history, list)
+            or len(history) > MAX_CHAT_MESSAGES
+            or type(repair) is not bool
+        ):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation.")
+        messages = [{"role": "system", "content": _INSTRUCTIONS}]
+        for turn in history:
+            if (
+                not isinstance(turn, dict)
+                or turn.get("role") not in ("user", "assistant")
+                or not isinstance(turn.get("content"), str)
+                or not 0 < len(turn["content"]) <= MAX_MESSAGE_CHARS
+            ):
+                raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation message.")
+            messages.append({"role": turn["role"], "content": turn["content"]})
+        if not repair and (not history or history[-1]["role"] != "user"):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "A user message is required.")
+
+        previous = (self._read_bytes(self.path.resolve()) or b"").decode("utf-8", errors="replace")
+        error = _validation_error(text, previous)
+        if repair and not error:
+            raise EditorError(HTTPStatus.BAD_REQUEST, "The draft is already valid.")
+        # Check the unencoded fields as well, so JSON escaping cannot hide a pasted secret.
+        if _contains_credentials(text, self.secret_names) or any(
+            _contains_credentials(m["content"], self.secret_names) for m in messages[1:]
+        ):
+            raise EditorError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "Remove credentials from the draft and conversation before contacting the agent.",
+            )
+        instruction = messages.pop()["content"] if history and history[-1]["role"] == "user" else ""
+        messages.append(
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "request": instruction,
+                        "draft": text,
+                        "validation_error": error,
+                        "repair": repair,
+                    }
+                ),
+            }
+        )
+        if not self.chat_lock.acquire(blocking=False):
+            raise EditorError(HTTPStatus.CONFLICT, "The configuration agent is already responding.")
+        try:
+            reply, proposal = self._complete(messages)
+        finally:
+            self.chat_lock.release()
+
+        if proposal is not None:
+            try:
+                _draft_bytes(proposal)
+                error = _validation_error(proposal, previous)
+            except EditorError as exc:
+                error = str(exc)
+            if error:
+                raise EditorError(
+                    HTTPStatus.BAD_GATEWAY, f"The agent proposed invalid configuration. {error}"
+                )
+        elif repair:
+            raise EditorError(HTTPStatus.BAD_GATEWAY, "The agent did not propose a repair.")
+        return {"reply": reply, "text": proposal if proposal != text else None}
+
+    def _complete(self, messages: list[dict]) -> tuple[str, str | None]:
+        model = self.model
+        payload = {"model": model.model, "messages": messages, "max_tokens": model.max_tokens}
+        if model.reasoning_effort is not None:
+            payload["chat_template_kwargs"] = {"reasoning_effort": model.reasoning_effort}
+        try:
+            base = model.base_url.rstrip("/")
+            if not base.endswith("/v1"):
+                base += "/v1"
+            url = urlsplit(base)
+            if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+                raise ValueError("invalid model URL")
+            request = urllib.request.Request(
+                f"{base}/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=50) as response:
+                raw = response.read(_MAX_COMPLETION_BYTES + 1)
+        except (AttributeError, OSError, HTTPException, ValueError):
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "Could not reach the configured model."
+            ) from None
+        try:
+            if len(raw) > _MAX_COMPLETION_BYTES:
+                raise ValueError("oversized completion")
+            content = json.loads(raw)["choices"][0]["message"]["content"].strip()
+            if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
+                content = content.split("\n", 1)[1][:-3]
+            response = json.loads(content)
+            reply, proposal = response["reply"], response["text"]
+            if not isinstance(reply, str) or not reply.strip():
+                raise ValueError("empty reply")
+            if proposal is not None and not isinstance(proposal, str):
+                raise ValueError("invalid proposal")
+            return reply.strip()[:MAX_MESSAGE_CHARS], proposal
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
+            ) from None

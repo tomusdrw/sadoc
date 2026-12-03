@@ -25,6 +25,18 @@ def test_config_defaults(tmp_path):
     assert cfg.auto_merge_tiers == ["A"]
 
 
+@pytest.mark.parametrize("port", ["587.5", "true", '"5_87"', '"587.5"', "65536", "0"])
+def test_invalid_smtp_port(port):
+    with pytest.raises(config_mod.ConfigError, match=r"notify\.smtp_port"):
+        config_mod.parse(f"[notify]\nsmtp_port = {port}")
+
+
+@pytest.mark.parametrize("port", ["587", '"587"'])
+def test_smtp_port_preserves_supported_forms(port):
+    cfg = config_mod.parse(f"[notify]\nbackend = 'smtp'\nsmtp_port = {port}")
+    assert notify.build_backend(cfg.notify).port == 587
+
+
 def test_config_reads_sections(tmp_path):
     path = write_config(
         tmp_path,

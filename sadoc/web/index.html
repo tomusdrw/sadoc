@@ -88,6 +88,9 @@
             <span class="index-label">Chronicle</span>
             <span class="index-count mono" id="nav-count-logs">0</span>
           </button>
+          <button class="index-tab" data-view="config" type="button">
+            <span class="index-label">Configuration</span>
+          </button>
         </div>
         <div class="index-sub mono" id="topbar-sub"></div>
       </nav>
@@ -293,11 +296,46 @@
           <div id="notifications-table-wrap"></div>
         </div>
       </section>
+      <section class="view" id="view-config" aria-label="Configuration">
+        <div class="config-layout">
+          <form id="config-editor" class="config-panel">
+            <div class="config-panel-head">
+              <label for="config-text" class="mono">config.toml</label>
+              <div class="config-actions">
+                <button class="tool-btn" id="config-reload" type="button">Reload file</button>
+                <button class="tool-btn tool-btn-ink" id="config-save" type="submit" disabled>Save</button>
+              </div>
+            </div>
+            <div class="config-code">
+              <pre class="config-highlight" aria-hidden="true"><code id="config-highlight"></code></pre>
+              <textarea class="field-input config-text" id="config-text" spellcheck="false" wrap="off"
+                autocapitalize="off" autocomplete="off" aria-describedby="config-status config-help" disabled></textarea>
+            </div>
+            <p class="config-status" id="config-status" role="status"></p>
+            <p class="config-help" id="config-help">Restart Sadoc to load saved changes.</p>
+          </form>
+
+          <section class="config-panel" aria-labelledby="config-agent-title">
+            <h2 class="config-panel-head" id="config-agent-title">Configuration agent</h2>
+            <p class="config-help">Ask a question or describe a change. The agent sees your current draft. Keep credentials in the service environment.</p>
+            <div class="config-messages" id="config-messages" role="log" aria-label="Conversation"></div>
+            <form id="config-chat">
+              <label class="sr-only" for="config-message">Message to the configuration agent</label>
+              <textarea class="field-input config-message" id="config-message" rows="2" maxlength="4000"
+                placeholder="Ask about this configuration…" disabled></textarea>
+              <div class="config-panel-head">
+                <p class="config-status" id="config-chat-status" role="status"></p>
+                <button class="tool-btn tool-btn-ink" id="config-send" type="submit" disabled>Send</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      </section>
     </main>
 
     <span id="view-title" class="sr-only" aria-live="polite">Ledger</span>
     <footer class="folio-foot mono">
-      <span>Keys: <kbd>1</kbd>–<kbd>5</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
+      <span>Keys: <kbd>1</kbd>–<kbd>6</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
     </footer>
   </div>
 
@@ -335,6 +373,7 @@
   </div>
 
   <script src="/assets/markdown.js" defer></script>
+  <script src="/assets/config.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </body>
 </html>

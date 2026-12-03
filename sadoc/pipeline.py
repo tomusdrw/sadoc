@@ -294,12 +294,6 @@ class Worker:
             kwargs["session_suffix"] = self._session_suffix
         return PiSession(**kwargs)
 
-    def _notify_secret_names(self) -> list[str]:
-        """Environment variables that hold notification secrets."""
-        ncfg = self.cfg.notify or {}
-        names = [ncfg.get("resend_api_key_env"), ncfg.get("smtp_password_env")]
-        return [n for n in names if n]
-
     def notify(self, alert) -> str:
         """Send an alert, if notifications are enabled.
 
@@ -344,7 +338,7 @@ class Worker:
                     agent_dir=self.cfg.agent_dir,
                     http_idle_timeout_s=self.cfg.timeouts.prompt_inactivity,
                     allow_network=False,
-                    extra_secrets=self._notify_secret_names(),
+                    extra_secrets=self.cfg.notify_secret_names(),
                 )
                 try:
                     session.start()
@@ -762,7 +756,7 @@ class Worker:
             http_idle_timeout_s=self.cfg.timeouts.prompt_inactivity,
             allow_network=self.cfg.allow_network,
             scrub_env=self.cfg.scrub_env,
-            extra_secrets=self._notify_secret_names(),
+            extra_secrets=self.cfg.notify_secret_names(),
             allow_containers=self.cfg.allow_containers,
             container_runtime=self.cfg.container_runtime,
             discovery=True,
@@ -1270,7 +1264,7 @@ class Worker:
                 http_idle_timeout_s=self.cfg.timeouts.prompt_inactivity,
                 allow_network=self.cfg.allow_network,
                 scrub_env=self.cfg.scrub_env,
-                extra_secrets=self._notify_secret_names(),
+                extra_secrets=self.cfg.notify_secret_names(),
                 allow_containers=self.cfg.allow_containers,
                 container_runtime=self.cfg.container_runtime,
             )
@@ -1817,7 +1811,7 @@ class Worker:
                         http_idle_timeout_s=self.cfg.timeouts.prompt_inactivity,
                         allow_network=self.cfg.allow_network,
                         scrub_env=self.cfg.scrub_env,
-                        extra_secrets=self._notify_secret_names(),
+                        extra_secrets=self.cfg.notify_secret_names(),
                         allow_containers=self.cfg.allow_containers,
                         container_runtime=self.cfg.container_runtime,
                     )
@@ -2909,7 +2903,7 @@ class Worker:
                 http_idle_timeout_s=self.cfg.timeouts.prompt_inactivity,
                 allow_network=self.cfg.allow_network,
                 scrub_env=self.cfg.scrub_env,
-                extra_secrets=self._notify_secret_names(),
+                extra_secrets=self.cfg.notify_secret_names(),
                 allow_containers=self.cfg.allow_containers,
                 container_runtime=self.cfg.container_runtime,
             )
