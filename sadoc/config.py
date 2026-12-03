@@ -194,6 +194,12 @@ class Config:
     def model_for(self, task: str) -> ModelSpec:
         return self.models.get(task, self.base_model)
 
+    def notify_secret_names(self) -> list[str]:
+        """Environment variables configured to hold notification credentials."""
+        notify = self.notify or {}
+        names = [notify.get("resend_api_key_env"), notify.get("smtp_password_env")]
+        return [name for name in names if name]
+
     @property
     def discovery_model(self) -> ModelSpec:
         return self.models.get("prepare") or self.model_for("bump")

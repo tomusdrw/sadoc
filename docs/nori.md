@@ -227,13 +227,13 @@ On the container host, create a directory containing only a copy of the active
 `config.toml`. Make the worker's mapped UID the owner of the directory and
 the file, with write access to both. Set `SADOC_EDITABLE_CONFIG_DIR` to that
 directory's absolute host path in the custom deployment script, before the mount
-options are assembled, and redeploy with the updated script. The worker atomically replaces
-`config.toml` in that directory when you save.
+options are assembled, and redeploy with the updated script. The worker
+atomically replaces `config.toml` in that directory when you save.
 
-Remote access to **Configuration** requires `SADOC_UI_TOKEN`, or proxy authentication with both
+Remote access to **Configuration** requires `SADOC_UI_TOKEN` or proxy authentication with both
 `SADOC_UI_TRUST_PROXY_AUTH=1` and `SADOC_UI_TRUSTED_PROXIES` set to the
 authenticated proxy's address or network. After a save in **Configuration**,
-restart the worker to load the new settings. For CLI inspection in this mode,
+restart the worker from Nori to load the new settings. For CLI inspection in this mode,
 use `docker exec SERVICE sadoc --config /home/node/.sadoc/editable-config/config.toml status`.
 
 To test a local checkout with the same offline sandbox and service startup

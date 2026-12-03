@@ -61,7 +61,11 @@ def editor(tmp_path, model):
     path = tmp_path / "custom.toml"
     path.write_bytes(b"# Keep this comment\r\n[run]\r\nworkers = 1\r\n")
     path.chmod(0o640)
-    cfg = Config(service=Service(ui_port=0), default_model=ModelSpec(base_url=model[0]))
+    cfg = Config(
+        service=Service(ui_port=0),
+        default_model=ModelSpec(base_url=model[0]),
+        notify={"smtp_password_env": "SADOC_TEST_MAIL_CREDENTIAL"},
+    )
     server = UIServer(cfg, tmp_path / "state.db", ActivityHub(), config_path=path, auth_token=TOKEN)
     try:
         yield server.start(), path
@@ -88,14 +92,15 @@ def test_save_preserves_text_and_rejects_stale_drafts(editor):
     assert load(path).run_workers == 3
 
 
-def test_retargeted_config_link_protects_the_old_file(editor):
+@pytest.mark.parametrize("same_content", [False, True])
+def test_retargeted_config_link_rejects_stale_draft(editor, same_content):
     url, path = editor
     old_target = path.with_name("old.toml")
     path.rename(old_target)
     path.symlink_to(old_target)
     _, first = call(url)
     new_target = path.with_name("new.toml")
-    new_target.write_text("[run]\nworkers = 2\n")
+    new_target.write_bytes(old_target.read_bytes() if same_content else b"[run]\nworkers = 2\n")
     path.unlink()
     path.symlink_to(new_target)
 
@@ -182,6 +187,18 @@ def test_config_requires_auth_and_action_header(editor, model, monkeypatch):
     assert call(url, "/api/config/save", body, action=False)[0] == 403
     monkeypatch.setenv("GH_TOKEN", "test-token-with-mutation-scope")
     body["text"] = "# test-token-with-mutation-scope"
+    assert call(url, "/api/config/chat", body)[0] == 422
+    assert requests == []
+
+
+def test_config_chat_blocks_configured_notification_secret(editor, model, monkeypatch):
+    url, _ = editor
+    _, requests, _ = model
+    monkeypatch.setenv("SADOC_TEST_MAIL_CREDENTIAL", "custom-mail-credential")
+    body = {
+        "text": "",
+        "messages": [{"role": "user", "content": "I pasted custom-mail-credential in the chat."}],
+    }
     assert call(url, "/api/config/chat", body)[0] == 422
     assert requests == []
 

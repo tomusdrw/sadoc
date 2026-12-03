@@ -122,17 +122,20 @@ def _draft_bytes(text: object) -> bytes:
     raise EditorError(HTTPStatus.BAD_REQUEST, "Expected a UTF-8 TOML draft up to 64 KiB.")
 
 
-def _revision(raw: bytes | None) -> str:
-    return hashlib.sha256(raw).hexdigest() if raw is not None else "missing"
+def _revision(path: Path, raw: bytes | None) -> str:
+    digest = hashlib.sha256(os.fsencode(path) + b"\0")
+    if raw is not None:
+        digest.update(b"\1" + raw)
+    return digest.hexdigest()
 
 
-def _contains_credentials(text: str) -> bool:
+def _contains_credentials(text: str, secret_names: set[str]) -> bool:
     if _CREDENTIAL.search(text):
         return True
     return any(
         value and value in text
         for key, value in os.environ.items()
-        if key in SECRET_PATTERNS or key.endswith("_API_KEY")
+        if key in secret_names or key.endswith("_API_KEY")
     )
 
 
@@ -140,6 +143,7 @@ class ConfigEditor:
     def __init__(self, path: Path, cfg: config.Config):
         self.path = path.absolute()
         self.model = cfg.model_for("config")
+        self.secret_names = set(SECRET_PATTERNS).union(cfg.notify_secret_names())
         self.save_lock = Lock()
         self.chat_lock = Lock()
 
@@ -165,7 +169,7 @@ class ConfigEditor:
             text = (raw or b"").decode("utf-8")
         except UnicodeDecodeError:
             raise EditorError(HTTPStatus.CONFLICT, "The configuration must be UTF-8.") from None
-        return {"text": text, "revision": _revision(raw), "writable": self._writable(path)}
+        return {"text": text, "revision": _revision(path, raw), "writable": self._writable(path)}
 
     def save(self, body: dict) -> dict:
         text = body.get("text")
@@ -176,7 +180,7 @@ class ConfigEditor:
         with self.save_lock:
             path = self.path.resolve()
             previous = self._read_bytes(path)
-            if revision != _revision(previous):
+            if revision != _revision(path, previous):
                 raise EditorError(
                     HTTPStatus.CONFLICT,
                     "The file changed on disk. Copy your draft before reloading the saved file.",
@@ -189,7 +193,7 @@ class ConfigEditor:
                 raise EditorError(HTTPStatus.FORBIDDEN, "The configuration file is read-only.")
             if previous != raw:
                 self._replace(path, raw, previous)
-        return {"revision": _revision(raw)}
+        return {"revision": _revision(path, raw)}
 
     def _replace(self, path: Path, raw: bytes, previous: bytes | None) -> None:
         temporary = None
@@ -237,8 +241,8 @@ class ConfigEditor:
         if repair and not error:
             raise EditorError(HTTPStatus.BAD_REQUEST, "The draft is already valid.")
         # Check the unencoded fields as well, so JSON escaping cannot hide a pasted secret.
-        if _contains_credentials(text) or any(
-            _contains_credentials(m["content"]) for m in messages[1:]
+        if _contains_credentials(text, self.secret_names) or any(
+            _contains_credentials(m["content"], self.secret_names) for m in messages[1:]
         ):
             raise EditorError(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
