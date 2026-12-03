@@ -472,8 +472,10 @@ report. The repair must not change source or weaken checks. A first discovery
 that reports a Playwright screenshot mismatch as blocked gets one recovery
 attempt when Podman is enabled. The recovery uses the matching Ubuntu image and
 the project's runtime setup, then goes through clean and repeat replay before
-Sadoc can cache it. Other explicitly blocked or baseline-failed reports stop
-immediately. `verify_output` retains all attempts,
+Sadoc can cache it. A first discovery blocked by a cargo-deny schema error gets
+one recovery attempt with network access to reproduce the action's actual tool
+version. Other explicitly blocked or baseline-failed reports stop discovery.
+`verify_output` retains all attempts,
 including the first failure if repair produces an invalid report or an agent error.
 Only successful replay and cleanup make the replacement eligible for caching.
 
@@ -547,6 +549,14 @@ commit. A passing repair gets a separate pull request for human review and
 blocks new dependency updates until it is resolved. Sadoc keeps the failed
 default-branch recipe out of the verified recipe cache. If reproduction or
 repair verification fails, the operator receives a failure alert.
+
+For an incompatible CI tool, discovery first reproduces the action's pinned
+version and invocation. It can identify a failing action with `CI_ACTION` when
+that tool itself cannot process a current input. The recipe follows the action
+pin in the checked-out workflow, so it can replay on both the base and the
+repair. Sadoc validates the reported pin against a tracked workflow and selects
+the newer stable release from the registry. The repair uses that exact release
+and keeps the original build and check coverage.
 
 Explicit `verify` overrides bypass discovery but still run in the sandbox.
 Owner-qualified config keys win over legacy short-name keys. Automatic discovery

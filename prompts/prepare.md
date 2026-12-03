@@ -15,6 +15,16 @@ variables, code generation, fixtures, and local services required. Install tools
 using language package managers within the sandbox where possible. Respect pinned
 versions in the project; do not choose dependency upgrades or modify manifests.
 
+For checks invoked through a CI action or container, inspect the pinned action
+definition, entrypoint and image to identify the actual executable version,
+arguments and defaults. Confirm the local executable version before drawing
+conclusions from a failure. Prefer the upstream release binary for the exact
+version and platform when one exists. A native release binary can run even
+when the container runtime is unavailable or the current compiler cannot build
+that tool from source. For example, cargo-deny-action's Dockerfile names the
+cargo-deny version and its official release asset. Use that asset and the
+action's arguments instead of installing the latest cargo-deny from crates.io.
+
 Separate local checks from deployment, publication and production smoke tests.
 Never deploy, publish, mutate production data or contact a live production service.
 Do not request production credentials. Record such checks under CI_ONLY, with the
@@ -263,6 +273,7 @@ PREREQUISITES: <unmet local requirements, or NONE>
 CI_ONLY: <checks that require CI/production access and why, or NONE>
 INPUTS: <JSON array of additional tracked recipe files/directories, or []>
 NOTES: <what was verified, or the specific failure and what is needed>
+CI_ACTION: <exact owner/action@version from one tracked workflow, or NONE>
 
 Prefer fenced bash blocks for SETUP and VERIFY, especially for heredocs whose
 contents could look like report fields. For example:
@@ -289,6 +300,16 @@ report VERIFY: NONE without an explicit status and a useful reason in NOTES.
 For baseline_failed, preserve the complete SETUP and VERIFY recipe, including
 the failing command and all applicable checks that would follow it. Sadoc can
 replay those same commands before and after a proposed project fix.
+
+Set CI_ACTION only when the exact installed tool from that action was run and
+the tool itself cannot process a current input, such as a new format in an
+advisory database. A mismatch caused by running a different tool version, a
+failed installation, and a real audit finding do not qualify. For CI_ACTION,
+make SETUP follow the action pin in the tracked workflow on every replay, use
+the corresponding upstream executable, and keep the original check and its
+coverage in VERIFY. Include the action/tool versions, the failing command and
+its error in NOTES. The orchestrator can then select a published action release
+for a separate baseline repair. Discovery must leave the checkout unchanged.
 
 A browser, database or system library needed by a local test is a local
 prerequisite. Supply it in the allowed container environment or report blocked.

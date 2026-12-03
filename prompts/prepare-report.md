@@ -13,6 +13,7 @@ PREREQUISITES: <unmet local requirements, or NONE>
 CI_ONLY: <checks genuinely requiring CI/production access, or NONE>
 INPUTS: <JSON array of tracked recipe input paths, or ["."] if uncertain>
 NOTES: <what was verified and any unresolved failures>
+CI_ACTION: <exact workflow action pin for an established tool incompatibility, or NONE>
 
 Preserve failures and missing prerequisites. Never invent a successful command,
 drop applicable checks, or move a local test to CI_ONLY to obtain ready. If you

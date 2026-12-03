@@ -755,6 +755,32 @@ def test_old_database_migrates_without_losing_setup(tmp_path):
         state.close()
 
 
+@pytest.mark.parametrize("recovered", [True, False])
+def test_blocked_cargo_deny_schema_mismatch_retries_with_the_ci_tool(project, recovered):
+    worker, git, session = project
+    blocked = (
+        "STATUS: blocked\nVERIFY: NONE\n"
+        "NOTES: cargo deny failed to deserialize deny.toml with cargo-deny 0.22.2"
+    )
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        if len(self.prompts) == 1:
+            (git.path / "artifact").write_text("first discovery")
+            return TurnResult(text=blocked, settled=True)
+        assert len(self.prompts) == 2
+        assert not (git.path / "artifact").exists()
+        assert "Dockerfile" in text
+        assert "CI_ACTION" in text
+        return TurnResult(text=REPORT if recovered else blocked, settled=True)
+
+    session.prompt = prompt
+    setup = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert len(session.prompts) == 2
+    assert setup["status"] == ("ok" if recovered else "blocked")
+    assert not (git.path / "artifact").exists()
+
+
 def test_pipeline_stops_before_bump_on_failed_setup(project):
     worker, git, session = project
     session.report = PiError("endpoint unavailable")
@@ -888,6 +914,70 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
         assert session.commands.count(command) == (2 if outcome == "repair_fails" else 3)
     else:
         assert len(session.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", ["publish", "wrong_pin", "no_upgrade", "untracked_action", "still_fails"]
+)
+def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, outcome):
+    worker, git, session = project
+    workflow = git.path / ".github/workflows/audit.yml"
+    workflow.parent.mkdir(parents=True)
+    action = "publisher/dependency-audit"
+    workflow.write_text(f"steps:\n  - uses: {action}@v1\n")
+    (git.path / "audit.conf").write_text("legacy")
+    git.commit("Pin the CI audit")
+    base = git.commit_sha()
+    worker.gh.pr_list.return_value = []
+    worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
+    lookup = Mock(return_value="v1.0.0" if outcome == "no_upgrade" else "v2.3.4")
+    monkeypatch.setattr("sadoc.pipeline.registry.action_latest", lookup)
+    push = Mock()
+    monkeypatch.setattr(git, "push", push)
+    verify = (
+        "grep -Eq '@v2\\.' .github/workflows/audit.yml || "
+        "{ echo 'unsupported advisory format'; exit 1; }\n"
+        "grep -qx modern audit.conf"
+    )
+    pin = "other/unrelated@v1" if outcome == "untracked_action" else f"{action}@v1"
+    session.report = (
+        "STATUS: baseline_failed\n"
+        f"VERIFY:\n```bash\n{verify}\n```\n"
+        f"CI_ACTION: {pin}\n"
+        "NOTES: The pinned action cannot read the current advisory database"
+    )
+    discover = session.prompt
+
+    def prompt(self, text, **kwargs):
+        if not self.prompts:
+            return discover(self, text, **kwargs)
+        self.prompts.append(text)
+        assert "unsupported advisory format" in text
+        assert f"{action}@v2.3.4" in text
+        target = "v2.9.9" if outcome == "wrong_pin" else "v2.3.4"
+        workflow.write_text(f"steps:\n  - uses: {action}@{target}\n")
+        if outcome != "still_fails":
+            (git.path / "audit.conf").write_text("modern")
+        return TurnResult(text="Migrated the action and its configuration.", settled=True)
+
+    session.prompt = prompt
+    result = worker.process_repo("alice", "repo", "A", [])
+    if outcome == "untracked_action":
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(action, gh=worker.gh)
+    command = _recipe_command("", verify)
+    if outcome == "publish":
+        assert result.status == "pr_opened"
+        assert session.commands.count(command) == 3
+        push.assert_called_once()
+        assert worker.state.open_prs("alice/repo")[0]["tier"] == "baseline-repair"
+    else:
+        assert result.status == "failed"
+        assert session.commands.count(command) == (2 if outcome == "still_fails" else 1)
+        assert git.commit_sha() == base
+        push.assert_not_called()
+        worker.gh.open_pr.assert_not_called()
 
 
 def test_pr_details_failure_rolls_back_pr_record(project):
