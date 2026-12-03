@@ -40,6 +40,7 @@ _STATIC_FILES: dict[str, tuple[Path, str]] = {
     "/index.html": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
     "/assets/app.css": (_WEB_DIR / "app.css", "text/css; charset=utf-8"),
     "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/assets/markdown.js": (_WEB_DIR / "markdown.js", "application/javascript; charset=utf-8"),
     "/assets/logo.png": (_PACKAGE_DIR / "logo.png", "image/png"),
 }
 
