@@ -1249,3 +1249,48 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_run_endpoint_shares_login_failure_limit(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    submit = Mock()
+    server = UIServer(
+        cfg, tmp_path / "state.db", ActivityHub(), auth_token="secret", request_run=submit
+    )
+    server.start()
+    try:
+        for path, body in [("/api/auth", {"token": "wrong"})] * 4 + [
+            ("/api/run", {"action": "next"}),
+            ("/api/run", {"action": "next"}),
+        ]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request("POST", path, json.dumps(body), {"X-Sadoc-Action": "run"})
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            if response.status == 429:
+                assert response.getheader("Retry-After")
+            else:
+                assert response.status == 401
+        assert response.status == 429
+        submit.assert_not_called()
+    finally:
+        server.stop()
+
+
+def test_queue_refresh_tracks_manual_request_and_scope_removal(tmp_path):
+    db = tmp_path / "state.db"
+    state = State(db)
+    try:
+        queue = Queue(state.conn)
+        queue.sync(["acme/web"], [], 900)
+        reader = UIServer(Config(), db, ActivityHub()).reader
+        assert not reader.queue_list()["items"][0]["run_requested"]
+        assert Queue.request_run(state.conn, "scan:acme/web", 100, True)
+        assert reader.queue_list()["items"][0]["run_requested"]
+        queue.sync([], [], 101)
+        assert reader.queue_list()["items"] == []
+        queue.sync(["acme/web"], [], 102)
+        assert not reader.queue_list()["items"][0]["run_requested"]
+    finally:
+        state.close()

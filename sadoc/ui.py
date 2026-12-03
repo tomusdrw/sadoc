@@ -747,6 +747,10 @@ class StateReader:
                 params,
             )
 
+            requested = {
+                row["key"] for row in self._fetchall(conn, "SELECT key FROM service_manual")
+            }
+
         summary = {
             "total": int((agg["total"] or 0) if agg else 0),
             "running": int((agg["running"] or 0) if agg else 0),
@@ -766,7 +770,9 @@ class StateReader:
             "timezone": str(tz),
             "summary": summary,
             "total": int((count_row["n"] or 0) if count_row else 0),
-            "items": [_job_dict(r, now, tz) for r in rows],
+            "items": [
+                _job_dict(r, now, tz) | {"run_requested": r["key"] in requested} for r in rows
+            ],
         }
 
     def prs_list(self, *, state: str = "open", query: str = "", limit: int = 100) -> dict[str, Any]:
@@ -1523,11 +1529,36 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
         path = urlparse(self.path).path
+        if path not in ("/api/auth", "/api/run"):
+            self.close_connection = True
+            self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        expected = self.server.auth_token
+        if path == "/api/auth" and not expected:
+            self.close_connection = True
+            self._send_json({"authenticated": True})
+            return
+        client_ip = self._limiter_key()
+        if self.server.auth_rate_limited(client_ip):
+            self.close_connection = True
+            body = b'{"error":"too many failed attempts"}'
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", str(int(_AUTH_RATE_WINDOW)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/run":
             self.close_connection = True
             if not self._authorized():
+                self.server.record_auth_failure(client_ip)
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return
+            self.server.clear_auth_failures(client_ip)
             # A browser cannot send this header cross-origin without a CORS preflight.
             if self.headers.get("X-Sadoc-Action") != "run":
                 self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
@@ -1564,29 +1595,6 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send_json({"queued": key}, status=HTTPStatus.ACCEPTED)
-            return
-        if path != "/api/auth":
-            self.close_connection = True
-            self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
-            return
-        expected = self.server.auth_token
-        if not expected:
-            self.close_connection = True
-            self._send_json({"authenticated": True})
-            return
-        client_ip = self._limiter_key()
-        if self.server.auth_rate_limited(client_ip):
-            self.close_connection = True
-            body = b'{"error":"too many failed attempts"}'
-            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Retry-After", str(int(_AUTH_RATE_WINDOW)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(body)
             return
         try:
             length = int(self.headers.get("Content-Length") or "0")
