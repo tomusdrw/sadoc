@@ -273,6 +273,7 @@ class PiSession:
         env["PI_CODING_AGENT_DIR"] = str(self.agent_dir)
         env["SADOC_WORKSPACE"] = self.cwd
         env["SADOC_PLAYWRIGHT_RUNNER"] = str(REPO_ROOT / "extensions" / "playwright-runner.mjs")
+        env["SADOC_TOOL_INSTALLER"] = str(REPO_ROOT / "extensions" / "tool_install.py")
         env["SADOC_SESSION_ID"] = self._session_id
         env["SADOC_DISCOVERY"] = "1" if self._discovery else "0"
         if KEY_DIR.exists() or KEY_FD_ENV in os.environ:
