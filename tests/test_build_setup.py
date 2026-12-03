@@ -755,29 +755,57 @@ def test_old_database_migrates_without_losing_setup(tmp_path):
         state.close()
 
 
-@pytest.mark.parametrize("recovered", [True, False])
-def test_blocked_cargo_deny_schema_mismatch_retries_with_the_ci_tool(project, recovered):
+@pytest.mark.parametrize(
+    "outcome", ["ready", "blocked", "tool_mismatch", "baseline_failed", "ordinary_block"]
+)
+def test_discovery_recovers_a_reported_tool_mismatch(project, outcome):
     worker, git, session = project
-    blocked = (
-        "STATUS: blocked\nVERIFY: NONE\n"
-        "NOTES: cargo deny failed to deserialize deny.toml with cargo-deny 0.22.2"
+    mismatch = (
+        "STATUS: tool_mismatch\nVERIFY: NONE\n"
+        "NOTES: The local schema checker is 3.0; the workflow's build image uses 2.4."
+    )
+    baseline = (
+        "STATUS: baseline_failed\nVERIFY: schema-check\n"
+        "CI_ACTION: publisher/schema-check@v2\nNOTES: The exact CI tool cannot read the schema."
     )
 
     def prompt(self, text, **kwargs):
         self.prompts.append(text)
         if len(self.prompts) == 1:
             (git.path / "artifact").write_text("first discovery")
-            return TurnResult(text=blocked, settled=True)
+            reply = mismatch
+            if outcome == "ordinary_block":
+                reply = (
+                    "STATUS: blocked\nVERIFY: NONE\n"
+                    "NOTES: cargo deny failed to deserialize deny.toml"
+                )
+            return TurnResult(text=reply, settled=True)
         assert len(self.prompts) == 2
         assert not (git.path / "artifact").exists()
-        assert "Dockerfile" in text
+        assert "the workflow's build image uses 2.4" in text
         assert "CI_ACTION" in text
-        return TurnResult(text=REPORT if recovered else blocked, settled=True)
+        reply = {
+            "ready": REPORT,
+            "blocked": "STATUS: blocked\nNOTES: No compatible CI tool available",
+            "tool_mismatch": mismatch,
+            "baseline_failed": baseline,
+        }[outcome]
+        return TurnResult(text=reply, settled=True)
 
     session.prompt = prompt
     setup = worker.ensure_build_setup("alice", "repo", "main", git)
-    assert len(session.prompts) == 2
-    assert setup["status"] == ("ok" if recovered else "blocked")
+    assert len(session.prompts) == (1 if outcome == "ordinary_block" else 2)
+    assert setup["status"] == {"ready": "ok", "baseline_failed": "baseline_failed"}.get(
+        outcome, "blocked"
+    )
+    if outcome == "baseline_failed":
+        assert setup["ci_action"] == "publisher/schema-check@v2"
+        assert setup["verify_command"] == "schema-check"
+    if outcome == "ready":
+        assert len(session.commands) == 3  # syntax check, clean replay, repeat replay
+    else:
+        assert session.commands == []
+        assert worker.verify_command("alice/repo") is None
     assert not (git.path / "artifact").exists()
 
 

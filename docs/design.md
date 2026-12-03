@@ -472,9 +472,10 @@ report. The repair must not change source or weaken checks. A first discovery
 that reports a Playwright screenshot mismatch as blocked gets one recovery
 attempt when Podman is enabled. The recovery uses the matching Ubuntu image and
 the project's runtime setup, then goes through clean and repeat replay before
-Sadoc can cache it. A first discovery blocked by a cargo-deny schema error gets
-one recovery attempt with network access to reproduce the action's actual tool
-version. Other explicitly blocked or baseline-failed reports stop discovery.
+Sadoc can cache it. A structured `tool_mismatch` report gets one retry within
+the discovery budget to reproduce the tool version and invocation from the
+project's pin. If the mismatch remains or the tool cannot run, discovery returns
+`blocked`. Other explicitly blocked or baseline-failed reports stop discovery.
 `verify_output` retains all attempts,
 including the first failure if repair produces an invalid report or an agent error.
 Only successful replay and cleanup make the replacement eligible for caching.

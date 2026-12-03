@@ -17,13 +17,13 @@ versions in the project; do not choose dependency upgrades or modify manifests.
 
 For checks invoked through a CI action or container, inspect the pinned action
 definition, entrypoint and image to identify the actual executable version,
-arguments and defaults. Confirm the local executable version before drawing
+arguments and defaults. Follow wrapper scripts and referenced toolchain pins
+to the executable they select. Confirm the local executable version before drawing
 conclusions from a failure. Prefer the upstream release binary for the exact
 version and platform when one exists. A native release binary can run even
 when the container runtime is unavailable or the current compiler cannot build
-that tool from source. For example, cargo-deny-action's Dockerfile names the
-cargo-deny version and its official release asset. Use that asset and the
-action's arguments instead of installing the latest cargo-deny from crates.io.
+that tool from source. Keep the executable version and the check's arguments
+aligned with the workflow.
 
 Separate local checks from deployment, publication and production smoke tests.
 Never deploy, publish, mutate production data or contact a live production service.
@@ -266,7 +266,7 @@ flatten commands into a space-separated list. Use real command names copied from
 the project's scripts (punctuation is significant), correctly spaced shell tests
 such as `[ ! -x "$tool" ]`, and consistent service credentials and connection URLs.
 
-STATUS: ready | blocked | baseline_failed
+STATUS: ready | blocked | baseline_failed | tool_mismatch
 SETUP: <reproducible setup shell commands, or NONE>
 VERIFY: <local build/test shell commands, or NONE>
 PREREQUISITES: <unmet local requirements, or NONE>
@@ -297,6 +297,13 @@ Use ready when every check that can run locally has passed. Use blocked only whe
 check that *can* run locally cannot be run, or does not pass. Use baseline_failed
 when a check fails on unchanged project source after setup is complete. Never
 report VERIFY: NONE without an explicit status and a useful reason in NOTES.
+Use tool_mismatch when the local check failed with a different tool version
+or runtime than the one the project pins, and you have not reproduced the
+failure with the project's tool. In NOTES, record the command, the local tool,
+the expected version or runtime and where it is declared. This requests one
+retry on a clean checkout. Use blocked when the matching tool is unavailable
+after the retry.
+
 For baseline_failed, preserve the complete SETUP and VERIFY recipe, including
 the failing command and all applicable checks that would follow it. Sadoc can
 replay those same commands before and after a proposed project fix.
