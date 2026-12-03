@@ -877,6 +877,8 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
             )
         assert len(self.prompts) == 2
         assert "Workspace contracts not found" in text
+        assert "change dependency versions, or change the verification recipe" in text
+        assert "The orchestrator selected" not in text
         assert not (git.path / "artifact").exists()
         script.write_text("exit 2\n" if outcome == "repair_fails" else "echo protocols\n")
         # A repair turn cannot replace the original verification recipe.
@@ -958,15 +960,17 @@ def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, ou
     base = git.commit_sha()
     worker.gh.pr_list.return_value = []
     worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
+    fallback = outcome in ("no_upgrade", "untracked_action")
     lookup = Mock(return_value="v1.0.0" if outcome == "no_upgrade" else "v2.3.4")
     monkeypatch.setattr("sadoc.pipeline.registry.action_latest", lookup)
     push = Mock()
     monkeypatch.setattr(git, "push", push)
-    verify = (
-        "grep -Eq '@v2\\.' .github/workflows/audit.yml || "
-        "{ echo 'unsupported advisory format'; exit 1; }\n"
-        "grep -qx modern audit.conf"
-    )
+    verify = "grep -qx modern audit.conf"
+    if not fallback:
+        verify = (
+            "grep -Eq '@v2\\.' .github/workflows/audit.yml || "
+            f"{{ echo 'unsupported advisory format'; exit 1; }}\n{verify}"
+        )
     pin = "other/unrelated@v1" if outcome == "untracked_action" else f"{action}@v1"
     session.report = (
         "STATUS: baseline_failed\n"
@@ -980,10 +984,14 @@ def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, ou
         if not self.prompts:
             return discover(self, text, **kwargs)
         self.prompts.append(text)
-        assert "unsupported advisory format" in text
-        assert f"{action}@v2.3.4" in text
-        target = "v2.9.9" if outcome == "wrong_pin" else "v2.3.4"
-        workflow.write_text(f"steps:\n  - uses: {action}@{target}\n")
+        assert "change dependency versions, or change the verification recipe" in text
+        if fallback:
+            assert "The orchestrator selected" not in text
+        else:
+            assert "unsupported advisory format" in text
+            assert f"The orchestrator selected {action}@v2.3.4" in text
+            target = "v2.9.9" if outcome == "wrong_pin" else "v2.3.4"
+            workflow.write_text(f"steps:\n  - uses: {action}@{target}\n")
         if outcome != "still_fails":
             (git.path / "audit.conf").write_text("modern")
         return TurnResult(text="Migrated the action and its configuration.", settled=True)
@@ -995,11 +1003,13 @@ def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, ou
     else:
         lookup.assert_called_once_with(action, gh=worker.gh)
     command = _recipe_command("", verify)
-    if outcome == "publish":
+    if outcome == "publish" or fallback:
         assert result.status == "pr_opened"
         assert session.commands.count(command) == 3
         push.assert_called_once()
         assert worker.state.open_prs("alice/repo")[0]["tier"] == "baseline-repair"
+        if fallback:
+            assert workflow.read_text() == f"steps:\n  - uses: {action}@v1\n"
     else:
         assert result.status == "failed"
         assert session.commands.count(command) == (2 if outcome == "still_fails" else 1)

@@ -558,6 +558,8 @@ pin in the checked-out workflow, so it can replay on both the base and the
 repair. Sadoc validates the reported pin against a tracked workflow and selects
 the newer stable release from the registry. The repair uses that exact release
 and keeps the original build and check coverage.
+If Sadoc cannot select an upgrade, it tries the standard repair with the
+existing dependency versions.
 
 Explicit `verify` overrides bypass discovery but still run in the sandbox.
 Owner-qualified config keys win over legacy short-name keys. Automatic discovery

@@ -8,8 +8,7 @@ Keep all required build and test steps in place. For a build script with a
 stale workspace reference, confirm that the removed workspace is no longer
 used and preserve the builds for the remaining workspaces. Do not remove the
 failing build entry point, skip or weaken checks, alter expected test results,
-or change the verification recipe. Keep dependency versions as they are except
-for an exact CI action upgrade supplied by the orchestrator.
+change dependency versions, or change the verification recipe.
 
 Leave only the repair in the working tree. Do not commit, push, or open a pull
 request. The orchestrator will replay the original recipe on the patch.

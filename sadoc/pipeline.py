@@ -1643,13 +1643,19 @@ class Worker:
             action_upgrade = None
             repair_prompt = load_prompt("repair-baseline")
             if pin := setup.get("ci_action"):
-                action_upgrade = self._baseline_action_upgrade(git, pin)
+                try:
+                    action_upgrade = self._baseline_action_upgrade(git, pin)
+                except PiError as exc:
+                    self._safe_log(
+                        f"continuing baseline repair without a CI action upgrade: {exc}", repo=key
+                    )
+            if action_upgrade:
                 workflow, action, target = action_upgrade
                 repair_prompt += (
                     f"\nThe orchestrator selected {action}@{target} to replace {pin} in "
-                    f"{workflow}. Apply that exact action pin and migrate its configuration "
-                    "as needed for the new version. Keep the same checks and scope. "
-                    "This is the only dependency pin authorized to change.\n"
+                    f"{workflow}. As the sole exception to the instruction to keep dependency "
+                    "versions unchanged, apply that exact action pin and migrate its configuration "
+                    "as needed for the new version. Keep the same checks and scope.\n"
                 )
             git.create_branch(branch)
             turn = self._prompt(
