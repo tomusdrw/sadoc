@@ -977,12 +977,12 @@ def test_run_endpoint_requires_auth_and_explicit_action_header(tmp_path):
         ]:
             conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
             conn.request(
-                "POST", "/api/run", json.dumps({"action": "project", "repo": "o/a"}), headers
+                "POST", "/api/run", json.dumps({"action": "job", "key": "scan:o/a"}), headers
             )
             resp = conn.getresponse()
             assert resp.status == status
             resp.read()
             conn.close()
-        submit.assert_called_once_with("project", "o/a")
+        submit.assert_called_once_with("scan:o/a")
     finally:
         server.stop()

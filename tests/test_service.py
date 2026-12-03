@@ -63,7 +63,7 @@ def test_closed_window_only_dispatches_requested_work(tmp_path, monkeypatch):
     assert not daemon.tick()
     scope.assert_not_called()
     monkeypatch.setattr(daemon, "_groups", lambda repo: ([], []))
-    assert daemon.request_run("scan", "o/a") == "scan:o/a"
+    assert daemon.request_run("scan:o/a") == "scan:o/a"
     assert daemon.tick()
     scope.assert_called_once()
     assert queue.status(0)[0]["interval"] > 0

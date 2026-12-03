@@ -640,11 +640,12 @@
             <th>Due</th>
             <th>Est.</th>
             <th>Reason</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
           ${items.map((j) => `
-            <tr class="clickable" data-open-repo="${esc(j.repo)}" role="button" tabindex="0">
+            <tr class="clickable" data-open-repo="${esc(j.repo)}">
               <td>${jobStatusBadge(j.status)}</td>
               <td>${kindBadge(j.kind, j.priority_label)}</td>
               <td>
@@ -661,6 +662,7 @@
                 <div>${esc(j.reason)}</div>
                 ${j.attempts ? `<div class="list-sub">${esc(j.attempts)} failed attempt${j.attempts === 1 ? "" : "s"}</div>` : ""}
               </td>
+              <td>${j.status !== "running" ? `<button type="button" class="chip" data-run="job" data-key="${esc(j.key)}">Run now</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -788,8 +790,7 @@
                   ? `<span class="mono">${r.next_due ? `next ${esc(fmtRelative(r.next_due))}` : "—"}</span>`
                   : `<span class="list-sub">${esc(r.scope_reason || "excluded")}</span>`}
               </td>
-              <td>${r.in_scope ? `<button type="button" class="chip" data-run="scan" data-repo="${esc(r.repo)}">Scan now</button>
-                <button type="button" class="chip" data-run="project" data-repo="${esc(r.repo)}">Run project</button>` : ""}</td>
+              <td>${r.in_scope ? `<button type="button" class="chip" data-run="job" data-key="scan:${esc(r.repo)}">Scan now</button>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
@@ -1365,14 +1366,14 @@
 
     async function requestRun(button) {
       const action = button.dataset.run;
-      const status = $(action === "next" ? "queue-run-status" : "repo-run-status");
+      const status = $(button.closest("#view-queue") ? "queue-run-status" : "repo-run-status");
       button.disabled = true;
       status.textContent = "Requesting run…";
       try {
         const response = await fetch("/api/run", {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Sadoc-Action": "run" },
-          body: JSON.stringify({ action, repo: button.dataset.repo || "" }),
+          body: JSON.stringify({ action, key: button.dataset.key }),
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Request failed");

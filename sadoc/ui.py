@@ -1106,7 +1106,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         reader: StateReader,
         hub: ActivityHub,
         *,
-        request_run: Callable[[str, str], str | None] | None = None,
+        request_run: Callable[[str | None], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
         trust_proxy_auth: bool = False,
@@ -1537,10 +1537,11 @@ class _Handler(BaseHTTPRequestHandler):
                 if not 0 < length <= _MAX_AUTH_BODY:
                     raise ValueError
                 data = json.loads(self.rfile.read(length))
-                action, repo = data["action"], data.get("repo", "")
-                if action not in ("next", "scan", "project") or not isinstance(repo, str):
-                    raise ValueError
-                if bool(repo) != (action != "next"):
+                action = data["action"]
+                job_key = data.get("key")
+                if action == "next" and job_key is None:
+                    pass
+                elif action != "job" or not isinstance(job_key, str) or not job_key:
                     raise ValueError
             except (KeyError, TypeError, ValueError):
                 self._send_json({"error": "invalid run request"}, status=HTTPStatus.BAD_REQUEST)
@@ -1551,7 +1552,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                key = self.server.request_run(action, repo)
+                key = self.server.request_run(job_key)
             except sqlite3.Error:
                 self._send_json(
                     {"error": "queue unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
@@ -1629,7 +1630,7 @@ class UIServer:
         db_path: Path,
         hub: ActivityHub,
         *,
-        request_run: Callable[[str, str], str | None] | None = None,
+        request_run: Callable[[str | None], str | None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
         trust_proxy_auth: bool | None = None,

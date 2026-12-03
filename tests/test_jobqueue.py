@@ -210,27 +210,28 @@ def test_live_status_cursor_survives_queue_changes(queue):
     assert [r["repo"] for r in first + rest] == repos
 
 
-@pytest.mark.parametrize("action,run_update", [("scan", False), ("project", True)])
-def test_manual_run_outside_window(queue, action, run_update):
+def test_manual_run_outside_window(queue):
     queue.sync(["o/a", "o/b"], [], 900)
-    assert Queue.request_run(queue.conn, action, "o/b", 100, True) == "scan:o/b"
+    assert Queue.request_run(queue.conn, "scan:o/b", 100, True) == "scan:o/b"
     job = queue.claim(100, 0, True)
     assert job["key"] == "scan:o/b"
     assert queue.claim(100, 0, True) is None
     queue.scanned(job, [("group", 40, {})], 1000, 1, "routine")
     assert queue.claim(101, 0, False) is None
+    assert queue.claim(101, 0, True) is None
+    key = "update:o/b:group"
+    assert Queue.request_run(queue.conn, key, 101, False) is None
+    assert Queue.request_run(queue.conn, key, 101, True) == key
     update = queue.claim(101, 0, True)
-    assert bool(update) == run_update
-    if update:
-        assert update["key"] == "update:o/b:group"
-        queue.failed(update, 102)
+    assert update["key"] == key
+    queue.failed(update, 102)
     assert queue.claim(103, 0, True) is None
 
 
 def test_run_next_uses_earliest_future_job_once(queue):
     queue.sync(["o/a"], [], 500)
     queue.sync(["o/a", "o/b"], [], 300)
-    assert Queue.request_run(queue.conn, "next", "", 100, True) == "scan:o/b"
+    assert Queue.request_run(queue.conn, None, 100, True) == "scan:o/b"
     job = queue.claim(100, 0, True)
     queue.scanned(job, [], 900, 2, "routine")
     assert queue.claim(103, 0, True) is None

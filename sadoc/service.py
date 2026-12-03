@@ -58,12 +58,12 @@ class Service:
         ).fetchone()
         return (row[0] if row else 0) < self.cfg.max_prs_per_night
 
-    def request_run(self, action, repo):
+    def request_run(self, job_key):
         # HTTP requests run on separate threads from the worker.
         with closing(sqlite3.connect(self.state.path)) as db:
             db.row_factory = sqlite3.Row
             now = time.time()
-            return Queue.request_run(db, action, repo, now, self.budget_available(now, db))
+            return Queue.request_run(db, job_key, now, self.budget_available(now, db))
 
     def reserve_submission(self):
         # Charge before the remote call. A lost GitHub response still consumes a slot.
@@ -287,8 +287,8 @@ def serve(worker):
         daemon = Service(worker, queue, hub=hub)
         wake = Event()
 
-        def request_run(action, repo):
-            key = daemon.request_run(action, repo)
+        def request_run(job_key):
+            key = daemon.request_run(job_key)
             if key:
                 wake.set()
             return key
