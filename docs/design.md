@@ -297,6 +297,18 @@ Two layers keep it that way:
 
 The scrubber never damages technical punctuation — `vi.fn()` has to survive it.
 
+### Rendering model text
+
+The status UI shows the stored agent notes and recipe notes as Markdown, because
+that is how the model writes them. The renderer, `sadoc/web/markdown.js`, is
+written by hand. A library would need a CDN, which the UI's
+`script-src 'self'` policy rules out, or a vendored runtime dependency, which
+the project does not take. The text comes from the model, so it is untrusted:
+the renderer escapes all of it first and only emits its own small set of tags.
+Raw HTML stays visible as text, links must be `http(s)` or `mailto`, and images
+become links, so showing a note never fetches anything. Emails use the same
+approach in Python (`email_template._markdown`).
+
 ---
 
 ## 8. Notifications

@@ -31,6 +31,7 @@ sadoc/          the package
   alerts.py        what gets emailed and when
   sanitize.py      the privacy scrubber
   report.py        the markdown digest
+  web/             the `sadoc serve` status UI (served by ui.py, no build step)
 bin/               entry points
 extensions/        the pi extension that sandboxes the model
 prompts/           the prompts sent to the model
@@ -112,5 +113,11 @@ pipeline end to end.
   set, so `newuidmap` cannot work inside it and an image that runs as its own
   user cannot start. The helper applies the same policy before running
   anything. Do not "simplify" this by running the runtime inside the sandbox.
+
+- `sadoc/web/markdown.js` is a hand-written Markdown renderer, not a library.
+  The UI's CSP is `script-src 'self'` and the project has no runtime
+  dependencies. It renders model-written notes, so it escapes all source text
+  first and emits only its own tags; `tests/test_ui_markdown.py` holds that
+  contract. Emails have a separate Python renderer, `email_template._markdown`.
 
 `docs/design.md` explains each of these.
