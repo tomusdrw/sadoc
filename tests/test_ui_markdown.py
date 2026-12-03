@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -156,6 +158,80 @@ def test_single_newlines_inside_a_paragraph_are_kept():
 
 def test_empty_and_missing_input():
     assert render("", "   \n\n") == ["", ""]
+
+
+def test_ordered_lists_need_a_one_to_interrupt_a_paragraph():
+    assert render_one("Released in\n2. quarter") == "<p>Released in<br>2. quarter</p>"
+
+
+def test_backslash_escapes_are_literal():
+    html = render_one(r"\*not em\* and \`not code\` and \_x\_")
+    assert html == "<p>*not em* and `not code` and _x_</p>"
+
+
+def test_mailto_links_are_allowed():
+    html = render_one("[mail](mailto:ops@example.com)")
+    assert (
+        '<a href="mailto:ops@example.com" target="_blank" rel="noopener noreferrer">mail</a>'
+        in html
+    )
+
+
+def test_an_unclosed_fence_runs_to_the_end():
+    assert render_one("```\ncode <b>\nmore") == "<pre><code>code &lt;b&gt;\nmore</code></pre>"
+
+
+def test_a_blank_line_between_items_makes_a_loose_list():
+    assert render_one("- a\n\n- b") == "<ul><li><p>a</p></li><li><p>b</p></li></ul>"
+
+
+def test_heading_edge_cases():
+    assert render("## Title ##", "## C#", "#hashtag") == [
+        "<h2>Title</h2>",
+        "<h2>C#</h2>",
+        "<p>#hashtag</p>",
+    ]
+
+
+_ATOMS = [
+    *("#", "## ", "- ", "* ", "1. ", "3) ", "  ", "    ", "\n", "\n\n", "\t", "\x00"),
+    *("`", "```", "~~~", "**", "*", "_", "__", "~~", "\\", "---", "***", "> "),
+    *("[", "]", "(", ")", "![", "<", ">", "|", "|---|", ":--", '"', "'", "&"),
+    *("https://a.example/c_d", "mailto:a@b", "javascript:alert(1)", "<script>", " onerror="),
+    *("x", "word ", "<a href=x>", "&lt;"),
+]
+_TAGS = {"p", "br", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "del"}
+_TAGS |= {
+    "code",
+    "pre",
+    "blockquote",
+    "hr",
+    "a",
+    "table",
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+    "div",
+}
+_ATTRS = re.compile(
+    r'href="(?:https?://|mailto:)[^"<>]*" target="_blank" rel="noopener noreferrer"'
+    r'|class="md-table"|start="\d+"|style="text-align:(?:left|right|center)"'
+)
+
+
+def test_random_input_only_ever_produces_the_renderers_own_markup():
+    rng = random.Random(20261203)
+    sources = ["".join(rng.choice(_ATOMS) for _ in range(rng.randrange(40))) for _ in range(3000)]
+    for source, html in zip(sources, render(*sources), strict=True):
+        assert "\x00" not in html, source
+        for tag in re.findall(r"<[^>]*>", html):
+            m = re.fullmatch(r"<(/?)([a-z][a-z0-9]*)(?: (.*))?>", tag)
+            assert m and m[2] in _TAGS, (tag, source)
+            assert not m[3] or (not m[1] and _ATTRS.fullmatch(m[3])), (tag, source)
+        text = re.sub(r"<[^>]*>", "", html)
+        assert "<" not in text and ">" not in text, source
 
 
 def test_the_ui_loads_the_renderer_before_the_app_and_uses_it_for_notes():

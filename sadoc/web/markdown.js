@@ -78,7 +78,9 @@
     const hold = (html) => `${MARK}${stash.push(html) - 1}${MARK}`;
     let out = String(text);
 
-    out = out.replace(/(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, ticks, body) => {
+    // Code spans go first so nothing inside them is touched. A backtick after
+    // a backslash is an escaped literal and cannot open one.
+    out = out.replace(/(?<![`\\])(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, ticks, body) => {
       let code = body.replace(/\n/g, " ");
       if (/^ [\s\S]* $/.test(code) && code.trim()) code = code.slice(1, -1);
       return hold(`<code>${esc(code)}</code>`);
@@ -306,7 +308,7 @@
     return blocks(text.split("\n"), false);
   }
 
-  const api = { render, renderInline };
+  const api = { render };
   if (typeof module === "object" && module && module.exports) module.exports = api;
   root.SadocMarkdown = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
