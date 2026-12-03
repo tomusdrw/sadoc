@@ -755,6 +755,60 @@ def test_old_database_migrates_without_losing_setup(tmp_path):
         state.close()
 
 
+@pytest.mark.parametrize(
+    "outcome", ["ready", "blocked", "tool_mismatch", "baseline_failed", "ordinary_block"]
+)
+def test_discovery_recovers_a_reported_tool_mismatch(project, outcome):
+    worker, git, session = project
+    mismatch = (
+        "STATUS: tool_mismatch\nVERIFY: NONE\n"
+        "NOTES: The local schema checker is 3.0; the workflow's build image uses 2.4."
+    )
+    baseline = (
+        "STATUS: baseline_failed\nVERIFY: schema-check\n"
+        "CI_ACTION: publisher/schema-check@v2\nNOTES: The exact CI tool cannot read the schema."
+    )
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        if len(self.prompts) == 1:
+            (git.path / "artifact").write_text("first discovery")
+            reply = mismatch
+            if outcome == "ordinary_block":
+                reply = (
+                    "STATUS: blocked\nVERIFY: NONE\n"
+                    "NOTES: cargo deny failed to deserialize deny.toml"
+                )
+            return TurnResult(text=reply, settled=True)
+        assert len(self.prompts) == 2
+        assert not (git.path / "artifact").exists()
+        assert "the workflow's build image uses 2.4" in text
+        assert "CI_ACTION" in text
+        reply = {
+            "ready": REPORT,
+            "blocked": "STATUS: blocked\nNOTES: No compatible CI tool available",
+            "tool_mismatch": mismatch,
+            "baseline_failed": baseline,
+        }[outcome]
+        return TurnResult(text=reply, settled=True)
+
+    session.prompt = prompt
+    setup = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert len(session.prompts) == (1 if outcome == "ordinary_block" else 2)
+    assert setup["status"] == {"ready": "ok", "baseline_failed": "baseline_failed"}.get(
+        outcome, "blocked"
+    )
+    if outcome == "baseline_failed":
+        assert setup["ci_action"] == "publisher/schema-check@v2"
+        assert setup["verify_command"] == "schema-check"
+    if outcome == "ready":
+        assert len(session.commands) == 3  # syntax check, clean replay, repeat replay
+    else:
+        assert session.commands == []
+        assert worker.verify_command("alice/repo") is None
+    assert not (git.path / "artifact").exists()
+
+
 def test_pipeline_stops_before_bump_on_failed_setup(project):
     worker, git, session = project
     session.report = PiError("endpoint unavailable")
@@ -823,6 +877,8 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
             )
         assert len(self.prompts) == 2
         assert "Workspace contracts not found" in text
+        assert "change dependency versions, or change the verification recipe" in text
+        assert "The orchestrator selected" not in text
         assert not (git.path / "artifact").exists()
         script.write_text("exit 2\n" if outcome == "repair_fails" else "echo protocols\n")
         # A repair turn cannot replace the original verification recipe.
@@ -888,6 +944,78 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
         assert session.commands.count(command) == (2 if outcome == "repair_fails" else 3)
     else:
         assert len(session.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", ["publish", "wrong_pin", "no_upgrade", "untracked_action", "still_fails"]
+)
+def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, outcome):
+    worker, git, session = project
+    workflow = git.path / ".github/workflows/audit.yml"
+    workflow.parent.mkdir(parents=True)
+    action = "publisher/dependency-audit"
+    workflow.write_text(f"steps:\n  - uses: {action}@v1\n")
+    (git.path / "audit.conf").write_text("legacy")
+    git.commit("Pin the CI audit")
+    base = git.commit_sha()
+    worker.gh.pr_list.return_value = []
+    worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
+    fallback = outcome in ("no_upgrade", "untracked_action")
+    lookup = Mock(return_value="v1.0.0" if outcome == "no_upgrade" else "v2.3.4")
+    monkeypatch.setattr("sadoc.pipeline.registry.action_latest", lookup)
+    push = Mock()
+    monkeypatch.setattr(git, "push", push)
+    verify = "grep -qx modern audit.conf"
+    if not fallback:
+        verify = (
+            "grep -Eq '@v2\\.' .github/workflows/audit.yml || "
+            f"{{ echo 'unsupported advisory format'; exit 1; }}\n{verify}"
+        )
+    pin = "other/unrelated@v1" if outcome == "untracked_action" else f"{action}@v1"
+    session.report = (
+        "STATUS: baseline_failed\n"
+        f"VERIFY:\n```bash\n{verify}\n```\n"
+        f"CI_ACTION: {pin}\n"
+        "NOTES: The pinned action cannot read the current advisory database"
+    )
+    discover = session.prompt
+
+    def prompt(self, text, **kwargs):
+        if not self.prompts:
+            return discover(self, text, **kwargs)
+        self.prompts.append(text)
+        assert "change dependency versions, or change the verification recipe" in text
+        if fallback:
+            assert "The orchestrator selected" not in text
+        else:
+            assert "unsupported advisory format" in text
+            assert f"The orchestrator selected {action}@v2.3.4" in text
+            target = "v2.9.9" if outcome == "wrong_pin" else "v2.3.4"
+            workflow.write_text(f"steps:\n  - uses: {action}@{target}\n")
+        if outcome != "still_fails":
+            (git.path / "audit.conf").write_text("modern")
+        return TurnResult(text="Migrated the action and its configuration.", settled=True)
+
+    session.prompt = prompt
+    result = worker.process_repo("alice", "repo", "A", [])
+    if outcome == "untracked_action":
+        lookup.assert_not_called()
+    else:
+        lookup.assert_called_once_with(action, gh=worker.gh)
+    command = _recipe_command("", verify)
+    if outcome == "publish" or fallback:
+        assert result.status == "pr_opened"
+        assert session.commands.count(command) == 3
+        push.assert_called_once()
+        assert worker.state.open_prs("alice/repo")[0]["tier"] == "baseline-repair"
+        if fallback:
+            assert workflow.read_text() == f"steps:\n  - uses: {action}@v1\n"
+    else:
+        assert result.status == "failed"
+        assert session.commands.count(command) == (2 if outcome == "still_fails" else 1)
+        assert git.commit_sha() == base
+        push.assert_not_called()
+        worker.gh.open_pr.assert_not_called()
 
 
 def test_pr_details_failure_rolls_back_pr_record(project):
