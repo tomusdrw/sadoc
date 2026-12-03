@@ -96,7 +96,11 @@ if docker container inspect "$SERVICE" >/dev/null 2>&1; then
 fi
 
 # Create with all final mounts and options while the current worker is running.
-candidate=$("${engine[@]}" create "${flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
+network_flags=()
+if [[ -n ${NORI_PUBLISH_NETWORK:-} ]]; then
+    network_flags=(--network "$NORI_PUBLISH_NETWORK")
+fi
+candidate=$("${engine[@]}" create "${flags[@]}" "${network_flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
     "${sandbox[@]}" --env-file "$ENV_FILE" \
     --add-host host.docker.internal:host-gateway \
     --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE")

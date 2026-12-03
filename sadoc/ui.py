@@ -68,6 +68,9 @@ ORDER BY
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
 UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
+UI_TRUST_PROXY_AUTH_ENV = "SADOC_UI_TRUST_PROXY_AUTH"
+UI_ALLOWED_HOSTS_ENV = "SADOC_UI_ALLOWED_HOSTS"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
 _AUTH_COOKIE = "sadoc_ui_token"
 _MAX_AUTH_BODY = 4096
 _AUTH_RATE_WINDOW = 60.0
@@ -88,6 +91,18 @@ def _parse_trusted_proxies(
         except ValueError:
             continue
     return tuple(nets)
+
+
+def _parse_allowed_hosts(raw: str) -> frozenset[str]:
+    hosts: list[str] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token or any(ch in token for ch in ("*", "/", "?", "#", " ", "\t", "\r", "\n")):
+            continue
+        host = _extract_host(token)
+        if host:
+            hosts.append(host)
+    return frozenset(hosts)
 
 
 def _ip_in_networks(
@@ -1092,6 +1107,8 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         *,
         auth_token: str | None = None,
         trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        trust_proxy_auth: bool = False,
+        allowed_hosts: frozenset[str] = frozenset(),
     ):
         if ":" in server_address[0]:
             self.address_family = socket.AF_INET6
@@ -1099,6 +1116,8 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.hub = hub
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
+        self.trust_proxy_auth = bool(trust_proxy_auth)
+        self.allowed_hosts = allowed_hosts
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
@@ -1152,9 +1171,11 @@ class _Handler(BaseHTTPRequestHandler):
         if not host:
             return self.request_version != "HTTP/1.1" and bind in _LOOPBACK_HOSTS
         if bind in ("0.0.0.0", "::"):
-            host_ok = host in _LOOPBACK_HOSTS or _is_ip_literal(host)
+            host_ok = (
+                host in _LOOPBACK_HOSTS or _is_ip_literal(host) or host in self.server.allowed_hosts
+            )
         else:
-            host_ok = host in _LOOPBACK_HOSTS or host == bind
+            host_ok = host in _LOOPBACK_HOSTS or host == bind or host in self.server.allowed_hosts
         if not host_ok:
             return False
         origin = self.headers.get("Origin")
@@ -1167,6 +1188,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         expected = self.server.auth_token
         if not expected:
+            if self.server.trust_proxy_auth and self.server.trusted_proxies:
+                return _ip_in_networks(self.client_address[0], self.server.trusted_proxies)
             return True
         auth = self.headers.get("Authorization") or ""
         if auth.startswith("Bearer ") and _token_matches(auth[7:].strip(), expected):
@@ -1319,7 +1342,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/healthz":
-            if self.server.auth_token and not self._authorized():
+            if (
+                self.server.auth_token
+                or (self.server.trust_proxy_auth and self.server.trusted_proxies)
+            ) and not self._authorized():
                 self._send_json({"status": "ok"}, head_only=head_only)
                 return
             snap = self.server.hub.snapshot()
@@ -1561,18 +1587,29 @@ class UIServer:
         *,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
+        trust_proxy_auth: bool | None = None,
+        allowed_hosts: str | None = None,
     ):
         self.cfg = cfg
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
         self.auth_token = token.strip()
+        if trust_proxy_auth is None:
+            raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
+            self.trust_proxy_auth = raw_trust in _TRUTHY_ENV_VALUES
+        else:
+            self.trust_proxy_auth = bool(trust_proxy_auth)
         raw_proxies = (
             os.environ.get(UI_TRUSTED_PROXIES_ENV, "")
             if trusted_proxies is None
             else trusted_proxies
         )
         self.trusted_proxies = _parse_trusted_proxies(raw_proxies)
+        raw_allowed_hosts = (
+            os.environ.get(UI_ALLOWED_HOSTS_ENV, "") if allowed_hosts is None else allowed_hosts
+        )
+        self.allowed_hosts = _parse_allowed_hosts(raw_allowed_hosts)
         self.reader = StateReader(self.db_path, cfg, hub)
         self._httpd: _SadocHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1580,7 +1617,7 @@ class UIServer:
     def start(self) -> str:
         host = self.cfg.service.ui_host
         port = self.cfg.service.ui_port
-        if not is_loopback_host(host) and not self.auth_token:
+        if not is_loopback_host(host) and not self.auth_token and not self.trust_proxy_auth:
             raise ValueError(
                 f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
             )
@@ -1590,6 +1627,8 @@ class UIServer:
             self.hub,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
+            trust_proxy_auth=self.trust_proxy_auth,
+            allowed_hosts=self.allowed_hosts,
         )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
