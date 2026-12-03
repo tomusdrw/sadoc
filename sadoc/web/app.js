@@ -45,6 +45,15 @@
       .replace(/'/g, "&#39;");
   }
 
+  // Agent notes are Markdown written by the model. markdown.js escapes all of
+  // it and emits only its own tags; without it, fall back to plain text.
+  function proseBox(text) {
+    const md = window.SadocMarkdown;
+    return md
+      ? `<div class="prose-box md">${md.render(text)}</div>`
+      : `<div class="prose-box">${esc(text)}</div>`;
+  }
+
   function safeUrl(url) {
     if (typeof url !== "string") return "";
     return /^https?:\/\//i.test(url) ? url : "";
@@ -976,7 +985,7 @@
           <div class="spec-row"><dt class="spec-key">Model</dt><dd class="spec-val mono">${esc(d?.model || "not recorded")}</dd></div>
           <div class="spec-row"><dt class="spec-key">Ref / Mergeable</dt><dd class="spec-val mono">${esc(d?.ref_id || "—")} · ${esc(pr.mergeable || "?")}</dd></div>
         </dl>
-        ${d?.agent_notes ? `<div><h3 class="drawer-section-label">Agent Notes</h3><div class="prose-box">${esc(d.agent_notes)}</div></div>` : ""}
+        ${d?.agent_notes ? `<div><h3 class="drawer-section-label">Agent Notes</h3>${proseBox(d.agent_notes)}</div>` : ""}
         <div>
           <h3 class="drawer-section-label">Updated Packages (${updates.length})</h3>
           ${updates.length ? `
@@ -1103,7 +1112,7 @@
         </dl>
         ${setup.setup_command ? `<div><h3 class="drawer-section-label">Setup Command</h3><pre class="code-block">${esc(setup.setup_command)}</pre></div>` : ""}
         ${setup.verify_command ? `<div><h3 class="drawer-section-label">Verify Command</h3><pre class="code-block">${esc(setup.verify_command)}</pre></div>` : ""}
-        ${setup.notes ? `<div><h3 class="drawer-section-label">Notes</h3><div class="prose-box">${esc(setup.notes)}</div></div>` : ""}
+        ${setup.notes ? `<div><h3 class="drawer-section-label">Notes</h3>${proseBox(setup.notes)}</div>` : ""}
         ${setup.diagnostics ? `<div><h3 class="drawer-section-label">Diagnostics</h3><pre class="code-block">${esc(setup.diagnostics)}</pre></div>` : ""}
         ${setup.verify_output ? `<div><h3 class="drawer-section-label">Last Verify Output</h3><pre class="code-block">${esc(setup.verify_output)}</pre></div>` : ""}
       ` : `<div class="empty-state">No build recipe discovered yet for this repository.</div>`;

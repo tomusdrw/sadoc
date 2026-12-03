@@ -1686,6 +1686,75 @@ kbd {
   color: var(--ink);
 }
 
+/* Rendered Markdown (sadoc/web/markdown.js). */
+.prose-box.md { white-space: normal; }
+.prose-box.md > :first-child { margin-top: 0; }
+.prose-box.md > :last-child { margin-bottom: 0; }
+.prose-box.md p,
+.prose-box.md ul,
+.prose-box.md ol,
+.prose-box.md pre,
+.prose-box.md blockquote,
+.prose-box.md .md-table { margin: 0 0 10px; }
+.prose-box.md h1,
+.prose-box.md h2,
+.prose-box.md h3,
+.prose-box.md h4,
+.prose-box.md h5,
+.prose-box.md h6 {
+  margin: 16px 0 6px;
+  font-family: var(--font-serif);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.prose-box.md h1 { font-size: 18px; }
+.prose-box.md h2 {
+  font-size: 16px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--rule);
+}
+.prose-box.md h3 { font-size: 15px; }
+.prose-box.md h4,
+.prose-box.md h5,
+.prose-box.md h6 { font-size: 14px; color: var(--ink-2); }
+.prose-box.md ul,
+.prose-box.md ol { padding-left: 22px; }
+.prose-box.md li { margin: 3px 0; }
+.prose-box.md li > ul,
+.prose-box.md li > ol,
+.prose-box.md li > p { margin: 3px 0; }
+.prose-box.md a { color: var(--info); text-decoration: underline; text-underline-offset: 2px; }
+.prose-box.md code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--paper-deep);
+  overflow-wrap: anywhere;
+}
+.prose-box.md pre {
+  padding: 11px 13px;
+  border-radius: var(--radius-xs);
+  background: var(--wire-bg);
+  color: var(--wire-fg);
+  white-space: pre-wrap;
+  overflow-x: auto;
+  border: 1px solid var(--wire-rule);
+}
+.prose-box.md pre code { padding: 0; background: none; color: inherit; font-size: 12px; }
+.prose-box.md blockquote {
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--rule-strong);
+  color: var(--ink-2);
+}
+.prose-box.md hr { border: 0; border-top: 1px solid var(--rule); margin: 14px 0; }
+.prose-box.md .md-table { overflow-x: auto; }
+.prose-box.md table { border-collapse: collapse; font-size: 13px; }
+.prose-box.md th,
+.prose-box.md td { padding: 5px 9px; border: 1px solid var(--rule); text-align: left; }
+.prose-box.md th { background: var(--paper-deep); font-weight: 600; }
+
 .entry-stack {
   display: flex;
   flex-direction: column;

@@ -216,6 +216,7 @@ def test_ui_serves_assets_healthz_and_security_headers(tmp_path):
             ("/", "text/html"),
             ("/assets/app.css", "text/css"),
             ("/assets/app.js", "application/javascript"),
+            ("/assets/markdown.js", "application/javascript"),
             ("/assets/logo.png", "image/png"),
         ):
             status, headers, body = _get_raw(f"{url}{path}")
