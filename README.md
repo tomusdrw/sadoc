@@ -557,6 +557,16 @@ reproduce discovery's result. `cleanup_failed` means the disposable checkout or
 agent could not be cleaned up. Fix the reported cause and start a new run to retry
 a failed discovery; its failed cache entry does not permanently disable a repo.
 
+When a smoke check needs a file, discovery uses a tracked fixture or generates
+one in setup. If discovery cannot supply the input after a retry, it reports
+the missing prerequisite.
+
+On a baseline failure, Sadoc may open a separate repair pull request. For a
+missing Node package export, it can refresh a direct dependency locked in a
+root `package-lock.json` within the existing caret or tilde range. This runs
+automatically during discovery. The original checks must pass before Sadoc opens
+the repair PR, and the repair PR requires human review.
+
 To inspect the local recipe and diagnostics, run this from the Sadoc checkout
 (replace `owner/repository`; pass a config path to `load()` if needed):
 
