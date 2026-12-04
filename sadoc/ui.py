@@ -1120,7 +1120,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         reader: StateReader,
         hub: ActivityHub,
         *,
-        refresh_prs: Callable[[str | None, int | None], int] | None = None,
+        refresh_prs: Callable[[str | None, int | None], dict[str, Any]] | None = None,
         request_run: Callable[[str | None], str | None] | None = None,
         config_editor: ConfigEditor | None = None,
         auth_token: str | None = None,
@@ -1647,7 +1647,7 @@ class _Handler(BaseHTTPRequestHandler):
                     )
                     return
                 try:
-                    failed = self.server.refresh_prs(repo, number)
+                    result = self.server.refresh_prs(repo, number)
                 except KeyError:
                     self._send_json(
                         {"error": "pull request not found"}, status=HTTPStatus.NOT_FOUND
@@ -1658,7 +1658,7 @@ class _Handler(BaseHTTPRequestHandler):
                         {"error": "database unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
                     )
                     return
-                self._send_json({"failed": failed})
+                self._send_json(result)
                 return
             if config_action is not None:
                 self._handle_config(config_action)
@@ -1742,7 +1742,7 @@ class UIServer:
         db_path: Path,
         hub: ActivityHub,
         *,
-        refresh_prs: Callable[[str | None, int | None], int] | None = None,
+        refresh_prs: Callable[[str | None, int | None], dict[str, Any]] | None = None,
         request_run: Callable[[str | None], str | None] | None = None,
         config_path: Path | None = None,
         auth_token: str | None = None,

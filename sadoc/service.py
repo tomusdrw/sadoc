@@ -99,7 +99,16 @@ class Service:
                         "WHERE repo=? AND number=? AND state=? AND coalesce(status_checked_at,0)<?",
                         (status, started, tracked_repo, pr_number, previous, started),
                     )
-        return failures
+            result = {"failed": failures}
+            if repo is not None and not failures:
+                row = db.execute(
+                    "SELECT state, status_checked_at FROM dashboard_prs WHERE repo=? AND number=?",
+                    (repo, number),
+                ).fetchone()
+                if row is None:
+                    raise KeyError("untracked pull request")
+                result["pr"] = {"state": row[0], "status_checked_at": row[1]}
+            return result
 
     def poll_prs(self, stopped):
         while not stopped.is_set():

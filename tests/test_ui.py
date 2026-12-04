@@ -1135,6 +1135,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         let budgetPayload = { day: "2026-12-03", used: 3, limit: 6, remaining: 3 };
         let fetchCount = 0;
         const statusCalls = [];
+        let detailReads = 0;
         let prState = "open";
         const configCalls = [];
         const savedTOML = "[run]\\nworkers = 1\\n";
@@ -1192,9 +1193,10 @@ def test_ui_frontend_shortcuts_and_budget_meter():
               assert.equal(options.headers["X-Sadoc-Action"], "refresh");
               statusCalls.push(url);
               if (url.includes("?")) prState = "merged";
-              return { ok: true, json: async () => ({ failed: 0 }) };
+              return { ok: true, json: async () => ({ failed: 0, pr: { state: prState } }) };
             }
             if (url === "/api/prs/o/a/7") {
+              detailReads++;
               return { ok: true, json: async () => ({ pr: { repo: "o/a", number: 7, state: prState } }) };
             }
             if (url.startsWith("/api/config")) {
@@ -1275,6 +1277,13 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           await new Promise((r) => setTimeout(r, 25));
           assert.equal(statusCalls.at(-1), "/api/prs/refresh?repo=o%2Fa&number=7");
           assert.match(elementsById.get("drawer-body").innerHTML, /merged/);
+          const tab = { closest: (s) => s === "[data-dtab]" ? {dataset: {dtab: "verify"}} : null };
+          await document.body.dispatch("click", { target: tab });
+          sendKey({ key: "r" });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(detailReads, 1);
+          assert.equal(statusCalls.filter(url => url.includes("?")).length, 2);
+          assert.match(elementsById.get("drawer-tabs").innerHTML, /active[^>]+data-dtab="verify"/);
           sendKey({ key: "Escape" });
 
           // 6. Modifier keys are ignored (Ctrl+1, Meta+2, Alt+4, Ctrl+r)
@@ -1411,7 +1420,7 @@ def test_queue_refresh_tracks_manual_request_and_scope_removal(tmp_path):
 
 def test_refresh_endpoint_requires_auth_and_action_header(tmp_path):
     cfg = Config(service=Service(ui=True, ui_port=0))
-    refresh = Mock(return_value=0)
+    refresh = Mock(return_value={"failed": 0, "pr": {"state": "merged", "status_checked_at": 42}})
     server = UIServer(
         cfg, tmp_path / "state.db", ActivityHub(), auth_token="secret", refresh_prs=refresh
     )
@@ -1428,7 +1437,7 @@ def test_refresh_endpoint_requires_auth_and_action_header(tmp_path):
         refresh.assert_not_called()
         request.add_header("X-Sadoc-Action", "refresh")
         with urllib.request.urlopen(request) as response:
-            assert json.load(response) == {"failed": 0}
+            assert json.load(response) == refresh.return_value
         refresh.assert_called_once_with("o/a", 7)
     finally:
         server.stop()

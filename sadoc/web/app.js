@@ -268,16 +268,16 @@
     });
     if (resp.status === 401) showAuthGate();
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const { failed } = await resp.json();
+    const { failed, pr } = await resp.json();
     if (failed) throw new Error(`Could not check ${failed} pull request(s) on GitHub.`);
+    return pr;
   }
 
   async function manualRefresh() {
     const button = $("refresh-btn");
     if (button.disabled) return;
     if (state.drawer?.type === "pr") {
-      const { repo, number } = state.drawer.data.pr;
-      return openPrDrawer(repo, number);
+      return refreshDrawerStatus(state.drawer);
     }
     if (!["overview", "prs"].includes(state.view)) return refreshActiveView();
     button.disabled = true;
@@ -998,24 +998,30 @@
         link.href = safe;
         link.classList.remove("hidden");
       }
-      state.drawer.syncNote = "Checking GitHub…";
-      renderPrDrawer();
-      try {
-        await syncPrStatus(repo, number);
-        if (token !== reqSeq.drawer) return;
-        const fresh = await apiGet(path);
-        if (token !== reqSeq.drawer) return;
-        state.drawer.data = fresh;
-        state.drawer.syncNote = fresh.pr.status_checked_at ? `Checked ${fmtClock(fresh.pr.status_checked_at)}` : "";
-        refreshActiveView();
-      } catch {
-        if (token !== reqSeq.drawer) return;
-        state.drawer.syncNote = "Could not refresh from GitHub. Showing saved status.";
-      }
-      renderPrDrawer();
+      await refreshDrawerStatus(state.drawer);
     } catch (err) {
       if (token !== reqSeq.drawer) return;
       $("drawer-body").innerHTML = `<div class="empty-state">Could not load PR details: ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function refreshDrawerStatus(drawer) {
+    if (drawer.checking) return;
+    drawer.checking = true;
+    drawer.syncNote = "Checking GitHub…";
+    renderPrDrawer();
+    const pr = drawer.data.pr;
+    try {
+      const status = await syncPrStatus(pr.repo, pr.number);
+      if (state.drawer !== drawer) return;
+      Object.assign(pr, status);
+      drawer.syncNote = pr.status_checked_at ? `Checked ${fmtClock(pr.status_checked_at)}` : "";
+      refreshActiveView();
+    } catch {
+      drawer.syncNote = "Could not refresh from GitHub. Showing saved status.";
+    } finally {
+      drawer.checking = false;
+      if (state.drawer === drawer) renderPrDrawer();
     }
   }
 
