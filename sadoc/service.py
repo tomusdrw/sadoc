@@ -12,7 +12,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from . import detect, planner, workspaces
 from .jobqueue import MONITOR_INTERVAL, Queue
@@ -43,6 +43,8 @@ class Service:
         self.queue = queue
         self.hub = hub
         self.entries = {}
+        self._pr_sweep_lock = Lock()
+        self._pr_sweep_after = ("", 0)
         self.refresh_at = 0
         self.sync_prs = True
         self.last_reminder_check = time.time()
@@ -69,30 +71,52 @@ class Service:
 
     def refresh_prs(self, repo=None, number=None, *, stopped=None):
         """Read GitHub lifecycle states without running any monitor actions."""
-        failures = 0
+        if repo is not None:
+            return self._refresh_prs(repo, number, stopped)
+        if not self._pr_sweep_lock.acquire(blocking=False):
+            return {"busy": True}
+        try:
+            return self._refresh_prs(repo, number, stopped)
+        finally:
+            self._pr_sweep_lock.release()
+
+    def _refresh_prs(self, repo, number, stopped):
+        failures = consecutive_failures = skipped = 0
         with closing(sqlite3.connect(self.state.path, timeout=30)) as db:
-            selection = (
-                "coalesce(github_state, state)='open'" if repo is None else "repo=? AND number=?"
-            )
-            rows = db.execute(
-                f"SELECT repo, number, state FROM prs WHERE number>0 AND {selection}",
-                () if repo is None else (repo, number),
-            ).fetchall()
+            if repo is None:
+                # Resume after the last cutoff so inaccessible PRs cannot starve the rest.
+                rows = db.execute(
+                    "SELECT repo, number, state FROM prs WHERE number>0 "
+                    "AND coalesce(github_state, state)='open' "
+                    "ORDER BY (repo, number) <= (?, ?), repo, number",
+                    self._pr_sweep_after,
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT repo, number, state FROM prs WHERE repo=? AND number=? AND number>0",
+                    (repo, number),
+                ).fetchall()
             if repo is not None and not rows:
                 raise KeyError("untracked pull request")
-            for tracked_repo, pr_number, previous in rows:
+            for index, (tracked_repo, pr_number, previous) in enumerate(rows):
                 if stopped is not None and stopped.is_set():
                     break
-                owner, name = tracked_repo.split("/", 1)
                 started = time.time()
                 try:
+                    owner, name = tracked_repo.split("/", 1)
                     status = self.worker.gh.pr_status(owner, name, pr_number)
                 except Exception:
                     logging.getLogger(__name__).warning(
                         "Could not refresh GitHub status for %s#%d", tracked_repo, pr_number
                     )
                     failures += 1
+                    consecutive_failures += 1
+                    if repo is None and consecutive_failures == 5:
+                        self._pr_sweep_after = (tracked_repo, pr_number)
+                        skipped = len(rows) - index - 1
+                        break
                     continue
+                consecutive_failures = 0
                 with db:
                     db.execute(
                         "UPDATE prs SET github_state=?, status_checked_at=? "
@@ -100,6 +124,8 @@ class Service:
                         (status, started, tracked_repo, pr_number, previous, started),
                     )
             result = {"failed": failures}
+            if skipped:
+                result["skipped"] = skipped
             if repo is not None and not failures:
                 row = db.execute(
                     "SELECT state, status_checked_at FROM dashboard_prs WHERE repo=? AND number=?",
@@ -114,8 +140,8 @@ class Service:
         while not stopped.is_set():
             try:
                 self.refresh_prs(stopped=stopped)
-            except sqlite3.Error:
-                logging.getLogger(__name__).exception("Could not read tracked pull requests")
+            except Exception:
+                logging.getLogger(__name__).exception("Could not refresh tracked pull requests")
             if stopped.wait(MONITOR_INTERVAL):
                 break
 

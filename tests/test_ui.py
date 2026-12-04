@@ -1144,6 +1144,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const configError = "run.workers must be an integer from 1 to 3";
         let badConfigBody = false;
         let hangChat = false;
+        let hangRefresh = false;
 
         function makeOverview() {
           return {
@@ -1171,7 +1172,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
-          setTimeout: (callback, delay) => setTimeout(callback, hangChat ? 1 : delay),
+          setTimeout: (callback, delay) => setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay),
           clearTimeout,
           setInterval: () => 0,
           clearInterval: () => {},
@@ -1192,6 +1193,10 @@ def test_ui_frontend_shortcuts_and_budget_meter():
               assert.equal(options.method, "POST");
               assert.equal(options.headers["X-Sadoc-Action"], "refresh");
               statusCalls.push(url);
+              assert.ok(options.signal);
+              if (hangRefresh) return { ok: true, json: () => new Promise((resolve, reject) => {
+                options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+              }) };
               if (url.includes("?")) prState = "merged";
               return { ok: true, json: async () => ({ failed: 0, pr: { state: prState } }) };
             }
@@ -1285,6 +1290,12 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(statusCalls.filter(url => url.includes("?")).length, 2);
           assert.match(elementsById.get("drawer-tabs").innerHTML, /active[^>]+data-dtab="verify"/);
           sendKey({ key: "Escape" });
+
+          hangRefresh = true;
+          await elementsById.get("refresh-btn").dispatch("click");
+          hangRefresh = false;
+          assert.equal(elementsById.get("refresh-btn").disabled, false);
+          assert.match(elementsById.get("last-sync").textContent, /timed out/);
 
           // 6. Modifier keys are ignored (Ctrl+1, Meta+2, Alt+4, Ctrl+r)
           const beforeCount = fetchCount;
@@ -1439,5 +1450,10 @@ def test_refresh_endpoint_requires_auth_and_action_header(tmp_path):
         with urllib.request.urlopen(request) as response:
             assert json.load(response) == refresh.return_value
         refresh.assert_called_once_with("o/a", 7)
+        refresh.side_effect = RuntimeError("private diagnostic")
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request)
+        assert error.value.code == 500
+        assert json.load(error.value) == {"error": "refresh failed"}
     finally:
         server.stop()

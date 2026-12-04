@@ -1,6 +1,9 @@
 import json
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from sadoc import service
 from sadoc.config import Config
@@ -269,4 +272,61 @@ def test_failed_lookup_leaves_other_prs_fresh_and_closed_pr_can_reopen(tmp_path)
     result = daemon.refresh_prs("o/a", 2)
     assert result["pr"]["state"] == "open"
     assert result["pr"]["status_checked_at"] > 0
+    state.close()
+
+
+def test_overlapping_sweeps_and_consecutive_lookup_failures(tmp_path):
+    state = State(tmp_path / "state.db")
+    for number in range(1, 10):
+        state.record_pr("o/a", number)
+    worker = Mock(cfg=Config(), state=state)
+    daemon = service.Service(worker, Queue(state.conn))
+
+    overlapping = []
+
+    def offline(*args):
+        if worker.gh.pr_status.call_count == 1:
+            overlapping.append(daemon.refresh_prs())
+        raise RuntimeError("offline")
+
+    worker.gh.pr_status.side_effect = offline
+    assert daemon.refresh_prs() == {"failed": 5, "skipped": 4}
+    assert overlapping == [{"busy": True}]
+    assert worker.gh.pr_status.call_count == 5
+    worker.gh.pr_status.reset_mock()
+    worker.gh.pr_status.side_effect = None
+    worker.gh.pr_status.return_value = "open"
+    assert daemon.refresh_prs() == {"failed": 0}
+    assert worker.gh.pr_status.call_args_list[0].args == ("o", "a", 6)
+    state.close()
+
+
+def test_dashboard_migration_rolls_back_and_retries(tmp_path):
+    state = State(tmp_path / "state.db")
+    db = state.conn
+    db.executescript("DROP TRIGGER reset_pr_observation; DROP VIEW dashboard_prs;")
+
+    def deny_trigger(action, *_):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_CREATE_TRIGGER else sqlite3.SQLITE_OK
+
+    db.set_authorizer(deny_trigger)
+    with pytest.raises(sqlite3.DatabaseError):
+        state._migrate()
+    assert not db.in_transaction
+    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='dashboard_prs'").fetchone()
+    db.set_authorizer(None)
+    state._migrate()
+    assert db.execute("SELECT count(*) FROM dashboard_prs").fetchone()[0] == 0
+    state.close()
+
+
+def test_poller_retries_unexpected_errors(tmp_path):
+    state = State(tmp_path / "state.db")
+    daemon = service.Service(Mock(cfg=Config(), state=state), Queue(state.conn))
+    daemon.refresh_prs = Mock(side_effect=[ValueError("unexpected"), {"failed": 0}])
+    stopped = Mock()
+    stopped.is_set.return_value = False
+    stopped.wait.side_effect = [False, True]
+    daemon.poll_prs(stopped)
+    assert daemon.refresh_prs.call_count == 2
     state.close()
