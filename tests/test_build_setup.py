@@ -1,5 +1,6 @@
 """Build discovery against real Git checkouts and SQLite; only pi is replaced."""
 
+import json
 import os
 import shlex
 import sqlite3
@@ -96,6 +97,159 @@ def test_setup_is_saved_and_replayed_in_the_verification_shell(project):
     assert saved["fingerprint"]
     assert not (git.path / "artifact").exists()
     assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0]
+
+
+@pytest.mark.parametrize("found_fixture", [True, False])
+def test_discovery_recovers_missing_smoke_fixture_in_clean_checkout(project, found_fixture):
+    worker, git, session = project
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        if len(self.prompts) == 1 or not found_fixture:
+            return TurnResult(
+                text="STATUS: fixture_missing\nNOTES: The CLI needs a binary trace.",
+                settled=True,
+            )
+        assert "Use a checked-in fixture or generate a valid input" in text
+        assert not kwargs.get("report_only")
+        assert not (git.path / "artifact").exists()
+        return TurnResult(
+            text="STATUS: ready\nSETUP: printf 'trace' > artifact\nVERIFY: grep -qx trace artifact",
+            settled=True,
+        )
+
+    session.prompt = prompt
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert len(session.prompts) == 2
+    if not found_fixture:
+        assert result["status"] == "blocked"
+        assert "reproducible smoke-test fixture" in result["prerequisites"]
+        assert "binary trace" in result["verify_output"]
+        assert result["verify_command"] is None
+        return
+    assert result["status"] == "ok"
+    assert (
+        session.commands.count(
+            _recipe_command("printf 'trace' > artifact", "grep -qx trace artifact")
+        )
+        == 2
+    )
+    assert not (git.path / "artifact").exists()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["publish", "wrong_pin", "wrong_integrity", "unrelated_pin", "unlocked_install", "still_fails"],
+)
+def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
+    project, monkeypatch, outcome
+):
+    worker, git, session = project
+    package = "@example/lib"
+    manifest = {"dependencies": {package: "^0.5.0", "other": "^1.0.0"}}
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "": manifest,
+            f"node_modules/{package}": {"version": "0.5.0"},
+            "node_modules/other": {"version": "1.0.0"},
+        },
+    }
+    manifest_path = git.path / "package.json"
+    lock_path = git.path / "package-lock.json"
+    manifest_path.write_text(json.dumps(manifest))
+    lock_path.write_text(json.dumps(lock))
+    error = (
+        "Error [ERR_PACKAGE_PATH_NOT_EXPORTED]: Package subpath './codec' is not defined "
+        f'by "exports" in {git.path}/node_modules/{package}/package.json imported from index.js'
+    )
+    installed = "1.0.0" if outcome == "unlocked_install" else "0.5.0"
+    installed_manifest = shlex.quote(json.dumps({"name": package, "version": installed}))
+    (git.path / "smoke.sh").write_text(
+        "set -e\ngrep -qx trace artifact\n"
+        "if ! grep -q '0.5.11' package-lock.json; then\n"
+        f"  mkdir -p node_modules/{package}\n"
+        f"  echo {installed_manifest} > node_modules/{package}/package.json\n"
+        f"  echo {shlex.quote(error)} >&2; exit 1\nfi\n"
+        + ("exit 2\n" if outcome == "still_fails" else "")
+    )
+    git.commit("Add npm package and smoke test")
+    base = git.commit_sha()
+    worker.gh.pr_list.return_value = []
+    worker.gh.open_pr.return_value = {"url": "https://github.com/alice/repo/pull/42"}
+    push = Mock()
+    monkeypatch.setattr(git, "push", push)
+    fetch = Mock(
+        return_value=json.dumps(
+            {
+                "versions": {
+                    "0.5.11": {
+                        "exports": {"./codec": "./codec.js"},
+                        "dist": {"integrity": "sha512-selected"},
+                    }
+                }
+            }
+        ).encode()
+    )
+    monkeypatch.setattr("sadoc.registry._fetch", fetch)
+    session.report = (
+        "STATUS: baseline_failed\nSETUP: printf 'trace' > artifact\nVERIFY: bash smoke.sh\n"
+        "NOTES: The smoke test could not import the codec."
+    )
+    if outcome == "publish":
+        discover = session.prompt
+
+        def prompt(self, text, **kwargs):
+            if not self.prompts:
+                self.prompts.append(text)
+                return TurnResult(text="STATUS: fixture_missing\nNOTES: Find a trace", settled=True)
+            return discover(self, text, **kwargs)
+
+        session.prompt = prompt
+    run = session.bash
+
+    def bash(self, command, **kwargs):
+        if "npm install" not in command:
+            return run(self, command, **kwargs)
+        assert f"{package}@0.5.11" in command
+        assert "--ignore-scripts" in command
+        assert "--package-lock-only" in command
+        new_lock = json.loads(lock_path.read_text())
+        new_lock["packages"][""]["dependencies"][package] = "0.5.11"
+        new_lock["packages"][f"node_modules/{package}"]["version"] = (
+            "0.5.12" if outcome == "wrong_pin" else "0.5.11"
+        )
+        new_lock["packages"][f"node_modules/{package}"]["integrity"] = (
+            "sha512-unexpected" if outcome == "wrong_integrity" else "sha512-selected"
+        )
+        if outcome == "unrelated_pin":
+            new_lock["packages"]["node_modules/other"]["version"] = "1.1.0"
+        manifest_path.write_text(json.dumps(new_lock["packages"][""]))
+        lock_path.write_text(json.dumps(new_lock))
+        return {"success": True, "data": {"exitCode": 0, "output": ""}}
+
+    session.bash = bash
+    result = worker.process_repo("alice", "repo", "A", [])
+    replay = _recipe_command("printf 'trace' > artifact", "bash smoke.sh")
+    if outcome == "unlocked_install":
+        fetch.assert_not_called()
+        assert len(session.prompts) == 2
+    else:
+        assert len(session.prompts) == (2 if outcome == "publish" else 1)
+    assert json.loads(manifest_path.read_text()) == manifest
+    if outcome == "publish":
+        assert result.status == "pr_opened"
+        assert result.changes == ["package-lock.json"]
+        assert session.commands.count(replay) == 3
+        repaired = json.loads(lock_path.read_text())["packages"]
+        assert repaired[""] == manifest
+        assert repaired[f"node_modules/{package}"]["version"] == "0.5.11"
+        push.assert_called_once()
+    else:
+        assert result.status == "failed"
+        assert git.commit_sha() == base
+        push.assert_not_called()
+        worker.gh.open_pr.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", ["ready", "blocked", "replay_failed", "no_podman", "baseline"])

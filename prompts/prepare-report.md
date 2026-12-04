@@ -6,7 +6,7 @@ to "the report above"; only this new final reply will be parsed.
 Return these uppercase fields, with SETUP and VERIFY in fenced bash blocks when
 needed. Keep all fields outside those blocks:
 
-STATUS: ready | blocked | baseline_failed | tool_mismatch
+STATUS: ready | blocked | baseline_failed | tool_mismatch | fixture_missing
 SETUP: <the reproducible setup already established, or NONE>
 VERIFY: <the actual local build/test commands already established, or NONE>
 PREREQUISITES: <unmet local requirements, or NONE>

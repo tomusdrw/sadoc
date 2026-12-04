@@ -11,6 +11,8 @@ import re
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
+from functools import cmp_to_key
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import quote
@@ -114,6 +116,78 @@ def npm_latest(name: str) -> str | None:
         return None
     _cache_put("npm", name, dist)
     return dist
+
+
+_UNMATCHED_EXPORT = object()
+
+
+def _npm_export_target(target: object, conditions: set[str]) -> object:
+    if isinstance(target, dict):
+        for condition, option in target.items():
+            if condition in conditions:
+                resolved = _npm_export_target(option, conditions)
+                if resolved is not _UNMATCHED_EXPORT:
+                    return resolved
+        return _UNMATCHED_EXPORT
+    return target
+
+
+@dataclass(frozen=True)
+class NpmRelease:
+    version: str
+    integrity: str
+
+
+def npm_subpath_upgrade(
+    name: str, current: str, constraint: str, subpath: str, loader: str
+) -> NpmRelease | None:
+    """Find a stable, compatible npm release declaring this exact runtime subpath."""
+    # semver.allows alone is permissive for unknown ranges and does not check the
+    # floor of caret/tilde ranges. Only accept forms we can fully compare here.
+    if not re.fullmatch(r"[~^]\d+\.\d+\.\d+", constraint):
+        return None
+    floor = semver.parse(constraint[1:])
+    installed = semver.parse(current)
+    if floor is None or installed is None or not semver.allows(constraint, current, "npm"):
+        return None
+    try:
+        payload = json.loads(
+            _fetch(f"https://registry.npmjs.org/{quote(name, safe='@')}", max_bytes=16 * 1024**2)
+        )
+    except (ValueError, OSError, HTTPException, RegistryError):
+        return None
+    versions = payload.get("versions") if isinstance(payload, dict) else None
+    if not isinstance(versions, dict):
+        return None
+    candidates = {}
+    conditions = {"node", "node-addons", "default", loader}
+    for version, metadata in versions.items():
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not isinstance(metadata, dict):
+            continue
+        parsed = semver.parse(version)
+        if (
+            parsed is None
+            or semver.compare(parsed, installed) <= 0
+            or semver.compare(parsed, floor) < 0
+            or not semver.allows(constraint, version, "npm")
+            or metadata.get("deprecated")
+        ):
+            continue
+        exports = metadata.get("exports")
+        if not isinstance(exports, dict):
+            continue
+        target = _npm_export_target(exports.get(subpath), conditions)
+        dist = metadata.get("dist")
+        integrity = dist.get("integrity") if isinstance(dist, dict) else None
+        if (
+            isinstance(target, str)
+            and target.startswith("./")
+            and isinstance(integrity, str)
+            and integrity
+        ):
+            candidates[parsed] = integrity
+    latest = max(candidates, key=cmp_to_key(semver.compare), default=None)
+    return NpmRelease(str(latest), candidates[latest]) if latest is not None else None
 
 
 # -------------------------------------------------------------------- pypi

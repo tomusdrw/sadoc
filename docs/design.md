@@ -475,7 +475,11 @@ the project's runtime setup, then goes through clean and repeat replay before
 Sadoc can cache it. A structured `tool_mismatch` report gets one retry within
 the discovery budget to reproduce the tool version and invocation from the
 project's pin. If the mismatch remains or the tool cannot run, discovery returns
-`blocked`. Other explicitly blocked or baseline-failed reports stop discovery.
+`blocked`. A `fixture_missing` report gets one retry on the clean checkout to
+find a tracked input or generate a valid fixture in SETUP. A smoke check's input
+must be readable before launch, including when a separate import error would
+otherwise mask a missing file. Other explicitly blocked or baseline-failed
+reports stop discovery.
 `verify_output` retains all attempts,
 including the first failure if repair produces an invalid report or an agent error.
 Only successful replay and cleanup make the replacement eligible for caching.
@@ -544,12 +548,22 @@ recipe established on the default branch; it must not rediscover a weaker recipe
 from the edited branch just because its tree changed.
 
 When discovery reports `baseline_failed` with a complete local recipe, Sadoc
-replays it on the default branch before asking the model for a minimal project
-fix. Sadoc replays the same setup, build, and test commands on the clean repair
+replays it on the default branch before attempting a minimal project fix.
+Sadoc replays the same setup, build, and test commands on the clean repair
 commit. A passing repair gets a separate pull request for human review and
 blocks new dependency updates until it is resolved. Sadoc keeps the failed
 default-branch recipe out of the verified recipe cache. If reproduction or
 repair verification fails, the operator receives a failure alert.
+
+For Node's missing package subpath export error, Sadoc can repair a direct
+dependency in a root npm lockfile (version 2 or 3). The orchestrator checks that
+the failing package matches the locked version, then selects the highest newer,
+stable registry release within the existing caret or tilde range that declares
+the exact export for the failing loader. npm resolves that version in the
+sandbox. Sadoc checks its integrity against the registry, restores the manifest
+and original lockfile constraints, and checks that the other direct dependency
+resolutions stayed fixed. The same recipe must pass from the repaired lockfile
+before Sadoc can publish the repair.
 
 For an incompatible CI tool, discovery first reproduces the action's pinned
 version and invocation. It can identify a failing action with `CI_ACTION` when
