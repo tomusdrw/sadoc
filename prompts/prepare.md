@@ -15,6 +15,14 @@ variables, code generation, fixtures, and local services required. Install tools
 using language package managers within the sandbox where possible. Respect pinned
 versions in the project; do not choose dependency upgrades or modify manifests.
 
+For a CLI smoke test that consumes a file, use a checked-in fixture or generate
+a small, valid input in SETUP. Verify that the input is readable before attempting
+to launch the CLI, even if a separate import or build error would prevent it from
+opening the file. Do not use a placeholder path to test normal execution. If
+you could not supply a valid input, report fixture_missing with the check and
+missing input in NOTES. An intentional missing-file test from the project should
+still check the expected error and exit status.
+
 For checks invoked through a CI action or container, inspect the pinned action
 definition, entrypoint and image to identify the actual executable version,
 arguments and defaults. Follow wrapper scripts and referenced toolchain pins
@@ -310,7 +318,7 @@ flatten commands into a space-separated list. Use real command names copied from
 the project's scripts (punctuation is significant), correctly spaced shell tests
 such as `[ ! -x "$tool" ]`, and consistent service credentials and connection URLs.
 
-STATUS: ready | blocked | baseline_failed | tool_mismatch
+STATUS: ready | blocked | baseline_failed | tool_mismatch | fixture_missing
 SETUP: <reproducible setup shell commands, or NONE>
 VERIFY: <local build/test shell commands, or NONE>
 PREREQUISITES: <unmet local requirements, or NONE>
@@ -347,6 +355,9 @@ failure with the project's tool. In NOTES, record the command, the local tool,
 the expected version or runtime and where it is declared. This requests one
 retry on a clean checkout. Use blocked when the matching tool is unavailable
 after the retry.
+Use fixture_missing for a local smoke check whose required input could not
+be supplied. Sadoc retries discovery once on a clean checkout to locate or
+generate a valid fixture.
 
 For baseline_failed, preserve the complete SETUP and VERIFY recipe, including
 the failing command and all applicable checks that would follow it. Sadoc can

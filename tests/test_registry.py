@@ -11,6 +11,37 @@ import json
 from sadoc import registry
 
 
+def test_npm_subpath_upgrade_selects_latest_compatible_runtime_export(monkeypatch):
+    payload = {
+        "versions": {
+            "0.5.0": {"exports": {".": "./index.js"}},
+            "0.5.7": {"exports": {"./codec": "./codec.js"}},
+            "0.5.9": {"exports": {"./codec": "./codec.js"}},
+            "0.5.11": {"exports": {"./codec": {"types": "./codec.d.ts", "import": "./codec.js"}}},
+            "0.5.12": {"exports": {"./codec": {"types": "./codec.d.ts"}}},
+            "0.5.13": {"exports": {"./codec": None}},
+            "0.5.14": {"exports": {"./codec": "./codec.js"}, "deprecated": "withdrawn"},
+            "0.5.15-beta.1": {"exports": {"./codec": "./codec.js"}},
+            "0.5.16": {"exports": {"./codec": {"node": None, "import": "./codec.js"}}},
+            "0.5.17": {"exports": {"./codec": {"require": "./codec.cjs"}}},
+            "0.6.1": {"exports": {"./codec": "./codec.js"}},
+        }
+    }
+    for metadata in payload["versions"].values():
+        metadata["dist"] = {"integrity": "sha512-selected"}
+    payload["versions"]["0.5.18"] = {"exports": {"./codec": "./codec.js"}}
+    monkeypatch.setattr(registry, "_fetch", lambda *a, **k: json.dumps(payload).encode())
+    select = registry.npm_subpath_upgrade
+    esm = registry.NpmRelease("0.5.11", "sha512-selected")
+    cjs = registry.NpmRelease("0.5.17", "sha512-selected")
+    assert select("@example/lib", "0.5.0", "^0.5.0", "./codec", "import") == esm
+    assert select("@example/lib", "0.5.0", "~0.5.8", "./codec", "import") == esm
+    assert select("@example/lib", "0.5.0", "~0.5.12", "./codec", "import") is None
+    assert select("@example/lib", "0.5.0", "^0.5.0", "./codec", "require") == cjs
+    assert select("@example/lib", "0.5.0", "0.5.0", "./codec", "import") is None
+    assert select("@example/lib", "0.5.0", "^0.5.0", "./numbers", "import") is None
+
+
 def test_action_release_evidence_keeps_fixed_range_and_breaking_boundaries(monkeypatch):
     tags = ["v0.4.0", "v0.3.3", "v0.3.2", "v0.3.2+build", "v0.3.1-rc.1", "v0.3.0"]
     tags += [f"v0.2.{patch}" for patch in range(10, -1, -1)]
