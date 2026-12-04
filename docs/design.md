@@ -563,7 +563,8 @@ the exact export for the failing loader. npm resolves that version in the
 sandbox. Sadoc checks its integrity against the registry, restores the manifest
 and original lockfile constraints, and checks that the other direct dependency
 resolutions stayed fixed. The same recipe must pass from the repaired lockfile
-before Sadoc can publish the repair.
+before Sadoc can publish the repair. Sadoc checks the manifest and lockfile
+after each replay and discards generated build artifacts before publishing.
 
 For an incompatible CI tool, discovery first reproduces the action's pinned
 version and invocation. It can identify a failing action with `CI_ACTION` when

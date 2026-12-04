@@ -1717,11 +1717,19 @@ class Worker:
                 deps = manifests.parse_workflow(git._run("show", f"HEAD:{workflow}"), workflow)
                 if {dep.current for dep in deps if dep.name == action} != {target}:
                     raise PiError("the repair did not use the selected CI action release")
-            ok, output = _validate_recipe(session, setup_command, verify)
+
+            def check_npm_inputs() -> None:
+                if npm_repair.inputs_changed(git):
+                    raise PiError("the npm repair verification modified the manifest or lockfile")
+
+            ok, output = _validate_recipe(
+                session,
+                setup_command,
+                verify,
+                after_replay=check_npm_inputs if npm_upgrade else None,
+            )
             if not ok or git.commit_sha() != repaired or git.current_branch() != branch:
                 raise PiError("the original recipe failed on the repair: " + output[-1500:])
-            if npm_upgrade and npm_repair.inputs_changed(git):
-                raise PiError("the npm repair verification modified the manifest or lockfile")
             if not dry_run:
                 cleanup_ref = repaired
         finally:
@@ -3473,7 +3481,13 @@ def _execute_recipe(session: PiSession, command: str) -> tuple[bool, str]:
     return code == 0, f"exit {code}\n{output}"
 
 
-def _validate_recipe(session: PiSession, setup: str, verify: str) -> tuple[bool, str]:
+def _validate_recipe(
+    session: PiSession,
+    setup: str,
+    verify: str,
+    *,
+    after_replay: Callable[[], None] | None = None,
+) -> tuple[bool, str]:
     ok, output = _execute_recipe(session, _recipe_command(setup, verify, syntax_only=True))
     # Bash warns but exits zero for an unterminated heredoc. Such a recipe can
     # swallow verification as data and falsely pass, so require quiet syntax.
@@ -3483,10 +3497,14 @@ def _validate_recipe(session: PiSession, setup: str, verify: str) -> tuple[bool,
     ok, output = _execute_recipe(session, command)
     if not ok:
         return False, output
+    if after_replay:
+        after_replay()
     # Verification can run again after migration in the same checkout.
     ok, repeat_output = _execute_recipe(session, command)
     if not ok:
         return False, "Repeat replay failed with artifacts from the first run:\n" + repeat_output
+    if after_replay:
+        after_replay()
     return True, repeat_output
 
 

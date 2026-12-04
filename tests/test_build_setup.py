@@ -139,7 +139,16 @@ def test_discovery_recovers_missing_smoke_fixture_in_clean_checkout(project, fou
 
 @pytest.mark.parametrize(
     "outcome",
-    ["publish", "wrong_pin", "wrong_integrity", "unrelated_pin", "unlocked_install", "still_fails"],
+    [
+        "publish",
+        "wrong_pin",
+        "wrong_integrity",
+        "unrelated_pin",
+        "unlocked_install",
+        "still_fails",
+        "replay_rewrites_lock",
+        "replay_regenerates_output",
+    ],
 )
 def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
     project, monkeypatch, outcome
@@ -173,6 +182,7 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
         f"  echo {shlex.quote(error)} >&2; exit 1\nfi\n"
         + ("exit 2\n" if outcome == "still_fails" else "")
     )
+    (git.path / "generated.txt").write_text("original\n")
     git.commit("Add npm package and smoke test")
     base = git.commit_sha()
     worker.gh.pr_list.return_value = []
@@ -207,10 +217,21 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
 
         session.prompt = prompt
     run = session.bash
+    replay = _recipe_command("printf 'trace' > artifact", "bash smoke.sh")
 
     def bash(self, command, **kwargs):
         if "npm install" not in command:
-            return run(self, command, **kwargs)
+            response = run(self, command, **kwargs)
+            if command == replay and response["data"]["exitCode"] == 0:
+                if outcome == "replay_rewrites_lock":
+                    if self.commands.count(replay) == 2:
+                        lock_path.write_text(lock_path.read_text() + "\n")
+                    else:
+                        # The second replay can undo what the first one changed.
+                        lock_path.write_text(lock_path.read_text().removesuffix("\n\n") + "\n")
+                if outcome == "replay_regenerates_output":
+                    (git.path / "generated.txt").write_text("regenerated\n")
+            return response
         assert f"{package}@0.5.11" in command
         assert "--ignore-scripts" in command
         assert "--package-lock-only" in command
@@ -230,26 +251,29 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
 
     session.bash = bash
     result = worker.process_repo("alice", "repo", "A", [])
-    replay = _recipe_command("printf 'trace' > artifact", "bash smoke.sh")
     if outcome == "unlocked_install":
         fetch.assert_not_called()
         assert len(session.prompts) == 2
     else:
         assert len(session.prompts) == (2 if outcome == "publish" else 1)
     assert json.loads(manifest_path.read_text()) == manifest
-    if outcome == "publish":
+    if outcome in ("publish", "replay_regenerates_output"):
         assert result.status == "pr_opened"
         assert result.changes == ["package-lock.json"]
         assert session.commands.count(replay) == 3
         repaired = json.loads(lock_path.read_text())["packages"]
         assert repaired[""] == manifest
         assert repaired[f"node_modules/{package}"]["version"] == "0.5.11"
+        assert (git.path / "generated.txt").read_text() == "original\n"
         push.assert_called_once()
     else:
         assert result.status == "failed"
         assert git.commit_sha() == base
         push.assert_not_called()
         worker.gh.open_pr.assert_not_called()
+        if outcome == "replay_rewrites_lock":
+            assert "modified the manifest or lockfile" in result.detail
+            assert session.commands.count(replay) == 2
 
 
 @pytest.mark.parametrize("outcome", ["ready", "blocked", "replay_failed", "no_podman", "baseline"])
