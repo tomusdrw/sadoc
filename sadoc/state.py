@@ -152,6 +152,8 @@ class State:
         "prs": {
             "ci_attempts": "INTEGER DEFAULT 0",
             "conflict_attempts": "INTEGER DEFAULT 0",
+            "github_state": "TEXT",
+            "status_checked_at": "REAL",
         },
         "repo_setup": {
             "setup_command": "TEXT DEFAULT ''",
@@ -180,6 +182,21 @@ class State:
             for column, definition in columns.items():
                 if column not in existing:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # Dashboard observations must not consume a merge before monitor_pr can
+        # send the notification and check whether a release is owed.
+        self.conn.executescript("""
+            CREATE VIEW IF NOT EXISTS dashboard_prs AS
+            SELECT repo, number, tier, title, url, branch,
+                   coalesce(github_state, state) AS state, created_at, updated_at,
+                   last_checked, mergeable, review_decision, checks_state, auto_merged,
+                   ci_attempts, conflict_attempts, status_checked_at
+            FROM prs;
+            CREATE TRIGGER IF NOT EXISTS reset_pr_observation AFTER UPDATE OF state ON prs
+            BEGIN
+                UPDATE prs SET github_state=NULL, status_checked_at=NULL
+                WHERE repo=NEW.repo AND number=NEW.number;
+            END;
+        """)
         # Older doctor runs saved the PR URL but always keyed the row by zero.
         with self.tx() as conn:
             rows = conn.execute("SELECT repo, url FROM prs WHERE number=0 AND tier='D'").fetchall()
