@@ -201,3 +201,72 @@ def test_scope_refresh_commits_one_complete_snapshot(tmp_path):
     ).fetchone()
     assert tuple(archived) == (0, "archived")
     state.close()
+
+
+def test_status_refresh_updates_dashboard_and_preserves_monitor_work(tmp_path):
+    from sadoc.ui import ActivityHub, StateReader
+
+    state = State(tmp_path / "state.db")
+    state.record_pr("o/a", 7, state="open", branch="updates")
+    worker = Mock(cfg=Config(), state=state)
+    worker.gh.pr_status.return_value = "merged"
+    daemon = service.Service(worker, Queue(state.conn))
+    reader = StateReader(state.path, worker.cfg, ActivityHub())
+
+    assert daemon.refresh_prs() == {"failed": 0}
+    assert reader.pr_detail("o/a", 7)["pr"]["state"] == "merged"
+    assert reader.prs_list()["counts"]["open"] == 0
+    assert reader.overview()["open_prs"] == []
+    assert state.open_prs()[0]["number"] == 7
+    worker.monitor_pr.assert_not_called()
+    daemon.refresh_prs()
+    worker.gh.pr_status.assert_called_once_with("o", "a", 7)
+
+    worker.gh.pr_status.side_effect = RuntimeError("offline")
+    assert daemon.refresh_prs("o/a", 7) == {"failed": 1}
+    assert reader.pr_detail("o/a", 7)["pr"]["state"] == "merged"
+    state.close()
+
+
+def test_status_poller_rechecks_open_pr_after_interval(tmp_path):
+    state = State(tmp_path / "state.db")
+    state.record_pr("o/a", 7)
+    worker = Mock(cfg=Config(), state=state)
+    worker.gh.pr_status.side_effect = ["open", "closed"]
+    daemon = service.Service(worker, Queue(state.conn))
+    stopped = Mock()
+    stopped.is_set.return_value = False
+    stopped.wait.side_effect = [False, True]
+
+    daemon.poll_prs(stopped)
+
+    assert [call.args for call in stopped.wait.call_args_list] == [(900,), (900,)]
+    assert worker.gh.pr_status.call_count == 2
+    assert state.conn.execute("SELECT state FROM dashboard_prs").fetchone()[0] == "closed"
+    state.close()
+
+
+def test_failed_lookup_leaves_other_prs_fresh_and_closed_pr_can_reopen(tmp_path):
+    state = State(tmp_path / "state.db")
+    state.record_pr("o/a", 1)
+    state.record_pr("o/a", 2)
+    worker = Mock(cfg=Config(), state=state)
+    daemon = service.Service(worker, Queue(state.conn))
+    remote = {1: "open", 2: "closed"}
+
+    def status(owner, repo, number):
+        if number == 1:
+            raise RuntimeError("offline")
+        return remote[number]
+
+    worker.gh.pr_status.side_effect = status
+    assert daemon.refresh_prs() == {"failed": 1}
+    assert dict(state.conn.execute("SELECT number, state FROM dashboard_prs")) == {
+        1: "open",
+        2: "closed",
+    }
+    remote[2] = "open"
+    result = daemon.refresh_prs("o/a", 2)
+    assert result["pr"]["state"] == "open"
+    assert result["pr"]["status_checked_at"] > 0
+    state.close()

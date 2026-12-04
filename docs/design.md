@@ -613,6 +613,13 @@ windows. Monitoring visits never-checked PRs first, then those least recently
 checked, so a long repair cannot indefinitely starve the same tail of the queue.
 Each monitoring outcome is recorded in the local event log.
 
+The dashboard has its own read-only GitHub status check. Its latest observation
+lives in `prs.github_state`. Dashboard queries use the `dashboard_prs` view,
+which falls back to `prs.state` until an observation is available. The monitor
+uses `prs.state` to decide which PRs still need processing. This lets the UI
+show a merge immediately while leaving the merge notification and release check
+for the worker. Writing a lifecycle state from the worker clears the observation.
+
 Conflicting PRs are repaired before interpreting checks from their old head.
 The orchestrator merges the actual base branch into the PR without rewriting
 history, recovering shallow ancestry first when necessary. Only conflicted files

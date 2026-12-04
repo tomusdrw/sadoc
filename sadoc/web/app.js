@@ -260,6 +260,41 @@
     }
   }
 
+  async function syncPrStatus(repo, number) {
+    const query = repo ? "?" + new URLSearchParams({ repo, number }) : "";
+    const resp = await fetch("/api/prs/refresh" + query, {
+      method: "POST",
+      headers: { "X-Sadoc-Action": "refresh" },
+    });
+    if (resp.status === 401) showAuthGate();
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const { failed, pr } = await resp.json();
+    if (failed) throw new Error(`Could not check ${failed} pull request(s) on GitHub.`);
+    return pr;
+  }
+
+  async function manualRefresh() {
+    const button = $("refresh-btn");
+    if (button.disabled) return;
+    if (state.drawer?.type === "pr") {
+      return refreshDrawerStatus(state.drawer);
+    }
+    if (!["overview", "prs"].includes(state.view)) return refreshActiveView();
+    button.disabled = true;
+    button.textContent = "Checking GitHub…";
+    let error;
+    try {
+      await syncPrStatus();
+    } catch (err) {
+      error = err.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Refresh";
+    }
+    await refreshActiveView();
+    if (error) $("last-sync").textContent = error;
+  }
+
   async function refreshOverview() {
     const token = ++reqSeq.overview;
     const data = await apiGet("/api/overview");
@@ -930,6 +965,7 @@
   }
 
   function openDrawerShell(eyebrow, title, extUrl = "") {
+    state.drawer = null;
     $("drawer-eyebrow").textContent = eyebrow;
     $("drawer-title").textContent = title;
     const link = $("drawer-ext-link");
@@ -951,7 +987,8 @@
     openDrawerShell(`Pull Request · ${repo}`, `#${number}`);
     try {
       const [owner, name] = repo.split("/");
-      const data = await apiGet(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(number)}`);
+      const path = `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(number)}`;
+      const data = await apiGet(path);
       if (token !== reqSeq.drawer) return;
       state.drawer = { type: "pr", data, tab: "summary" };
       $("drawer-title").textContent = `#${data.pr.number} ${data.pr.title || ""}`;
@@ -961,10 +998,30 @@
         link.href = safe;
         link.classList.remove("hidden");
       }
-      renderPrDrawer();
+      await refreshDrawerStatus(state.drawer);
     } catch (err) {
       if (token !== reqSeq.drawer) return;
       $("drawer-body").innerHTML = `<div class="empty-state">Could not load PR details: ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function refreshDrawerStatus(drawer) {
+    if (drawer.checking) return;
+    drawer.checking = true;
+    drawer.syncNote = "Checking GitHub…";
+    renderPrDrawer();
+    const pr = drawer.data.pr;
+    try {
+      const status = await syncPrStatus(pr.repo, pr.number);
+      if (state.drawer !== drawer) return;
+      Object.assign(pr, status);
+      drawer.syncNote = pr.status_checked_at ? `Checked ${fmtClock(pr.status_checked_at)}` : "";
+      refreshActiveView();
+    } catch {
+      drawer.syncNote = "Could not refresh from GitHub. Showing saved status.";
+    } finally {
+      drawer.checking = false;
+      if (state.drawer === drawer) renderPrDrawer();
     }
   }
 
@@ -986,7 +1043,7 @@
       const updates = Array.isArray(d?.updates) ? d.updates : [];
       $("drawer-body").innerHTML = `
         <dl class="spec-list">
-          <div class="spec-row"><dt class="spec-key">Status</dt><dd class="spec-val">${tierStamp(pr.tier)} ${ciStamp(pr.checks_state)}</dd></div>
+          <div class="spec-row"><dt class="spec-key">Status</dt><dd class="spec-val">${stamp(pr.state)} ${tierStamp(pr.tier)} ${ciStamp(pr.checks_state)} ${esc(state.drawer.syncNote || "")}</dd></div>
           <div class="spec-row"><dt class="spec-key">Branch</dt><dd class="spec-val mono">${esc(pr.branch || "—")}</dd></div>
           <div class="spec-row"><dt class="spec-key">Model</dt><dd class="spec-val mono">${esc(d?.model || "not recorded")}</dd></div>
           <div class="spec-row"><dt class="spec-key">Ref / Mergeable</dt><dd class="spec-val mono">${esc(d?.ref_id || "—")} · ${esc(pr.mergeable || "?")}</dd></div>
@@ -1315,7 +1372,7 @@
       btn.addEventListener("click", () => switchView(btn.dataset.view));
     });
 
-    $("refresh-btn").addEventListener("click", () => refreshActiveView());
+    $("refresh-btn").addEventListener("click", manualRefresh);
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-backdrop").addEventListener("click", closeDrawer);
 
@@ -1546,7 +1603,7 @@
         const el = $(searchMap[state.view]);
         if (el && !el.classList.contains("hidden")) el.focus();
       } else if (ev.key === "r") {
-        refreshActiveView();
+        manualRefresh();
       } else if (ev.key >= "1" && ev.key <= "6") {
         const nextView = VIEW_ORDER[Number(ev.key) - 1];
         if (nextView) switchView(nextView);

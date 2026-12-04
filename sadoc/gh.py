@@ -295,6 +295,27 @@ class Gh:
         url = next((line.strip() for line in out.splitlines() if "http" in line), "")
         return {"url": url, "raw": out}
 
+    def pr_status(self, owner: str, repo: str, number: int) -> str:
+        state = (
+            self.run(
+                "pr",
+                "view",
+                str(number),
+                "--repo",
+                f"{owner}/{repo}",
+                "--json",
+                "state",
+                "--jq",
+                ".state",
+                timeout=12,
+            )
+            .strip()
+            .lower()
+        )
+        if state not in {"open", "merged", "closed"}:
+            raise GhError("unexpected pull request state")
+        return state
+
     def pr_view(self, owner: str, repo: str, number: int) -> dict:
         out = self.run(
             "pr",

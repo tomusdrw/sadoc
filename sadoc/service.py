@@ -5,16 +5,17 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import signal
 import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 
 from . import detect, planner, workspaces
-from .jobqueue import Queue
+from .jobqueue import MONITOR_INTERVAL, Queue
 from .ui import ActivityHub, UIServer
 
 _PRIORITY = {"A": 30, "B": 40, "C": 90}
@@ -65,6 +66,58 @@ class Service:
             db.row_factory = sqlite3.Row
             now = time.time()
             return Queue.request_run(db, job_key, now, self.budget_available(now, db))
+
+    def refresh_prs(self, repo=None, number=None, *, stopped=None):
+        """Read GitHub lifecycle states without running any monitor actions."""
+        failures = 0
+        with closing(sqlite3.connect(self.state.path, timeout=30)) as db:
+            selection = (
+                "coalesce(github_state, state)='open'" if repo is None else "repo=? AND number=?"
+            )
+            rows = db.execute(
+                f"SELECT repo, number, state FROM prs WHERE number>0 AND {selection}",
+                () if repo is None else (repo, number),
+            ).fetchall()
+            if repo is not None and not rows:
+                raise KeyError("untracked pull request")
+            for tracked_repo, pr_number, previous in rows:
+                if stopped is not None and stopped.is_set():
+                    break
+                owner, name = tracked_repo.split("/", 1)
+                started = time.time()
+                try:
+                    status = self.worker.gh.pr_status(owner, name, pr_number)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Could not refresh GitHub status for %s#%d", tracked_repo, pr_number
+                    )
+                    failures += 1
+                    continue
+                with db:
+                    db.execute(
+                        "UPDATE prs SET github_state=?, status_checked_at=? "
+                        "WHERE repo=? AND number=? AND state=? AND coalesce(status_checked_at,0)<?",
+                        (status, started, tracked_repo, pr_number, previous, started),
+                    )
+            result = {"failed": failures}
+            if repo is not None and not failures:
+                row = db.execute(
+                    "SELECT state, status_checked_at FROM dashboard_prs WHERE repo=? AND number=?",
+                    (repo, number),
+                ).fetchone()
+                if row is None:
+                    raise KeyError("untracked pull request")
+                result["pr"] = {"state": row[0], "status_checked_at": row[1]}
+            return result
+
+    def poll_prs(self, stopped):
+        while not stopped.is_set():
+            try:
+                self.refresh_prs(stopped=stopped)
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("Could not read tracked pull requests")
+            if stopped.wait(MONITOR_INTERVAL):
+                break
 
     def reserve_submission(self):
         # Charge before the remote call. A lost GitHub response still consumes a slot.
@@ -296,7 +349,12 @@ def serve(worker, *, config_path: Path | None = None):
 
         if hub is not None:
             ui_server = UIServer(
-                worker.cfg, state.path, hub, request_run=request_run, config_path=config_path
+                worker.cfg,
+                state.path,
+                hub,
+                request_run=request_run,
+                refresh_prs=daemon.refresh_prs,
+                config_path=config_path,
             )
             try:
                 url = ui_server.start()
@@ -338,6 +396,8 @@ def serve(worker, *, config_path: Path | None = None):
             wake.set()
 
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        poller = Thread(target=daemon.poll_prs, args=(stopped,), name="pr-status", daemon=True)
+        poller.start()
         try:
             while True:
                 wake.clear()
@@ -353,6 +413,8 @@ def serve(worker, *, config_path: Path | None = None):
                     worker.log(f"service refresh failed: {exc}", level="error")
                 wake.wait(30)
         finally:
+            stopped.set()
+            poller.join()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             worker.log = original_log

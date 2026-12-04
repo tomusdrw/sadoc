@@ -540,7 +540,7 @@ class StateReader:
                 "SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) AS merged_n, "
                 "SUM(CASE WHEN auto_merged=1 THEN 1 ELSE 0 END) AS auto_merged_n, "
                 "SUM(CASE WHEN state='closed' THEN 1 ELSE 0 END) AS closed_n "
-                "FROM prs",
+                "FROM dashboard_prs",
             )
             pr_ci_row = self._fetchone(
                 conn,
@@ -548,7 +548,7 @@ class StateReader:
                 "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('success','pass','green') THEN 1 ELSE 0 END) AS green, "
                 "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('failure','fail','error','red') THEN 1 ELSE 0 END) AS red, "
                 "SUM(CASE WHEN lower(coalesce(checks_state,'')) IN ('pending','running','queued','') THEN 1 ELSE 0 END) AS pending "
-                "FROM prs WHERE state='open'",
+                "FROM dashboard_prs WHERE state='open'",
             )
             att_row = self._fetchone(
                 conn,
@@ -605,7 +605,7 @@ class StateReader:
                 for r in self._fetchall(
                     conn,
                     "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
-                    "FROM prs p WHERE p.state='open' "
+                    "FROM dashboard_prs p WHERE p.state='open' "
                     "ORDER BY coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC LIMIT 10",
                 )
             ]
@@ -795,14 +795,18 @@ class StateReader:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
 
         with self._connect() as conn:
-            state_rows = self._fetchall(conn, "SELECT state, COUNT(*) AS n FROM prs GROUP BY state")
-            count_row = self._fetchone(conn, f"SELECT COUNT(*) AS n FROM prs p{where}", params)
+            state_rows = self._fetchall(
+                conn, "SELECT state, COUNT(*) AS n FROM dashboard_prs GROUP BY state"
+            )
+            count_row = self._fetchone(
+                conn, f"SELECT COUNT(*) AS n FROM dashboard_prs p{where}", params
+            )
             rows = self._fetchall(
                 conn,
                 "SELECT p.*, "
                 "EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details, "
                 "(SELECT COUNT(*) FROM pr_comments c WHERE c.repo=p.repo AND c.pr_number=p.number) AS comments_count "
-                f"FROM prs p{where} "
+                f"FROM dashboard_prs p{where} "
                 "ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
                 "coalesce(p.updated_at, p.created_at) DESC, p.repo ASC, p.number ASC "
                 "LIMIT ?",
@@ -824,7 +828,9 @@ class StateReader:
 
     def pr_detail(self, repo: str, number: int) -> dict[str, Any] | None:
         with self._connect() as conn:
-            pr = self._fetchone(conn, "SELECT * FROM prs WHERE repo=? AND number=?", (repo, number))
+            pr = self._fetchone(
+                conn, "SELECT * FROM dashboard_prs WHERE repo=? AND number=?", (repo, number)
+            )
             if pr is None:
                 return None
             details_row = self._fetchone(
@@ -909,7 +915,7 @@ class StateReader:
                 "  FROM deps WHERE bump_kind IS NOT NULL GROUP BY repo"
                 ") d ON d.repo = (r.owner || '/' || r.name) "
                 "LEFT JOIN ("
-                "  SELECT repo, COUNT(*) AS open_prs FROM prs WHERE state='open' GROUP BY repo"
+                "  SELECT repo, COUNT(*) AS open_prs FROM dashboard_prs WHERE state='open' GROUP BY repo"
                 ") p ON p.repo = (r.owner || '/' || r.name) "
                 "LEFT JOIN repo_setup s ON s.repo = (r.owner || '/' || r.name)"
                 f"{where} "
@@ -991,7 +997,7 @@ class StateReader:
                 for r in self._fetchall(
                     conn,
                     "SELECT p.*, EXISTS(SELECT 1 FROM pr_details d WHERE d.repo=p.repo AND d.number=p.number) AS has_details "
-                    "FROM prs p WHERE p.repo=? ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
+                    "FROM dashboard_prs p WHERE p.repo=? ORDER BY CASE p.state WHEN 'open' THEN 0 ELSE 1 END, "
                     "coalesce(p.updated_at, p.created_at) DESC, p.number ASC LIMIT 30",
                     (full,),
                 )
@@ -1114,6 +1120,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         reader: StateReader,
         hub: ActivityHub,
         *,
+        refresh_prs: Callable[[str | None, int | None], dict[str, Any]] | None = None,
         request_run: Callable[[str | None], str | None] | None = None,
         config_editor: ConfigEditor | None = None,
         auth_token: str | None = None,
@@ -1125,6 +1132,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
             self.address_family = socket.AF_INET6
         self.reader = reader
         self.hub = hub
+        self.refresh_prs = refresh_prs
         self.request_run = request_run
         self.config_editor = config_editor
         self.auth_token = auth_token or ""
@@ -1583,9 +1591,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
             return
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         config_action = {"/api/config/save": "save", "/api/config/chat": "chat"}.get(path)
-        if path not in ("/api/auth", "/api/run") and config_action is None:
+        if path not in ("/api/auth", "/api/run", "/api/prs/refresh") and config_action is None:
             self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
             return
@@ -1608,13 +1617,49 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if path == "/api/run" or config_action is not None:
+        if path in ("/api/run", "/api/prs/refresh") or config_action is not None:
             self.close_connection = True
             if not self._authorized():
                 self.server.record_auth_failure(client_ip)
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return
             self.server.clear_auth_failures(client_ip)
+            if path == "/api/prs/refresh":
+                if self.headers.get("X-Sadoc-Action") != "refresh":
+                    self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
+                    return
+                if self.server.refresh_prs is None:
+                    self._send_json(
+                        {"error": "refresh unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                    )
+                    return
+                try:
+                    repo, number = None, None
+                    if parsed.query:
+                        query = parse_qs(parsed.query, strict_parsing=True)
+                        repo = query["repo"][0]
+                        number = int(query["number"][0])
+                        if not 0 < number < 2**63:
+                            raise ValueError
+                except (KeyError, ValueError):
+                    self._send_json(
+                        {"error": "invalid pull request"}, status=HTTPStatus.BAD_REQUEST
+                    )
+                    return
+                try:
+                    result = self.server.refresh_prs(repo, number)
+                except KeyError:
+                    self._send_json(
+                        {"error": "pull request not found"}, status=HTTPStatus.NOT_FOUND
+                    )
+                    return
+                except sqlite3.Error:
+                    self._send_json(
+                        {"error": "database unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                    )
+                    return
+                self._send_json(result)
+                return
             if config_action is not None:
                 self._handle_config(config_action)
                 return
@@ -1697,6 +1742,7 @@ class UIServer:
         db_path: Path,
         hub: ActivityHub,
         *,
+        refresh_prs: Callable[[str | None, int | None], dict[str, Any]] | None = None,
         request_run: Callable[[str | None], str | None] | None = None,
         config_path: Path | None = None,
         auth_token: str | None = None,
@@ -1708,6 +1754,7 @@ class UIServer:
         self.db_path = Path(db_path)
         self.hub = hub
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
+        self.refresh_prs = refresh_prs
         self.request_run = request_run
         self.config_editor = ConfigEditor(config_path, cfg) if config_path is not None else None
         self.auth_token = token.strip()
@@ -1742,6 +1789,7 @@ class UIServer:
             self.reader,
             self.hub,
             request_run=self.request_run,
+            refresh_prs=self.refresh_prs,
             config_editor=self.config_editor,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
