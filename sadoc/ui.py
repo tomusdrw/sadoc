@@ -10,6 +10,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import queue
@@ -1656,6 +1657,12 @@ class _Handler(BaseHTTPRequestHandler):
                 except sqlite3.Error:
                     self._send_json(
                         {"error": "database unavailable"}, status=HTTPStatus.SERVICE_UNAVAILABLE
+                    )
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Pull request refresh failed")
+                    self._send_json(
+                        {"error": "refresh failed"}, status=HTTPStatus.INTERNAL_SERVER_ERROR
                     )
                     return
                 self._send_json(result)

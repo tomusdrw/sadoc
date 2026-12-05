@@ -244,11 +244,11 @@
     $("auth-token-input").value = "";
   }
 
-  async function apiGet(path, timeoutMs = 15000) {
+  async function apiJson(path, options = {}, timeoutMs = 15000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
     try {
-      const resp = await fetch(path, { cache: "no-store", signal: controller.signal });
+      const resp = await fetch(path, { cache: "no-store", ...options, signal: controller.signal });
       if (resp.status === 401) {
         showAuthGate();
         throw new Error("Authentication required");
@@ -262,15 +262,14 @@
 
   async function syncPrStatus(repo, number) {
     const query = repo ? "?" + new URLSearchParams({ repo, number }) : "";
-    const resp = await fetch("/api/prs/refresh" + query, {
+    const { failed, skipped, more, busy, pr } = await apiJson("/api/prs/refresh" + query, {
       method: "POST",
       headers: { "X-Sadoc-Action": "refresh" },
-    });
-    if (resp.status === 401) showAuthGate();
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const { failed, pr } = await resp.json();
-    if (failed) throw new Error(`Could not check ${failed} pull request(s) on GitHub.`);
-    return pr;
+    }, repo ? 15000 : 65000);
+    if (busy) throw new Error("A pull request refresh is already running.");
+    const remaining = skipped || more ? "Additional pull requests will be checked on the next refresh." : "";
+    if (failed) throw new Error([`Could not check ${failed} pull request(s) on GitHub.`, remaining].filter(Boolean).join(" "));
+    return repo ? pr : remaining;
   }
 
   async function manualRefresh() {
@@ -282,22 +281,22 @@
     if (!["overview", "prs"].includes(state.view)) return refreshActiveView();
     button.disabled = true;
     button.textContent = "Checking GitHub…";
-    let error;
+    let notice;
     try {
-      await syncPrStatus();
+      notice = await syncPrStatus();
     } catch (err) {
-      error = err.message;
+      notice = err.message;
     } finally {
       button.disabled = false;
       button.textContent = "Refresh";
     }
     await refreshActiveView();
-    if (error) $("last-sync").textContent = error;
+    if (notice) $("last-sync").textContent = notice;
   }
 
   async function refreshOverview() {
     const token = ++reqSeq.overview;
-    const data = await apiGet("/api/overview");
+    const data = await apiJson("/api/overview");
     if (token !== reqSeq.overview) return;
     state.overview = data;
     state.lastSyncAt = Date.now() / 1000;
@@ -330,7 +329,7 @@
       q: f.queueSearch,
       limit: "250",
     });
-    const data = await apiGet(`/api/queue?${params}`);
+    const data = await apiJson(`/api/queue?${params}`);
     if (token !== reqSeq.queue) return;
     state.queue = data;
     renderQueue(data);
@@ -344,7 +343,7 @@
       q: f.prSearch,
       limit: "150",
     });
-    const data = await apiGet(`/api/prs?${params}`);
+    const data = await apiJson(`/api/prs?${params}`);
     if (token !== reqSeq.prs) return;
     state.prs = data;
     renderPrs(data);
@@ -357,7 +356,7 @@
       scope: f.repoScope,
       q: f.repoSearch,
     });
-    const data = await apiGet(`/api/repos?${params}`);
+    const data = await apiJson(`/api/repos?${params}`);
     if (token !== reqSeq.repos) return;
     state.repos = data;
     renderRepos(data);
@@ -376,7 +375,7 @@
         repo: state.filters.activitySearch,
         limit: "200",
       });
-      const data = await apiGet(`/api/events?${params}`);
+      const data = await apiJson(`/api/events?${params}`);
       if (token !== reqSeq.events) return;
       state.events = data;
       renderEvents(state.events);
@@ -387,13 +386,13 @@
         repo: state.filters.activitySearch,
         limit: "120",
       });
-      const data = await apiGet(`/api/attempts?${params}`);
+      const data = await apiJson(`/api/attempts?${params}`);
       if (token !== reqSeq.attempts) return;
       state.attempts = data;
       renderAttempts(state.attempts);
     } else if (tab === "notifications") {
       const token = ++reqSeq.notifications;
-      const data = await apiGet("/api/notifications?limit=120");
+      const data = await apiJson("/api/notifications?limit=120");
       if (token !== reqSeq.notifications) return;
       state.notifications = data;
       renderNotifications(state.notifications);
@@ -988,7 +987,7 @@
     try {
       const [owner, name] = repo.split("/");
       const path = `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${encodeURIComponent(number)}`;
-      const data = await apiGet(path);
+      const data = await apiJson(path);
       if (token !== reqSeq.drawer) return;
       state.drawer = { type: "pr", data, tab: "summary" };
       $("drawer-title").textContent = `#${data.pr.number} ${data.pr.title || ""}`;
@@ -1106,7 +1105,7 @@
     openDrawerShell("Repository", repo, `https://github.com/${repo}`);
     try {
       const [owner, name] = repo.split("/");
-      const data = await apiGet(`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
+      const data = await apiJson(`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`);
       if (token !== reqSeq.drawer) return;
       state.drawer = { type: "repo", data, tab: "deps" };
       renderRepoDrawer();
