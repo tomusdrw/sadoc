@@ -262,16 +262,14 @@
 
   async function syncPrStatus(repo, number) {
     const query = repo ? "?" + new URLSearchParams({ repo, number }) : "";
-    const { failed, skipped, busy, pr } = await apiJson("/api/prs/refresh" + query, {
+    const { failed, skipped, more, busy, pr } = await apiJson("/api/prs/refresh" + query, {
       method: "POST",
       headers: { "X-Sadoc-Action": "refresh" },
     }, repo ? 15000 : 65000);
     if (busy) throw new Error("A pull request refresh is already running.");
-    if (failed) {
-      const remaining = skipped ? ` Skipped ${skipped} after repeated failures.` : "";
-      throw new Error(`Could not check ${failed} pull request(s) on GitHub.${remaining}`);
-    }
-    return pr;
+    const remaining = skipped || more ? "Additional pull requests will be checked on the next refresh." : "";
+    if (failed) throw new Error([`Could not check ${failed} pull request(s) on GitHub.`, remaining].filter(Boolean).join(" "));
+    return repo ? pr : remaining;
   }
 
   async function manualRefresh() {
@@ -283,17 +281,17 @@
     if (!["overview", "prs"].includes(state.view)) return refreshActiveView();
     button.disabled = true;
     button.textContent = "Checking GitHub…";
-    let error;
+    let notice;
     try {
-      await syncPrStatus();
+      notice = await syncPrStatus();
     } catch (err) {
-      error = err.message;
+      notice = err.message;
     } finally {
       button.disabled = false;
       button.textContent = "Refresh";
     }
     await refreshActiveView();
-    if (error) $("last-sync").textContent = error;
+    if (notice) $("last-sync").textContent = notice;
   }
 
   async function refreshOverview() {

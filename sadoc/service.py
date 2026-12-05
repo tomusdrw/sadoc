@@ -18,6 +18,9 @@ from . import detect, planner, workspaces
 from .jobqueue import MONITOR_INTERVAL, Queue
 from .ui import ActivityHub, UIServer
 
+_PR_SWEEP_PAGE = 500
+# Leave room inside the dashboard's 65s deadline for a final 12s gh lookup and DB write.
+_PR_SWEEP_START_WINDOW = 45
 _PRIORITY = {"A": 30, "B": 40, "C": 90}
 
 
@@ -80,17 +83,30 @@ class Service:
         finally:
             self._pr_sweep_lock.release()
 
+    def _pr_sweep_page(self, db):
+        owner_repo, number = self._pr_sweep_after
+        return db.execute(
+            "SELECT repo, number, state FROM prs WHERE number>0 "
+            "AND coalesce(github_state, state)='open' "
+            "AND repo>=? AND (repo>? OR number>?) "
+            "ORDER BY repo, number LIMIT ?",
+            (owner_repo, owner_repo, number, _PR_SWEEP_PAGE + 1),
+        ).fetchall()
+
     def _refresh_prs(self, repo, number, stopped):
         failures = consecutive_failures = skipped = 0
-        with closing(sqlite3.connect(self.state.path, timeout=30)) as db:
+        deadline = time.monotonic() + _PR_SWEEP_START_WINDOW
+        more = False
+        with closing(sqlite3.connect(self.state.path, timeout=3)) as db:
             if repo is None:
-                # Resume after the last cutoff so inaccessible PRs cannot starve the rest.
-                rows = db.execute(
-                    "SELECT repo, number, state FROM prs WHERE number>0 "
-                    "AND coalesce(github_state, state)='open' "
-                    "ORDER BY (repo, number) <= (?, ?), repo, number",
-                    self._pr_sweep_after,
-                ).fetchall()
+                rows = self._pr_sweep_page(db)
+                if not rows and self._pr_sweep_after != ("", 0):
+                    # Rows after the cursor may have closed since the previous sweep.
+                    self._pr_sweep_after = ("", 0)
+                    rows = self._pr_sweep_page(db)
+                more = len(rows) > _PR_SWEEP_PAGE
+                if more:
+                    rows.pop()
             else:
                 rows = db.execute(
                     "SELECT repo, number, state FROM prs WHERE repo=? AND number=? AND number>0",
@@ -101,6 +117,11 @@ class Service:
             for index, (tracked_repo, pr_number, previous) in enumerate(rows):
                 if stopped is not None and stopped.is_set():
                     break
+                if repo is None:
+                    if time.monotonic() >= deadline:
+                        skipped = len(rows) - index
+                        break
+                    self._pr_sweep_after = (tracked_repo, pr_number)
                 started = time.time()
                 try:
                     owner, name = tracked_repo.split("/", 1)
@@ -112,7 +133,6 @@ class Service:
                     failures += 1
                     consecutive_failures += 1
                     if repo is None and consecutive_failures == 5:
-                        self._pr_sweep_after = (tracked_repo, pr_number)
                         skipped = len(rows) - index - 1
                         break
                     continue
@@ -124,6 +144,10 @@ class Service:
                         (status, started, tracked_repo, pr_number, previous, started),
                     )
             result = {"failed": failures}
+            if more:
+                result["more"] = True
+            elif repo is None and not skipped:
+                self._pr_sweep_after = ("", 0)
             if skipped:
                 result["skipped"] = skipped
             if repo is not None and not failures:

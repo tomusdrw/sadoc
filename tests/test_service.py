@@ -330,3 +330,53 @@ def test_poller_retries_unexpected_errors(tmp_path):
     daemon.poll_prs(stopped)
     assert daemon.refresh_prs.call_count == 2
     state.close()
+
+
+def test_sweep_pages_forward_through_failures_then_wraps(tmp_path, monkeypatch):
+    state = State(tmp_path / "state.db")
+    for number in range(1, 15):
+        state.record_pr("o/a", number)
+    worker = Mock(cfg=Config(), state=state)
+    daemon = service.Service(worker, Queue(state.conn))
+    monkeypatch.setattr(service, "_PR_SWEEP_PAGE", 6)
+
+    def lookup(owner, name, number):
+        if number <= 10:
+            raise RuntimeError("unavailable")
+        return "open"
+
+    worker.gh.pr_status.side_effect = lookup
+    for expected in [range(1, 6), range(6, 11), range(11, 15), range(1, 6)]:
+        worker.gh.pr_status.reset_mock()
+        daemon.refresh_prs()
+        assert [c.args[2] for c in worker.gh.pr_status.call_args_list] == list(expected)
+
+    worker.gh.pr_status.side_effect = None
+    worker.gh.pr_status.return_value = "open"
+    assert daemon.refresh_prs()["more"]
+    assert worker.gh.pr_status.call_args_list[-1].args[2] == 11
+    worker.gh.pr_status.reset_mock()
+    assert daemon.refresh_prs() == {"failed": 0}
+    assert [c.args[2] for c in worker.gh.pr_status.call_args_list] == [12, 13, 14]
+    state.close()
+
+
+def test_sweep_resumes_unchecked_rows_after_deadline(tmp_path, monkeypatch):
+    state = State(tmp_path / "state.db")
+    for number in range(1, 4):
+        state.record_pr("o/a", number)
+    worker = Mock(cfg=Config(), state=state)
+    daemon = service.Service(worker, Queue(state.conn))
+    now = 100
+    monkeypatch.setattr(service.time, "monotonic", lambda: now)
+
+    def slow_lookup(*args):
+        nonlocal now
+        now += 60
+        return "open"
+
+    worker.gh.pr_status.side_effect = slow_lookup
+    assert daemon.refresh_prs() == {"failed": 0, "skipped": 2}
+    assert daemon.refresh_prs() == {"failed": 0, "skipped": 1}
+    assert [c.args[2] for c in worker.gh.pr_status.call_args_list] == [1, 2]
+    state.close()

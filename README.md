@@ -122,7 +122,9 @@ as work ages. CI and review checks return to the queue as separate jobs.
 The service also checks GitHub for the lifecycle state of tracked open pull
 requests at startup and every 15 minutes, including outside the work window.
 Use **Refresh** (or **r**) in **Ledger** or **Pull Requests** to check them
-immediately. Opening a pull request's details checks that PR, including
+immediately. Each bulk refresh checks up to 500 PRs and stops starting new
+lookups after 45 seconds. If work remains, the next manual or scheduled
+refresh continues from the last PR checked. Opening a pull request's details checks that PR, including
 previously closed PRs. CI and review actions keep their normal schedule.
 
 In **Repositories**, **Scan now** checks dependencies and queues detected update
