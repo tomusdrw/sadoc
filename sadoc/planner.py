@@ -24,6 +24,20 @@ def _boundary(day: date, clock: time, zone: ZoneInfo, *, closing: bool) -> float
         local += timedelta(minutes=1)
 
 
+def custom_cycle(cfg: Config, now: float, *, nightly: bool = False) -> str:
+    """Key custom work by the opening date of its scheduler's local work window."""
+    zone = cfg.service.timezone
+    today = datetime.fromtimestamp(now, zone).date()
+    start, end = cfg.service.start, cfg.service.end
+    if nightly:
+        if cfg.window_start == cfg.window_end:
+            return today.isoformat()
+        start, end = time.fromisoformat(cfg.window_start), time.fromisoformat(cfg.window_end)
+    if start and end and end < start and now < _boundary(today, end, zone, closing=True):
+        today -= timedelta(days=1)
+    return today.isoformat()
+
+
 def remaining_window(cfg: Config, now: float) -> float:
     """Seconds until closing, zero while closed and infinity for continuous service."""
     service = cfg.service

@@ -203,6 +203,9 @@ class Service:
         owner, name = repo.split("/")
         branch = self.worker.gh.default_branch(owner, name)
         updates = self.worker.detect_repo(owner, name, branch)
+        if not self.catalog.enabled(repo, "scan"):
+            known = {(r["manifest"], r["name"]) for r in self.state.outdated_deps(repo)}
+            updates = [u for u in updates if (u.manifest, u.name) in known]
         if len(updates) < self.cfg.min_outdated_count:
             return updates, []
         groups = [
@@ -262,7 +265,7 @@ class Service:
         if kind == "custom":
             from .custom_runs import execute
 
-            cycle = self._day(time.time())
+            cycle = planner.custom_cycle(self.cfg, time.time())
             run = next((r for r in self.catalog.list(repo) if r["id"] == payload["id"]), None)
             if not run or not run["enabled"] or (run["result"] or {}).get("cycle") == cycle:
                 self.queue.discard(job)
@@ -384,7 +387,7 @@ class Service:
 
     def _sync_if_needed(self, now):
         version = self.state.conn.execute("PRAGMA data_version").fetchone()[0]
-        cycle = self._day(now)
+        cycle = planner.custom_cycle(self.cfg, now)
         if cycle != self._cycle:
             self._previews.clear()
         if self.sync_prs or version != self._data_version or cycle != self._cycle:

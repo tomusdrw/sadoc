@@ -456,3 +456,77 @@ def test_saved_settings_clear_pending_work_while_the_service_window_is_closed(
         assert not daemon.tick()
         assert daemon.queue.status(service.time.time()) == []
         assert daemon.request_run("scan:o/r") is None
+
+
+def test_overnight_custom_run_uses_the_opening_date_and_keeps_calendar_pr_budget(
+    tmp_path, monkeypatch
+):
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        cfg = Config(max_prs_per_night=1)
+        cfg.service = replace(
+            cfg.service, start=time(22), end=time(2), timezone=ZoneInfo("Europe/Warsaw")
+        )
+        worker = Mock(cfg=cfg, state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        daemon.entries = {"o/app": {"repo": "o/app"}}
+        daemon.refresh_at = float("inf")
+        catalog = RunCatalog(state.conn)
+        catalog.set_override("o/app", "scan", {"enabled": False})
+        catalog.set_override("o/app", "installation-guide", {"enabled": True})
+        calls = []
+
+        def execute(_worker, entry, run, cycle, *, before_publish):
+            calls.append(cycle)
+            assert catalog.claim(entry["repo"], run["id"], cycle)
+            catalog.finish(entry["repo"], run["id"], cycle, {"status": "report"})
+            return {"status": "report"}
+
+        monkeypatch.setattr("sadoc.custom_runs.execute", execute)
+
+        def at(instant):
+            now = service.datetime.fromisoformat(instant).timestamp()
+            monkeypatch.setattr(service.time, "time", lambda: now)
+            return now
+
+        previous = at("2026-10-24T23:59:00+02:00")
+        assert daemon.tick()
+        daemon.reserve_submission()
+        assert not daemon.budget_available(previous)
+        after_midnight = at("2026-10-25T00:01:00+02:00")
+        assert daemon.budget_available(after_midnight)
+        assert not daemon.tick()
+        at("2026-10-25T22:00:00+01:00")
+        assert daemon.tick()
+        assert calls == ["2026-10-24", "2026-10-25"]
+
+
+def test_disabled_scan_recheck_ignores_new_dependency_in_same_queued_manifest(tmp_path):
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        existing, new = (
+            Update("o/a", "package.json", "npm", name, "", "", "1", "2", "major", None)
+            for name in ("known", "fresh")
+        )
+        worker.detect_repo.return_value = [existing, new]
+        worker.build_groups.side_effect = group_updates
+        worker.overlapping_pr.return_value = None
+        queue = Queue(state.conn)
+        queue.sync(["o/a"], [], 0)
+        queue.scanned(
+            queue.claim(0, None, True),
+            service._pending_groups(group_updates([existing])),
+            900,
+            1,
+            "active",
+        )
+        state.record_dep("o/a", existing.as_dict())
+        RunCatalog(state.conn).set_override("o/a", "scan", {"enabled": False})
+        service.Service(worker, queue).execute(queue.claim(2, None, True))
+        assert [u.name for u in worker.process_repo.call_args.args[3]] == ["known"]

@@ -507,3 +507,39 @@ def test_custom_pr_shares_budget_with_submitted_dependency_pr(run_command, monke
     rc, _, results = run({"a": ["one"]}, settings=f"[run]\nworkers={workers}", max_prs=1)
     assert rc == 0
     assert [r["detail"] for r in results] == ["lost create response"]
+
+
+def test_nightly_custom_cycle_uses_opening_date_across_dst_fold(run_command, monkeypatch):
+    from datetime import datetime
+
+    from sadoc.run_catalog import RunCatalog
+
+    run, _, db, _ = run_command
+    with closing(State(db)) as state:
+        RunCatalog(state.conn).set_override("o/a", "installation-guide", {"enabled": True})
+    instant = "2026-10-24T23:59:00+02:00"
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(instant).astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    calls = []
+
+    def execute(worker, entry, run, cycle, *, before_publish):
+        catalog = RunCatalog(worker.state.conn)
+        assert catalog.claim(entry["repo"], run["id"], cycle)
+        catalog.finish(entry["repo"], run["id"], cycle, {"status": "report"})
+        calls.append(cycle)
+        return {"status": "report"}
+
+    monkeypatch.setattr("sadoc.custom_runs.execute", execute)
+    settings = '[schedule]\nwindow="22:00-02:30"\n[service]\ntimezone="Europe/Warsaw"'
+    assert run({"a": []}, settings=settings)[0] == 0
+    # The first 02:45 precedes the second 02:30 closing boundary.
+    instant = "2026-10-25T02:45:00+02:00"
+    assert run({"a": []}, settings=settings)[2] == []
+    instant = "2026-10-25T22:00:00+01:00"
+    assert run({"a": []}, settings=settings)[0] == 0
+    assert calls == ["2026-10-24", "2026-10-25"]

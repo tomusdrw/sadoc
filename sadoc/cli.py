@@ -34,7 +34,7 @@ if __package__ in (None, ""):  # running as a script
 
 from sadoc import alerts as alerts_mod  # noqa: E402
 from sadoc import config as config_mod  # noqa: E402
-from sadoc import detect, ecosystems, pipeline, release_check, workspaces  # noqa: E402
+from sadoc import detect, ecosystems, pipeline, planner, release_check, workspaces  # noqa: E402
 from sadoc.config import ModelSpec  # noqa: E402
 from sadoc.gh import Gh, GhError  # noqa: E402
 from sadoc.github_app import GitHubApp, GitHubAppError, protect_key_descriptor  # noqa: E402
@@ -385,7 +385,7 @@ def _run_pool(coordinator, candidates, budget, deadline):
 
 
 def cmd_run(args, cfg, gh, state) -> int:
-    cycle = datetime.now(cfg.service.timezone).date().isoformat()
+    cycle = planner.custom_cycle(cfg, datetime.now(cfg.service.timezone).timestamp(), nightly=True)
     deadline = getattr(args, "deadline", None)
     try:
         deadline_label = time.strftime("%H:%M", time.localtime(deadline)) if deadline else "none"
