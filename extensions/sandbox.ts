@@ -514,6 +514,8 @@ export function buildSandbox(command: string, cwd: string, timeoutSeconds: numbe
 		// Mount order matters: --tmpfs /tmp replaces /tmp entirely, so the
 		// workspace bind has to come *after* it or it is shadowed away.
 		"--tmpfs /tmp",
+		// Custom tasks only need the checkout and tool cache from the operator's home.
+		...(process.env.SADOC_RESTRICT_CHECKOUT === "1" ? [`--tmpfs ${q(realHome)}`, "--tmpfs /run/user"] : []),
 		`--dir ${q(scratch)}`,
 		`--dir ${q(cache)}`,
 		`--bind ${q(cache)} ${q(cache)}`,

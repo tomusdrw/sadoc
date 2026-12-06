@@ -471,7 +471,8 @@ with **Check installation instructions**. Describe the task to the drafting
 assistant to have the configured base model fill in the prompt using pi.
 Review the text before saving. Choose the expected output and add a verification
 step when the result should be checked. In pull request mode a requested check
-must pass before Sadoc publishes changes.
+must pass before Sadoc publishes changes. Custom PRs support inspectable text files up to
+2 MB per changed file. Dependency version changes use the built-in update run.
 
 Enable the template for the intended repositories. Each repository can inherit
 the shared settings or override the prompt, output mode, verification or sandbox

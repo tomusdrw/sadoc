@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
+from collections import Counter
 
 from . import detect, ecosystems, lockfiles, sanitize, toolchains
 from .piworker import SECRET_PATTERNS, PiModel
@@ -32,7 +34,14 @@ def _session(worker, run, git):
         extra_secrets=cfg.notify_secret_names(),
         scrub_env=True,
         http_idle_timeout_s=cfg.timeouts.prompt_inactivity,
-        extra_args=["--no-mcp"],
+        restrict_checkout=True,
+        extra_args=[
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--tools",
+            "read,write,edit,bash",
+        ],
     )
 
 
@@ -57,37 +66,65 @@ def _open_pr(gh, entry, prefix):
         page += 1
 
 
-def _pins(git, ref, path):
-    content = git._run("show", ref + ":" + path, check=False)
+def _blob_text(git, oid):
+    if not oid.strip("0"):
+        return ""  # An addition or deletion has no blob on this side.
+    if int(git._run("cat-file", "-s", oid)) > 2_000_000:
+        raise ValueError("A changed file exceeds the 2 MB publication inspection limit.")
+    # Preserve the exact bytes (including CR/LF) until after strict decoding.
+    blob = subprocess.run(
+        git._command("cat-file", "blob", oid), capture_output=True, check=True, timeout=60
+    ).stdout
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("A changed file could not be inspected as text.") from None
+    if "\0" in text:
+        raise ValueError("A binary file could not be inspected for publication.")
+    return text
+
+
+def _pins(path, content):
     return sorted(
         (p.tool, p.version, p.role, p.image, p.variant)
         for p in toolchains.inventory({path: content})
     )
 
 
-def _check_candidate(git, secret_names):
-    # Include added, deleted and both sides of renamed files. NUL separation
-    # preserves legal Git paths containing whitespace, newlines or quotes.
-    paths = git._run("diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")
-    for path in filter(None, paths):
+def _check_candidate(git, tree, secret_names):
+    # Inspect the exact objects in the candidate tree. Repository diff drivers,
+    # textconv filters and binary attributes cannot change the bytes inspected.
+    raw = git._run("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD", tree)
+    records = iter(raw.rstrip("\0").split("\0"))
+    for metadata, path in zip(records, records, strict=True):
+        old_mode, new_mode, old_id, new_id, _ = metadata.removeprefix(":").split()
         if (
             detect.is_manifest(path)
             or lockfiles.is_lockfile(path)
             or toolchains.is_lockfile(path)
             or ecosystems.detect([path])
+            or "160000" in (old_mode, new_mode)
         ):
             raise ValueError(
                 f"Dependency inputs require a deterministically selected update: {path}"
             )
-        if toolchains.is_build_input(path) and _pins(git, "HEAD", path) != _pins(git, "", path):
-            raise ValueError(
-                f"Toolchain versions require a deterministically selected update: {path}"
-            )
-    diff = git.diff(staged=True)
-    if sanitize.contains_credentials(diff, secret_names):
-        raise ValueError("An edited file contains credentials.")
-    if sanitize.scan_diff(diff):
-        raise ValueError("An edited file contains private tooling details")
+        content = _blob_text(git, new_id)
+        if sanitize.contains_credentials(path, secret_names) or sanitize.contains_credentials(
+            content, secret_names
+        ):
+            raise ValueError("An edited file contains credentials.")
+        has_markers = sanitize.contains_leak(content)
+        build_input = toolchains.is_build_input(path)
+        if build_input or has_markers:
+            original = _blob_text(git, old_id)
+            if build_input and _pins(path, original) != _pins(path, content):
+                raise ValueError(
+                    f"Toolchain versions require a deterministically selected update: {path}"
+                )
+            if has_markers:
+                added_lines = Counter(content.splitlines()) - Counter(original.splitlines())
+                if any(sanitize.contains_leak(line) for line in added_lines):
+                    raise ValueError("An edited file contains private tooling details")
 
 
 def _public(text, fallback):
@@ -141,7 +178,7 @@ def _verify(worker, run, git, command, result, secret_names):
         if (
             not isinstance(quote, str)
             or not quote.strip()
-            or quote not in transcript
+            or (quote not in command and quote not in output.partition("\n")[2])
             or verdict.get("status") != "passed"
         ):
             raise ValueError("The verification output does not establish a pass.")
@@ -157,8 +194,8 @@ def _perform_task(worker, run, git, publish, secret_names):
     message = (
         f"{directive} Leave version selection and dependency updates to the dependency pipeline. "
         "Never commit, push or open a pull request. Return only a JSON object with fields "
-        '"report" (private findings), "summary" (brief public change description), and "verify" (a shell command that actually '
-        "performs ALL verification requested in the task or verification settings, or null "
+        '"report" (private findings), "summary" (brief public change description), and "verify" '
+        "(a shell command that actually performs ALL verification requested in the task or verification settings, or null "
         "if none was requested). Use the repository's documented steps. Include any setup and "
         "make the command exit nonzero if any check fails. It will run in a clean checkout. "
         "If verification was requested but cannot be performed, return an empty command.\n\n"
@@ -195,10 +232,13 @@ def _run(worker, entry, run, reserve, result, secret_names):
         candidate = None
         if publish:
             git.stage_all()
-            if git._run("diff", "--cached", "--raw", "-z"):
-                _check_candidate(git, secret_names)
+            tree = git._run("write-tree").strip()
+            if tree != git.commit_sha("HEAD^{tree}"):
+                _check_candidate(git, tree, secret_names)
                 git.commit(title)
                 candidate = git.commit_sha()
+                if git.commit_sha(candidate + "^{tree}") != tree:
+                    raise ValueError("The committed files changed after publication inspection.")
         _verify(worker, run, git, response["verify"], result, secret_names)
         if candidate is None or worker.cfg.dry_run:
             return result
