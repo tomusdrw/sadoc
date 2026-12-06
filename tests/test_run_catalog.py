@@ -50,3 +50,16 @@ def test_claim_and_result(catalog):
 def test_bad_override(catalog, fields):
     with pytest.raises(ValueError):
         catalog.set_override("o/r", "installation-guide", fields)
+
+
+def test_schedulers_share_claim_and_partial_settings(tmp_path):
+    path = tmp_path / "state.db"
+    with sqlite3.connect(path) as a, sqlite3.connect(path) as b:
+        first, second = RunCatalog(a), RunCatalog(b)
+        key = first.save_template(None, {"name": "Readme", "prompt": "Check commands"})
+        first.set_override("Owner/Repo", key, {"enabled": True})
+        second.set_override("owner/repo", key, {"allow_network": False})
+        assert first.claim("Owner/Repo", key, "2026-01-01")
+        assert not second.claim("owner/repo", key, "2026-01-01")
+        settings = get(second, "Owner/Repo", key)
+        assert settings["enabled"] and settings["allow_network"] is False
