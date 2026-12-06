@@ -370,3 +370,140 @@ def test_strict_run_ignores_monitor_endpoints(run_command, monkeypatch):
     )
     assert rc == 0
     probe.assert_called_once_with("http://127.0.0.1:8080")
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_nightly_update_rechecks_only_known_candidates_when_scan_disabled(
+    run_command, monkeypatch, workers
+):
+    from sadoc.run_catalog import RunCatalog
+
+    run, gh, db, _ = run_command
+    with closing(State(db)) as state:
+        catalog = RunCatalog(state.conn)
+        for repo in ["o/known", "o/new"]:
+            catalog.set_override(repo, "scan", {"enabled": False})
+        catalog.set_override("o/off", "update", {"enabled": False})
+        state.record_dep(
+            "o/known",
+            {
+                "manifest": "one/package.json",
+                "name": "one",
+                "ecosystem": "npm",
+                "bump_kind": "minor",
+            },
+        )
+
+    def process(worker, owner, repo, tier, updates, **kwargs):
+        return JobResult(f"{owner}/{repo}", tier, "skipped", detail=updates[0].name)
+
+    monkeypatch.setattr(Worker, "process_repo", process)
+    rc, _, results = run(
+        {"new": ["one"], "known": ["one", "two"], "off": ["one"]},
+        settings=f"[run]\nworkers={workers}",
+    )
+    assert rc == 0
+    assert [(r["repo"], r["detail"]) for r in results] == [("o/known", "one")]
+    assert [call.args for call in gh.default_branch.call_args_list] == [("o", "known")]
+
+
+def test_nightly_custom_report_runs_even_with_no_pr_budget(run_command, monkeypatch):
+    from sadoc.run_catalog import RunCatalog
+
+    run, _, db, _ = run_command
+    with closing(State(db)) as state:
+        catalog = RunCatalog(state.conn)
+        catalog.set_override("o/a", "installation-guide", {"enabled": True})
+        catalog.set_override("o/b", "installation-guide", {"enabled": True, "mode": "pr"})
+
+    def execute(worker, entry, run, cycle, *, before_publish):
+        assert entry["repo"] == "o/a"
+        catalog = RunCatalog(worker.state.conn)
+        assert catalog.claim("o/a", run["id"], cycle)
+        catalog.finish("o/a", run["id"], cycle, {"status": "report"})
+        return {"status": "report", "detail": "checked the instructions"}
+
+    monkeypatch.setattr("sadoc.custom_runs.execute", execute)
+    rc, _, results = run({"a": [], "b": []}, max_prs=0)
+    assert rc == 0
+    assert [(r["repo"], r["detail"]) for r in results] == [("o/a", "checked the instructions")]
+    assert run({"a": [], "b": []}, max_prs=0)[2] == []
+
+
+def test_custom_only_nightly_checks_base_model_without_dependency_pool_slots(
+    run_command, monkeypatch
+):
+    from sadoc.run_catalog import RunCatalog
+
+    run, _, db, _ = run_command
+    with closing(State(db)) as state:
+        catalog = RunCatalog(state.conn)
+        catalog.set_override("o/a", "update", {"enabled": False})
+        catalog.set_override("o/a", "installation-guide", {"enabled": True})
+    slots = Mock(return_value=1)
+    monkeypatch.setattr(cli, "_model_slots", slots)
+    endpoints = []
+    monkeypatch.setattr(cli, "_model_reachable", lambda url: endpoints.append(url) or True)
+    monkeypatch.setattr("sadoc.custom_runs.execute", lambda *a, **kw: {"status": "report"})
+    rc, _, results = run(
+        {"a": []},
+        settings='[run]\nworkers=2\nrequire_slots=true\n[models.migrate]\nbase_url="http://other/v1"',
+    )
+    assert rc == 0
+    assert [r["status"] for r in results] == ["report"]
+    assert endpoints == ["http://127.0.0.1:8080/v1"]
+    slots.assert_not_called()
+
+
+def test_nightly_scan_and_monitor_use_independent_repository_settings(tmp_path, monkeypatch):
+    from sadoc.config import Config
+    from sadoc.run_catalog import RunCatalog
+
+    gh = Mock()
+    gh.repo_tree.return_value = []
+    args = cli.argparse.Namespace(json=False)
+    entries = [{"owner": "o", "name": name, "repo": f"o/{name}"} for name in ("a", "b")]
+    monkeypatch.setattr(cli.detect, "resolve_scope", lambda *_: entries)
+    monkeypatch.setattr(Worker, "detect_repo", lambda *args: [])
+    monkeypatch.setattr(Worker, "monitor_pr", lambda self, row: f"checked {row['number']}")
+    with closing(State(tmp_path / "state.db")) as state:
+        catalog = RunCatalog(state.conn)
+        catalog.set_override("o/a", "scan", {"enabled": False})
+        catalog.set_override("o/b", "monitor", {"enabled": False})
+        for entry in entries:
+            state.upsert_repo("o", entry["name"], in_scope=True)
+            state.record_pr(entry["repo"], 1)
+        assert cli.cmd_scan(args, Config(), gh, state) == 0
+        assert cli.cmd_monitor(args, Config(), gh, state) == 0
+        scanned = state.conn.execute("SELECT name FROM repos WHERE last_scan_at IS NOT NULL")
+        assert [r[0] for r in scanned] == ["b"]
+        assert [
+            r[0]
+            for r in state.conn.execute(
+                "SELECT repo FROM events WHERE message='monitor #1: checked 1'"
+            )
+        ] == ["o/a"]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_custom_pr_shares_budget_with_submitted_dependency_pr(run_command, monkeypatch, workers):
+    from sadoc.run_catalog import RunCatalog
+
+    run, _, db, _ = run_command
+    with closing(State(db)) as state:
+        RunCatalog(state.conn).set_override(
+            "o/a", "installation-guide", {"enabled": True, "mode": "pr"}
+        )
+
+    def process(worker, owner, repo, tier, updates, *, group, before_publish):
+        if before_publish:
+            before_publish()
+        if worker._job_progress:
+            worker._job_progress.pr_submitted = True
+        return JobResult(f"{owner}/{repo}", tier, "failed", detail="lost create response")
+
+    monkeypatch.setattr(Worker, "process_repo", process)
+    monkeypatch.setattr("sadoc.custom_runs.execute", lambda *a, **kw: pytest.fail("budget spent"))
+    rc, _, results = run({"a": ["one"]}, settings=f"[run]\nworkers={workers}", max_prs=1)
+    assert rc == 0
+    assert [r["detail"] for r in results] == ["lost create response"]

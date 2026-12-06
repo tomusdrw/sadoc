@@ -70,6 +70,10 @@ FROM estimated
 """
 
 
+# Dependency updates and PR-mode custom jobs share the publication budget.
+_BUDGET = "(:updates OR (kind != 'update' AND (kind != 'custom' OR json_extract(payload,'$.mode') = 'report')))"
+
+
 class Queue:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -82,10 +86,20 @@ class Queue:
         now: float,
         *,
         priorities: Mapping[str, int] | None = None,
+        disabled: frozenset | set = frozenset(),
+        custom: Mapping[tuple[str, str], str] | None = None,
     ) -> None:
         """Reconcile an authoritative scope/PR snapshot without resetting existing deadlines."""
         repos = set(repos)
-        monitors = {f"monitor:{repo}:{number}": (repo, number) for repo, number in prs}
+        monitors = {
+            f"monitor:{repo}:{number}": (repo, number)
+            for repo, number in prs
+            if (repo, "monitor") not in disabled
+        }
+        custom_jobs = {
+            f"custom:{repo}:{key}": (repo, json.dumps({"id": key, "mode": mode}))
+            for (repo, key), mode in (custom or {}).items()
+        }
         with self.conn as db:
             db.execute("DELETE FROM service_priorities")
             if priorities:
@@ -95,7 +109,7 @@ class Queue:
             db.executemany(
                 """INSERT OR IGNORE INTO service_jobs(key,kind,repo,priority,due,reason)
                    VALUES (?,'scan',?,20,?,'new repository')""",
-                ((f"scan:{repo}", repo, now) for repo in repos),
+                ((f"scan:{repo}", repo, now) for repo in repos if (repo, "scan") not in disabled),
             )
             db.executemany(
                 """INSERT OR IGNORE INTO service_jobs(key,kind,repo,payload,priority,due,reason)
@@ -105,10 +119,23 @@ class Queue:
                     for key, (repo, n) in monitors.items()
                 ),
             )
-            existing = db.execute("SELECT key, kind, repo FROM service_jobs").fetchall()
+            db.executemany(
+                """INSERT INTO service_jobs(key,kind,repo,payload,priority,due,reason)
+                   VALUES (?,'custom',?,?,25,?,'nightly custom run')
+                   ON CONFLICT(key) DO UPDATE SET payload=excluded.payload""",
+                ((key, repo, payload, now) for key, (repo, payload) in custom_jobs.items()),
+            )
+            existing = db.execute(
+                "SELECT key, kind, repo FROM service_jobs WHERE claimed IS NULL"
+            ).fetchall()
             stale = []
             for key, kind, repo in existing:
-                keep = key in monitors if kind == "monitor" else repo in repos
+                if kind == "custom":
+                    keep = key in custom_jobs
+                elif kind == "monitor":
+                    keep = key in monitors
+                else:
+                    keep = repo in repos and (repo, kind) not in disabled
                 if not keep:
                     stale.append((key,))
             db.executemany("DELETE FROM service_jobs WHERE key=?", stale)
@@ -128,15 +155,14 @@ class Queue:
             if job_key is None:
                 row = db.execute(
                     _RANKED
-                    + """WHERE claimed IS NULL AND (:updates OR kind != 'update')
+                    + f"""WHERE claimed IS NULL AND {_BUDGET}
                     ORDER BY max(due, :now), score DESC, served, estimate, due, key LIMIT 1""",
                     {"now": now, "updates": allow_updates},
                 ).fetchone()
             else:
                 row = db.execute(
-                    """SELECT key FROM service_jobs WHERE key=? AND claimed IS NULL
-                    AND (? OR kind != 'update')""",
-                    (job_key, allow_updates),
+                    f"SELECT key FROM service_jobs WHERE key=:key AND claimed IS NULL AND {_BUDGET}",
+                    {"key": job_key, "updates": allow_updates},
                 ).fetchone()
             if row is None:
                 return None
@@ -150,9 +176,8 @@ class Queue:
     def manual_pending(self, allow_updates):
         return (
             self.conn.execute(
-                """SELECT 1 FROM service_manual JOIN service_jobs USING (key)
-               WHERE ? OR kind != 'update' LIMIT 1""",
-                (allow_updates,),
+                f"SELECT 1 FROM service_manual JOIN service_jobs USING (key) WHERE {_BUDGET} LIMIT 1",
+                {"updates": allow_updates},
             ).fetchone()
             is not None
         )
@@ -174,7 +199,7 @@ class Queue:
                 return None
             candidates = db.execute(
                 _RANKED
-                + """WHERE (manual_key IS NOT NULL OR (:open AND due <= :now)) AND (:updates OR kind != 'update')
+                + f"""WHERE (manual_key IS NOT NULL OR (:open AND due <= :now)) AND {_BUDGET}
                      ORDER BY (manual_key IS NOT NULL) DESC, score DESC, served, estimate, due, key""",
                 {"now": now, "updates": allow_updates, "open": remaining is None or remaining > 0},
             )
@@ -279,6 +304,11 @@ class Queue:
                 )
             else:
                 db.execute("DELETE FROM service_jobs WHERE key=?", (job["key"],))
+
+    def discard(self, job):
+        """A claim that is no longer enabled must leave the queue."""
+        with self.conn as db:
+            db.execute("DELETE FROM service_jobs WHERE key=?", (job["key"],))
 
     def blocked(self, job: sqlite3.Row, now: float) -> None:
         """An open pull request still owns this group's files; check again next cycle."""

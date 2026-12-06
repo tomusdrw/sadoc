@@ -17,6 +17,7 @@ from threading import Event, Lock, Thread
 from . import detect, planner, workspaces
 from .jobqueue import MONITOR_INTERVAL, Queue
 from .pipeline import Worker
+from .run_catalog import RunCatalog
 from .state import State
 from .ui import ActivityHub, UIServer
 
@@ -45,6 +46,10 @@ class Service:
         self.worker = worker
         self.cfg = worker.cfg
         self.state = worker.state
+        self.catalog = RunCatalog(self.state.conn)
+        self._data_version = None
+        self._cycle = None
+        self._previews = set()
         self.queue = queue
         self.hub = hub
         self.entries = {}
@@ -237,6 +242,8 @@ class Service:
             last_update_status=last_update[1] if last_update else None,
             now=time.time(),
         )
+        if not self.catalog.enabled(repo, "update"):
+            groups = []
         self.queue.scanned(
             job, _pending_groups(groups), time.time() + interval, time.monotonic() - started, reason
         )
@@ -244,11 +251,39 @@ class Service:
     def execute(self, job):
         started = time.monotonic()
         repo = job["repo"]
-        if job["kind"] == "scan":
+        kind = job["kind"]
+        if kind != "custom" and not self.catalog.enabled(repo, kind):
+            self.queue.discard(job)
+            return
+        if kind == "scan":
             self._scan(job, started)
             return
         payload = json.loads(job["payload"])
-        if job["kind"] == "monitor":
+        if kind == "custom":
+            from .custom_runs import execute
+
+            cycle = self._day(time.time())
+            run = next((r for r in self.catalog.list(repo) if r["id"] == payload["id"]), None)
+            if not run or not run["enabled"] or (run["result"] or {}).get("cycle") == cycle:
+                self.queue.discard(job)
+                return
+            if (
+                run["mode"] == "pr"
+                and not self.cfg.dry_run
+                and not self.budget_available(time.time())
+            ):
+                # Mode can change after reconciliation. Rebuild the budget filter.
+                self.queue.discard(job)
+                self.sync_prs = True
+                return
+            result = execute(
+                self.worker, self.entries[repo], run, cycle, before_publish=self.reserve_submission
+            )
+            if self.cfg.dry_run:
+                self._previews.add((repo, run["id"]))
+            if result["status"] == "failed":
+                raise RuntimeError(result.get("detail", "custom run failed"))
+        elif kind == "monitor":
             row = self.state.conn.execute(
                 "SELECT * FROM prs WHERE repo=? AND number=? AND state='open'",
                 (repo, payload["number"]),
@@ -263,7 +298,10 @@ class Service:
             owner, name = repo.split("/")
             group = next((g for g in groups if _group_payload(g) == payload), None)
             if group is None:
-                self.queue.regroup(job, _pending_groups(groups), time.time())
+                if self.catalog.enabled(repo, "scan"):
+                    self.queue.regroup(job, _pending_groups(groups), time.time())
+                else:
+                    self.queue.discard(job)
                 return
             if self.worker.overlapping_pr(owner, name, group):
                 self.queue.blocked(job, time.time())
@@ -318,6 +356,43 @@ class Service:
         self.sync_prs = True
         return True
 
+    def _sync_queue(self, now, cycle):
+        disabled = set()
+        custom = {}
+        for repo in self.entries:
+            for run in self.catalog.list(repo):
+                identity = (repo, run["id"])
+                if run["builtin"]:
+                    if not run["enabled"]:
+                        disabled.add(identity)
+                elif (
+                    run["enabled"]
+                    and (run["result"] or {}).get("cycle") != cycle
+                    and identity not in self._previews
+                ):
+                    custom[identity] = "report" if self.cfg.dry_run else run["mode"]
+        prs = [(p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries]
+        priorities = {
+            repo: self.cfg.repos.get(repo, {}).get(
+                "priority", self.cfg.repos.get(repo.split("/")[1], {}).get("priority", 0)
+            )
+            for repo in self.entries
+        }
+        self.queue.sync(
+            self.entries, prs, now, priorities=priorities, disabled=disabled, custom=custom
+        )
+
+    def _sync_if_needed(self, now):
+        version = self.state.conn.execute("PRAGMA data_version").fetchone()[0]
+        cycle = self._day(now)
+        if cycle != self._cycle:
+            self._previews.clear()
+        if self.sync_prs or version != self._data_version or cycle != self._cycle:
+            self._sync_queue(now, cycle)
+            self._data_version = version
+            self._cycle = cycle
+            self.sync_prs = False
+
     def tick(self):
         now = time.time()
         if self._remind_if_due(now):
@@ -325,6 +400,8 @@ class Service:
         if not planner.remaining_window(self.cfg, now) and not self.queue.manual_pending(
             self.budget_available(now)
         ):
+            if self.entries:
+                self._sync_if_needed(now)
             if self.hub is not None:
                 self.hub.set_phase("sleeping")
             return False
@@ -337,18 +414,7 @@ class Service:
             self.sync_prs = True
             if self.hub is not None:
                 self.hub.record_refresh(now, self.refresh_at)
-        if self.sync_prs:
-            prs = [
-                (p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries
-            ]
-            priorities = {
-                repo: self.cfg.repos.get(repo, {}).get(
-                    "priority", self.cfg.repos.get(repo.split("/")[1], {}).get("priority", 0)
-                )
-                for repo in self.entries
-            }
-            self.queue.sync(self.entries, prs, now, priorities=priorities)
-            self.sync_prs = False
+        self._sync_if_needed(now)
         now = time.time()
         remaining = planner.remaining_window(self.cfg, now)
         job = self.queue.claim(

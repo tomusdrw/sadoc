@@ -235,3 +235,24 @@ def test_run_next_uses_earliest_future_job_once(queue):
     job = queue.claim(100, 0, True)
     queue.scanned(job, [], 900, 2, "routine")
     assert queue.claim(103, 0, True) is None
+
+
+def test_sync_prunes_disabled_queued_and_manual_work_without_cancelling_active_jobs(queue):
+    queue.sync(["o/a"], [("o/a", 7)], 0)
+    active = queue.claim(0, None, True)
+    assert active["kind"] == "monitor"
+    assert Queue.request_run(queue.conn, "scan:o/a", 1, True)
+    queue.sync(["o/a"], [], 2, disabled={("o/a", "scan")})
+    assert [(row["key"], row["claimed"]) for row in queue.status(2)] == [(active["key"], 0)]
+    assert not queue.manual_pending(True)
+
+
+def test_custom_report_can_run_after_pr_budget_exhaustion(queue):
+    jobs = {("o/r", "guide"): "pr", ("o/r", "audit"): "report"}
+    queue.sync(["o/r"], [], 0, disabled={("o/r", "scan")}, custom=jobs)
+    assert Queue.request_run(queue.conn, "custom:o/r:guide", 0, False) is None
+    report = queue.claim(0, None, False)
+    assert json.loads(report["payload"])["id"] == "audit"
+    queue.done(report, 1, 1)
+    assert queue.claim(2, None, False) is None
+    assert json.loads(queue.claim(2, None, True)["payload"])["id"] == "guide"
