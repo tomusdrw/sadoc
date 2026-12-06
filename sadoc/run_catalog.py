@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS custom_executions (
     repo TEXT COLLATE NOCASE NOT NULL, id TEXT NOT NULL, cycle TEXT NOT NULL,
     started REAL NOT NULL, result TEXT NOT NULL, PRIMARY KEY (repo, id, cycle)
 );
+CREATE INDEX IF NOT EXISTS idx_custom_executions_cycle ON custom_executions(repo,cycle,id);
 """
 
 
@@ -149,6 +150,18 @@ class RunCatalog:
             )
         }
         return [{**run, "result": latest.get(run["id"])} for run in self._runs(repo=repo)]
+
+    def for_cycle(self, repo, cycle, *, key=None):
+        """Yield effective settings, omitting custom runs already claimed in this cycle."""
+        sql = "SELECT id FROM custom_executions WHERE repo=? AND cycle=?"
+        args = (repo, cycle)
+        if key is not None:
+            sql += " AND id=?"
+            args += (key,)
+        claimed = {row[0] for row in self.conn.execute(sql, args)}
+        for run in self._runs(repo=repo, key=key):
+            if run["id"] not in claimed:
+                yield run
 
     def enabled(self, repo, key):
         return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)

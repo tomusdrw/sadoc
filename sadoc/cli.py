@@ -419,16 +419,23 @@ def cmd_run(args, cfg, gh, state) -> int:
             try:
                 results, submitted = _run_pool(worker, candidates, budget, deadline)
             except (OSError, workspaces.WorkspaceError) as exc:
-                _log(f"parallel run could not use its work directories: {exc}", level="error")
+                _log(f"parallel run failed; PR submission count unknown: {exc}", level="error")
+                # Cleanup can fail after publication, leaving the remaining budget unknown.
+                submitted = budget
                 ready = False
-            opened = sum(result.status == "pr_opened" or bool(result.pr_url) for result in results)
+                opened = None
+            else:
+                opened = sum(
+                    result.status == "pr_opened" or bool(result.pr_url) for result in results
+                )
         elif ready:
             results, submitted, opened = _run_sequential(worker, candidates, budget, deadline)
 
     custom_results, custom_ready = _run_custom(
         worker, scoped, catalog, cycle, budget - submitted, deadline
     )
-    opened += sum(result["status"] == "pr_opened" for result in custom_results)
+    if opened is not None:
+        opened += sum(result["status"] == "pr_opened" for result in custom_results)
     _report_run(args, opened, [r.__dict__ for r in results] + custom_results)
     return 0 if ready and custom_ready else 1
 
@@ -547,15 +554,15 @@ def _run_custom(worker, scoped, catalog, cycle, budget, deadline):
 
     for entry in scoped:
         repo = entry["repo"]
-        for candidate in catalog.list(repo):
+        for candidate in catalog.for_cycle(repo, cycle):
             if candidate["builtin"] or not candidate["enabled"]:
                 continue
             if deadline and time.time() >= deadline:
                 return results, True
             # Earlier work can outlive a settings edit. Load the effective
             # prompt, activation and mode together at the point of dispatch.
-            run = next(r for r in catalog.list(repo) if r["id"] == candidate["id"])
-            if not run["enabled"] or (run["result"] or {}).get("cycle") == cycle:
+            run = next(catalog.for_cycle(repo, cycle, key=candidate["id"]), None)
+            if not run or not run["enabled"]:
                 continue
             if run["mode"] == "pr" and not worker.cfg.dry_run and budget <= 0:
                 continue
@@ -570,7 +577,8 @@ def _run_custom(worker, scoped, catalog, cycle, budget, deadline):
 
 
 def _report_run(args, opened, results):
-    _log(f"opened {opened} PR(s)")
+    if opened is not None:
+        _log(f"opened {opened} PR(s)")
     if args.json:
         print(json.dumps(results, indent=2, default=str))
     return 0

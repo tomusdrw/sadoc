@@ -552,3 +552,20 @@ def test_instance_scope_dispatches_for_new_repositories_and_removes_exceptions(t
             key, fields, enabled=True, scope={"mode": "selected", "repos": ["org/archive"]}
         )
         assert queued() == {"org/archive"}
+
+
+def test_reconciliation_checks_requested_cycle_even_with_a_newer_result(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        daemon = service.Service(Mock(cfg=Config(), state=state), Queue(state.conn))
+        repo, key = "org/app", "installation-guide"
+        daemon.entries = {repo: {}}
+        daemon.catalog.set_override(repo, key, {"enabled": True})
+        for cycle in ("2026-03-10", "2026-03-11"):
+            assert daemon.catalog.claim(repo, key, cycle)
+            daemon.catalog.finish(repo, key, cycle, {"status": "report"})
+
+        # A window change can move the effective cycle back one day.
+        daemon._sync_queue(10, "2026-03-10")
+        assert all(job["kind"] != "custom" for job in daemon.queue.status(10))
+        daemon._sync_queue(10, "2026-03-12")
+        assert any(job["kind"] == "custom" for job in daemon.queue.status(10))

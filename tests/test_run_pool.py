@@ -543,3 +543,31 @@ def test_nightly_custom_cycle_uses_opening_date_across_dst_fold(run_command, mon
     instant = "2026-10-25T22:00:00+01:00"
     assert run({"a": []}, settings=settings)[0] == 0
     assert calls == ["2026-10-24", "2026-10-25"]
+
+
+def test_pool_teardown_failure_withholds_custom_publication(run_command, monkeypatch):
+    from sadoc.run_catalog import RunCatalog
+
+    run, _, db, _ = run_command
+    with closing(State(db)) as state:
+        RunCatalog(state.conn).set_override(
+            "o/a", "installation-guide", {"enabled": True, "mode": "pr"}
+        )
+
+    def publish(worker, owner, repo, tier, updates, **kwargs):
+        worker._job_progress.pr_submitted = True
+        return JobResult(f"{owner}/{repo}", tier, "pr_opened")
+
+    monkeypatch.setattr(Worker, "process_repo", publish)
+    pool = cli._run_pool
+
+    def fail_after_jobs(*args):
+        pool(*args)
+        raise OSError("pool cleanup failed")
+
+    monkeypatch.setattr(cli, "_run_pool", fail_after_jobs)
+    monkeypatch.setattr("sadoc.custom_runs.execute", lambda *a, **kw: pytest.fail("unknown budget"))
+    rc, logs, _ = run({"a": ["one"]}, settings="[run]\nworkers=2", max_prs=1)
+    assert rc == 1
+    assert "PR submission count unknown" in logs
+    assert "opened 0 PR(s)" not in logs

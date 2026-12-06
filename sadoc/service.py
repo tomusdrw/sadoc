@@ -270,8 +270,8 @@ class Service:
             from .custom_runs import execute
 
             cycle = planner.custom_cycle(self.cfg, time.time())
-            run = next((r for r in self.catalog.list(repo) if r["id"] == payload["id"]), None)
-            if not run or not run["enabled"] or (run["result"] or {}).get("cycle") == cycle:
+            run = next(self.catalog.for_cycle(repo, cycle, key=payload["id"]), None)
+            if not run or not run["enabled"]:
                 self.queue.discard(job)
                 return
             if (
@@ -367,16 +367,12 @@ class Service:
         disabled = set()
         custom = {}
         for repo in self.entries:
-            for run in self.catalog.list(repo):
+            for run in self.catalog.for_cycle(repo, cycle):
                 identity = (repo, run["id"])
                 if run["builtin"]:
                     if not run["enabled"]:
                         disabled.add(identity)
-                elif (
-                    run["enabled"]
-                    and (run["result"] or {}).get("cycle") != cycle
-                    and identity not in self._previews
-                ):
+                elif run["enabled"] and identity not in self._previews:
                     custom[identity] = "report" if self.cfg.dry_run else run["mode"]
         prs = [(p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries]
         priorities = {

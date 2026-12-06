@@ -470,7 +470,9 @@ instance. Each run has an enabled switch and one repository selection rule:
 
 Disabling a run pauses it across the instance and preserves its selection.
 Dependency scanning, dependency updates and PR monitoring initially cover
-all in-scope repositories. Previously saved repository selections are preserved.
+all in-scope repositories. For example, choose **All in-scope repositories** and
+check `example/archive` under **Exclude repositories** to cover future projects
+while skipping that repository.
 
 To add a custom run, enter its name and prompt, or edit the installation
 instructions example. The drafting assistant uses pi and the configured base
