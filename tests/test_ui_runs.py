@@ -30,7 +30,9 @@ def call(url, path, body=None, *, auth=True, header=True):
 def ui(tmp_path):
     db = tmp_path / "state.db"
     state = State(db)
-    state.record_scope([("a", n, "main", 0, 0, "", 1, "") for n in ("one", "two")])
+    state.record_scope(
+        [("a", n, "main", 0, 0, "", int(n != "archived"), "") for n in ("one", "two", "archived")]
+    )
     state.close()
     cfg = Config(service=Service(ui_port=0), models={"base": ModelSpec(model="drafting-base")})
     server = UIServer(cfg, db, ActivityHub(), auth_token="test-runs")
@@ -54,7 +56,7 @@ def test_save_run_with_instance_scope(ui):
     assert catalog["repos"] == ["a/one", "a/two"]
     definition = next(run for run in catalog["runs"] if run["id"] == key)
     assert definition["scope"] == body["scope"]
-    for repo, enabled in (("one", True), ("two", False)):
+    for repo, enabled in (("one", True), ("two", False), ("archived", False)):
         status, data = call(ui, "?repo=a/" + repo)
         assert status == 200
         assert next(run for run in data["runs"] if run["id"] == key)["enabled"] is enabled

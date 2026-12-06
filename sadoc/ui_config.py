@@ -389,12 +389,17 @@ class RunEditor:
             if action != "template":
                 if not isinstance(repo, str) or repo.count("/") != 1:
                     raise EditorError(HTTPStatus.BAD_REQUEST, "A repository is required.")
-                if not conn.execute(
-                    "SELECT 1 FROM repos WHERE owner=? AND name=?", repo.split("/")
-                ).fetchone():
+                repository = conn.execute(
+                    "SELECT in_scope FROM repos WHERE owner=? AND name=?", repo.split("/")
+                ).fetchone()
+                if repository is None:
                     raise EditorError(HTTPStatus.NOT_FOUND, "Repository not found.")
                 if action == "list":
-                    return {"runs": catalog.list(repo), "policy": policy}
+                    runs = catalog.list(repo)
+                    if not repository[0]:
+                        for run in runs:
+                            run["enabled"] = False
+                    return {"runs": runs, "policy": policy}
             try:
                 fields = body.get("fields")
                 if isinstance(fields, dict) and any(
