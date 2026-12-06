@@ -459,6 +459,25 @@ default. This option requires pi with `chatTemplateKwargs` support.
 If only some of your model endpoints support this field, set it in the task
 tables for those endpoints and leave it unset in `[model]`.
 
+### Repository runs
+
+Open a repository in the dashboard to see its runs. Dependency scanning,
+updates and PR monitoring start enabled. Switch them independently for each
+repository. A custom run starts disabled and defaults to reporting its result
+in the dashboard.
+
+To add a custom run, give its shared template a name and a prompt, or start
+with **Check installation instructions**. Describe the task to the drafting
+assistant to have the configured base model fill in the prompt using pi.
+Review the text before saving. Choose the expected output and add a verification
+step when the result should be checked. In pull request mode a requested check
+must pass before Sadoc publishes changes.
+
+Enable the template for the intended repositories. Each repository can inherit
+the shared settings or override the prompt, output mode, verification or sandbox
+settings. Network and container access remain subject to the operator's sandbox
+policy. Sadoc stores these settings and run results in its SQLite state database.
+
 ### Parallel nightly updates
 
 Keep `workers = 1` while rolling out `reasoning_effort` and `[timeouts]`. Measure
