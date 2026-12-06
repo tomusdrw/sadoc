@@ -1759,7 +1759,8 @@ class Worker:
             result.detail = "dry run - would open a baseline build repair PR"
             return result
 
-        reason = advisories.malware_reason(self.gh, targets)
+        publish_check = advisories.PublicationCheck(self.gh, targets)
+        reason = publish_check.check()
         if reason:
             result.status, result.detail = "skipped", reason
             return result
@@ -1782,7 +1783,7 @@ class Worker:
             git.create_branch(replacement)
             git.push(replacement)
             branch = replacement
-        reason = advisories.malware_reason(self.gh, targets)
+        reason = publish_check.check()
         if reason:
             result.status, result.detail = "skipped", reason
             return result
@@ -2288,7 +2289,8 @@ class Worker:
                             return result
                     if not is_toolchain or git.changed_files():
                         git.commit(message)
-                    reason = advisories.malware_reason(self.gh, targets)
+                    publish_check = advisories.PublicationCheck(self.gh, targets)
+                    reason = publish_check.check()
                     if reason:
                         result.status, result.detail = "skipped", reason
                         self.state.end_attempt(attempt_id, "skipped", reason)
@@ -2338,7 +2340,7 @@ class Worker:
                     body = self.pr_body(
                         updates, f"{owner}/{repo}", tier, public_note, ref_id, impact
                     )
-                    reason = advisories.malware_reason(self.gh, targets)
+                    reason = publish_check.check()
                     if reason:
                         result.status, result.detail = "skipped", reason
                         self.state.end_attempt(attempt_id, "skipped", reason)
@@ -2879,22 +2881,26 @@ class Worker:
         return reason
 
     def sweep_malware(self, stopped=None):
-        cache = {}
         failures = 0
-        for row in self.state.open_prs():
-            if stopped is not None and stopped.is_set():
+        cursor = ("", 0)
+        while stopped is None or not stopped.is_set():
+            page = self.state.open_pr_page(cursor)
+            if not page:
                 break
-            try:
-                self.check_pr_malware(
-                    row["repo"], row["number"], dry_run=self.cfg.dry_run, cache=cache
-                )
-            except Exception as exc:
-                failures += 1
-                self.state.log(
-                    f"Malware check for PR #{row['number']} failed: {exc}",
-                    repo=row["repo"],
-                    level="error",
-                )
+            cache = {}
+            for row in page:
+                if stopped is not None and stopped.is_set():
+                    return failures
+                cursor = row["repo"], row["number"]
+                try:
+                    self.check_pr_malware(*cursor, dry_run=self.cfg.dry_run, cache=cache)
+                except Exception as exc:
+                    failures += 1
+                    self.state.log(
+                        f"Malware check for PR #{row['number']} failed: {exc}",
+                        repo=row["repo"],
+                        level="error",
+                    )
         return failures
 
     # ------------------------------------------------------------ monitor

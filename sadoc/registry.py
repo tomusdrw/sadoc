@@ -6,6 +6,7 @@ cached on disk (JSON, keyed by ecosystem/name) so a re-scan is cheap.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -54,8 +55,8 @@ def _cache_get(ecosystem: str, name: str):
 
 def _cache_put(ecosystem: str, name: str, value) -> None:
     p = _cache_path(ecosystem, name)
-    p.parent.mkdir(parents=True, exist_ok=True)
     try:
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"ts": time.time(), "value": value}))
     except OSError:
         pass
@@ -115,6 +116,12 @@ def npm_latest(name: str) -> str | None:
     dist = data.get("dist-tags", {}).get("latest")
     if not dist:
         return None
+    try:
+        date = _utc_date(data["time"][dist])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    else:
+        _cache_put("release-date", _date_key("npm", name, dist), date)
     _cache_put("npm", name, dist)
     return dist
 
@@ -475,9 +482,23 @@ def registry_target(ecosystem: str, name: str) -> tuple[str, str]:
     return ecosystem, name
 
 
+def _date_key(ecosystem: str, name: str, version: str) -> str:
+    return hashlib.sha256(json.dumps([ecosystem, name, version]).encode()).hexdigest()
+
+
+def _utc_date(timestamp: str) -> str:
+    dt = datetime.fromisoformat(timestamp)
+    if dt.tzinfo is None:
+        raise ValueError("publication timestamp has no timezone")
+    return dt.astimezone(UTC).date().isoformat()
+
+
 def release_date(ecosystem: str, name: str, version: str) -> str | None:
     """Publication date of this exact registry version, in UTC."""
     ecosystem, name = registry_target(ecosystem, name)
+    key = _date_key(ecosystem, name, version)
+    if cached := _cache_get("release-date", key):
+        return cached
     package = quote(name, safe="")
     tag = quote(version, safe="")
     try:
@@ -504,7 +525,8 @@ def release_date(ecosystem: str, name: str, version: str) -> str | None:
             dates = [data["publishedAt"]]
         else:
             dates = [data["published_at"]]
-        timestamps = [datetime.fromisoformat(d) for d in dates]
-        return min(t.astimezone(UTC) for t in timestamps if t.tzinfo).date().isoformat()
-    except (OSError, HTTPException, RegistryError, KeyError, TypeError, ValueError):
+        date = min(_utc_date(d) for d in dates)
+        _cache_put("release-date", key, date)
+        return date
+    except (OSError, HTTPException, RegistryError, KeyError, TypeError, ValueError, OverflowError):
         return None

@@ -192,3 +192,21 @@ def malware_reason(gh, targets: list[dict], *, cache=None) -> str | None:
     if error is not None:
         raise error
     return None
+
+
+class PublicationCheck:
+    """Share a recent clean result between pushing and opening one PR."""
+
+    def __init__(self, gh, targets):
+        self.gh = gh
+        self.targets = targets
+        self.clean_until = 0.0
+
+    def check(self) -> str | None:
+        now = time.monotonic()
+        if now < self.clean_until:
+            return None
+        reason = malware_reason(self.gh, self.targets)
+        if reason is None:
+            self.clean_until = now + 15
+        return reason
