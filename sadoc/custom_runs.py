@@ -280,7 +280,7 @@ def execute(worker, entry, run, cycle, *, before_publish=None):
     """Claim the cycle once and retain the evidence even when publication fails."""
     catalog = RunCatalog(worker.state.conn)
     key = entry["repo"], run["id"], cycle
-    if not worker.cfg.dry_run and not catalog.claim(*key):
+    if not catalog.claim(*key, dry_run=worker.cfg.dry_run):
         return {"status": "skipped", "detail": "This run was already claimed for this cycle."}
     required = run["verification"].strip() or _VERIFICATION_SECTION.search(run["prompt"])
     result = {
@@ -307,6 +307,5 @@ def execute(worker, entry, run, cycle, *, before_publish=None):
         if sanitize.contains_credentials(detail, secret_names):
             detail = "Run failed. The diagnostic contained credentials."
         result.update(status="failed", detail=detail[-4000:])
-    if not worker.cfg.dry_run:
-        catalog.finish(*key, result)
+    catalog.finish(*key, result, dry_run=worker.cfg.dry_run)
     return result

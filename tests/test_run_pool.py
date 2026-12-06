@@ -430,6 +430,21 @@ def test_nightly_custom_report_runs_even_with_no_pr_budget(run_command, monkeypa
     assert run({"a": [], "b": []}, max_prs=0)[2] == []
 
 
+def test_nightly_custom_selection_reads_catalog_once_for_inactive_repos(tmp_path):
+    from sadoc.config import Config
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        catalog = RunCatalog(state.conn)
+        worker = Mock(state=state, cfg=Config())
+        entries = [{"repo": f"org/app{i}"} for i in range(50)]
+        statements = []
+        state.conn.set_trace_callback(statements.append)
+        assert cli._run_custom(worker, entries, catalog, "2026-03-10", 1, None) == ([], True)
+        state.conn.set_trace_callback(None)
+        assert len(statements) == 1
+
+
 def test_custom_only_nightly_checks_base_model_without_dependency_pool_slots(
     run_command, monkeypatch
 ):

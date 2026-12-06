@@ -569,3 +569,42 @@ def test_reconciliation_checks_requested_cycle_even_with_a_newer_result(tmp_path
         assert all(job["kind"] != "custom" for job in daemon.queue.status(10))
         daemon._sync_queue(10, "2026-03-12")
         assert any(job["kind"] == "custom" for job in daemon.queue.status(10))
+
+
+def test_reconciliation_reads_catalog_once_for_the_whole_scope(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        daemon = service.Service(Mock(cfg=Config(), state=state), Queue(state.conn))
+        daemon.entries = {f"org/App{i}": {} for i in range(50)}
+        daemon.catalog.set_override("org/app3", "installation-guide", {"enabled": True})
+        daemon.catalog.set_override("org/app7", "installation-guide", {"enabled": True})
+        daemon.catalog.claim("org/app7", "installation-guide", "2026-03-10")
+        statements = []
+        state.conn.set_trace_callback(statements.append)
+        daemon._sync_queue(10, "2026-03-10")
+        state.conn.set_trace_callback(None)
+        assert [j["repo"] for j in daemon.queue.status(10) if j["kind"] == "custom"] == ["org/App3"]
+        catalog_reads = [
+            sql for sql in statements if "run_templates" in sql or "custom_executions" in sql
+        ]
+        assert len(catalog_reads) == 1
+
+
+def test_restart_skips_claimed_preview_but_allows_real_run(tmp_path):
+    from sadoc.run_catalog import RunCatalog
+
+    db = tmp_path / "state.db"
+    repo, key, cycle = "org/app", "installation-guide", "2026-03-10"
+    with closing(State(db)) as state:
+        catalog = RunCatalog(state.conn)
+        catalog.set_override(repo, key, {"enabled": True})
+        assert catalog.claim(repo, key, cycle, dry_run=True)
+
+    with closing(State(db)) as state:
+        worker = Mock(cfg=Config(dry_run=True), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        daemon.entries = {repo: {}}
+        daemon._sync_queue(10, cycle)
+        assert all(job["kind"] != "custom" for job in daemon.queue.status(10))
+        worker.cfg.dry_run = False
+        daemon._sync_queue(10, cycle)
+        assert any(job["kind"] == "custom" for job in daemon.queue.status(10))

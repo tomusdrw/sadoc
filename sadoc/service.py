@@ -49,7 +49,6 @@ class Service:
         self.catalog = RunCatalog(self.state.conn)
         self._data_version = None
         self._cycle = None
-        self._previews = set()
         self.queue = queue
         self.hub = hub
         self.entries = {}
@@ -270,7 +269,10 @@ class Service:
             from .custom_runs import execute
 
             cycle = planner.custom_cycle(self.cfg, time.time())
-            run = next(self.catalog.for_cycle(repo, cycle, key=payload["id"]), None)
+            run = next(
+                self.catalog.for_cycle(repo, cycle, key=payload["id"], dry_run=self.cfg.dry_run),
+                None,
+            )
             if not run or not run["enabled"]:
                 self.queue.discard(job)
                 return
@@ -286,8 +288,6 @@ class Service:
             result = execute(
                 self.worker, self.entries[repo], run, cycle, before_publish=self.reserve_submission
             )
-            if self.cfg.dry_run:
-                self._previews.add((repo, run["id"]))
             if result["status"] == "failed":
                 raise RuntimeError(result.get("detail", "custom run failed"))
         elif kind == "monitor":
@@ -366,14 +366,13 @@ class Service:
     def _sync_queue(self, now, cycle):
         disabled = set()
         custom = {}
-        for repo in self.entries:
-            for run in self.catalog.for_cycle(repo, cycle):
-                identity = (repo, run["id"])
-                if run["builtin"]:
-                    if not run["enabled"]:
-                        disabled.add(identity)
-                elif run["enabled"] and identity not in self._previews:
-                    custom[identity] = "report" if self.cfg.dry_run else run["mode"]
+        for repo, run in self.catalog.for_cycle_many(self.entries, cycle, dry_run=self.cfg.dry_run):
+            identity = (repo, run["id"])
+            if run["builtin"]:
+                if not run["enabled"]:
+                    disabled.add(identity)
+            elif run["enabled"]:
+                custom[identity] = "report" if self.cfg.dry_run else run["mode"]
         prs = [(p["repo"], p["number"]) for p in self.state.open_prs() if p["repo"] in self.entries]
         priorities = {
             repo: self.cfg.repos.get(repo, {}).get(
@@ -388,8 +387,6 @@ class Service:
     def _sync_if_needed(self, now):
         version = self.state.conn.execute("PRAGMA data_version").fetchone()[0]
         cycle = planner.custom_cycle(self.cfg, now)
-        if cycle != self._cycle:
-            self._previews.clear()
         if self.sync_prs or version != self._data_version or cycle != self._cycle:
             self._sync_queue(now, cycle)
             self._data_version = version

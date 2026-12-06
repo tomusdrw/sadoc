@@ -766,4 +766,4 @@ repository-specific prompt, verification and sandbox overrides.
 the queue and again at dispatch. A cycle uses the opening date of its window,
 which can differ from today's date after midnight. An atomic claim in
 `sadoc/custom_runs.py` prevents concurrent schedulers from executing the same
-repository, run and cycle twice. Dry runs leave that claim available for a real run.
+repository, run and cycle twice. A preview stores its claim and result separately, so a service restart skips a completed preview while a real run can still claim the same cycle.

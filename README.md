@@ -483,7 +483,9 @@ before saving. Network and container access remain subject to the operator’s p
 A requested verification must pass before Sadoc publishes changes. Custom PRs
 support inspectable text files up to 2 MB per changed file. Dependency version
 changes use the built-in update run. Each repository’s detail view shows its
-effective runs and results.
+effective runs and results. A custom run in dry-run mode is previewed once
+per repository and work window, even across restarts. A regular run can still
+execute in the same window and publish its result.
 
 ### Parallel nightly updates
 

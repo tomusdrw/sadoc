@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS custom_executions (
     repo TEXT COLLATE NOCASE NOT NULL, id TEXT NOT NULL, cycle TEXT NOT NULL,
     started REAL NOT NULL, result TEXT NOT NULL, PRIMARY KEY (repo, id, cycle)
 );
+CREATE TABLE IF NOT EXISTS custom_previews (
+    repo TEXT COLLATE NOCASE NOT NULL, id TEXT NOT NULL, cycle TEXT NOT NULL,
+    started REAL NOT NULL, result TEXT NOT NULL, PRIMARY KEY (repo, cycle, id)
+);
 CREATE INDEX IF NOT EXISTS idx_custom_executions_cycle ON custom_executions(repo,cycle,id);
 """
 
@@ -75,6 +79,33 @@ def _validate(fields, allowed, *, reset=False):
             raise ValueError(f"Invalid value for {key}")
 
 
+def _effective_runs(repo, templates, activation, overrides):
+    for run_id, fields in templates.items():
+        defaults = {**_BASE, **fields}
+        builtin = run_id in BUILTINS
+        settings = activation.get(run_id, {})
+        mode = settings.get("scope_mode", "all" if builtin else "selected")
+        active = settings.get("enabled", True)
+        run = {"id": run_id, "builtin": builtin, **defaults}
+        if repo is None:
+            members = sorted(
+                member
+                for member, override in overrides[run_id].items()
+                if override["enabled"] != (mode == "all")
+            )
+            yield {**run, "enabled": active, "scope": {"mode": mode, "repos": members}}
+        else:
+            override = overrides[run_id].get(repo, {}).copy()
+            included = override.pop("enabled", mode == "all")
+            yield {
+                **run,
+                **override,
+                "enabled": active and included,
+                "defaults": {**defaults, "enabled": active and mode == "all"},
+                "overrides": override,
+            }
+
+
 class RunCatalog:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -82,19 +113,27 @@ class RunCatalog:
             if statement.strip():
                 conn.execute(statement)
 
-    def _runs(self, *, repo=None, key=None):
-        """Read template settings and scope membership from one SQLite snapshot."""
+    def _read_runs(self, repos, *, key=None, cycle=None, dry_run=False):
+        """Read shared settings, scoped overrides and cycle claims in one snapshot."""
         templates = {key: {"name": name, "prompt": ""} for key, name in BUILTINS.items()}
         templates["installation-guide"] = _EXAMPLE
         if key is not None:
             templates = {key: templates[key]} if key in templates else {}
         activation = {}
         overrides = defaultdict(dict)
-        # A repository's enabled field records membership. Old databases already
-        # encode built-in exclusions and custom inclusions in this format.
-        where_repo = (
-            "repo=:repo" if repo is not None else "json_type(fields,'$.enabled') IS NOT NULL"
-        )
+        claimed = set()
+        # A repository's enabled field records membership. Definitions need only
+        # those rows. For dispatch, constrain overrides and claims to this scope.
+        where_repo = "json_type(fields,'$.enabled') IS NOT NULL"
+        params = {"key": key, "cycle": cycle}
+        if repos is not None:
+            repos = list(repos)
+            if not repos:
+                return
+            where_repo = "repo IN (SELECT value FROM json_each(:repos))"
+            params["repos"] = json.dumps(repos)
+        else:
+            repos = [None]
         where_key = "id=:key" if key is not None else "1"
         query = f"""
             SELECT id, 'template', NULL, fields FROM run_templates WHERE {where_key}
@@ -103,38 +142,35 @@ class RunCatalog:
             UNION ALL
             SELECT id, 'override', lower(repo), fields FROM run_overrides WHERE {where_key} AND {where_repo}
         """
-        for run_id, source, member, raw in self.conn.execute(query, {"repo": repo, "key": key}):
-            fields = json.loads(raw)
+        if cycle is not None:
+            tables = ("custom_executions", "custom_previews") if dry_run else ("custom_executions",)
+            for table in tables:
+                query += f"""
+                    UNION ALL SELECT id, 'claim', lower(repo), NULL FROM {table}
+                    WHERE cycle=:cycle AND {where_repo} AND {where_key}
+                """
+        for run_id, source, member, raw in self.conn.execute(query, params):
             if source == "template":
-                templates[run_id] = fields
+                templates[run_id] = json.loads(raw)
             elif source == "activation":
-                activation[run_id] = fields
+                activation[run_id] = json.loads(raw)
+            elif source == "override":
+                overrides[run_id][member] = json.loads(raw)
             else:
-                overrides[run_id][member] = fields
-        for run_id, fields in templates.items():
-            defaults = {**_BASE, **fields}
-            builtin = run_id in BUILTINS
-            settings = activation.get(run_id, {})
-            mode = settings.get("scope_mode", "all" if builtin else "selected")
-            active = settings.get("enabled", True)
-            run = {"id": run_id, "builtin": builtin, **defaults}
-            if repo is None:
-                members = sorted(
-                    member
-                    for member, override in overrides[run_id].items()
-                    if override["enabled"] != (mode == "all")
-                )
-                yield {**run, "enabled": active, "scope": {"mode": mode, "repos": members}}
-            else:
-                override = overrides[run_id].get(repo.lower(), {}).copy()
-                included = override.pop("enabled", mode == "all")
-                yield {
-                    **run,
-                    **override,
-                    "enabled": active and included,
-                    "defaults": {**defaults, "enabled": active and mode == "all"},
-                    "overrides": override,
-                }
+                claimed.add((member, run_id))
+        for repo in repos:
+            member = repo.lower() if repo is not None else None
+            for run in _effective_runs(member, templates, activation, overrides):
+                if (member, run["id"]) not in claimed:
+                    yield repo, run
+
+    def _runs(self, *, repo=None, key=None):
+        for _, run in self._read_runs([repo] if repo is not None else None, key=key):
+            yield run
+
+    def for_cycle_many(self, repos, cycle, *, key=None, dry_run=False):
+        """Yield (repository, effective run) in scope order, skipping cycle claims."""
+        return self._read_runs(repos, key=key, cycle=cycle, dry_run=dry_run)
 
     def definitions(self):
         return list(self._runs())
@@ -151,17 +187,10 @@ class RunCatalog:
         }
         return [{**run, "result": latest.get(run["id"])} for run in self._runs(repo=repo)]
 
-    def for_cycle(self, repo, cycle, *, key=None):
+    def for_cycle(self, repo, cycle, *, key=None, dry_run=False):
         """Yield effective settings, omitting custom runs already claimed in this cycle."""
-        sql = "SELECT id FROM custom_executions WHERE repo=? AND cycle=?"
-        args = (repo, cycle)
-        if key is not None:
-            sql += " AND id=?"
-            args += (key,)
-        claimed = {row[0] for row in self.conn.execute(sql, args)}
-        for run in self._runs(repo=repo, key=key):
-            if run["id"] not in claimed:
-                yield run
+        for _, run in self.for_cycle_many([repo], cycle, key=key, dry_run=dry_run):
+            yield run
 
     def enabled(self, repo, key):
         return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)
@@ -230,18 +259,20 @@ class RunCatalog:
         with self.conn:
             self.conn.execute(_UPSERT_OVERRIDE, (repo, key, json.dumps(fields)))
 
-    def claim(self, repo, key, cycle):
+    def claim(self, repo, key, cycle, *, dry_run=False):
+        table = "custom_previews" if dry_run else "custom_executions"
         with self.conn:
             cursor = self.conn.execute(
-                """INSERT OR IGNORE INTO custom_executions(repo,id,cycle,started,result)
+                f"""INSERT OR IGNORE INTO {table}(repo,id,cycle,started,result)
                    VALUES (?,?,?,?,?)""",
                 (repo, key, cycle, time.time(), json.dumps({"status": "running", "cycle": cycle})),
             )
         return cursor.rowcount == 1
 
-    def finish(self, repo, key, cycle, result):
+    def finish(self, repo, key, cycle, result, *, dry_run=False):
+        table = "custom_previews" if dry_run else "custom_executions"
         with self.conn:
             self.conn.execute(
-                "UPDATE custom_executions SET result=? WHERE repo=? AND id=? AND cycle=?",
+                f"UPDATE {table} SET result=? WHERE repo=? AND id=? AND cycle=?",
                 (json.dumps({**result, "cycle": cycle}), repo, key, cycle),
             )

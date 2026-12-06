@@ -1,6 +1,6 @@
 import json
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -208,6 +208,12 @@ def test_dry_run_does_not_consume_normal_cycle(runner):
     worker, _, _, _ = runner
     worker.cfg.dry_run = True
     assert execute(runner)["status"] == "report"
+    with closing(State(worker.state.path)) as reopened:
+        catalog = RunCatalog(reopened.conn)
+        assert not list(
+            catalog.for_cycle(ENTRY["repo"], "2026-12-06", key=runner[1]["id"], dry_run=True)
+        )
+    assert execute(runner)["status"] == "skipped"
     worker.gh.open_pr.assert_not_called()
     worker.cfg.dry_run = False
     assert execute(runner)["status"] == "pr_opened"

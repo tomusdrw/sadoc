@@ -552,27 +552,27 @@ def _run_custom(worker, scoped, catalog, cycle, budget, deadline):
             raise RuntimeError("nightly pull request budget exhausted")
         budget -= 1
 
-    for entry in scoped:
-        repo = entry["repo"]
-        for candidate in catalog.for_cycle(repo, cycle):
-            if candidate["builtin"] or not candidate["enabled"]:
-                continue
-            if deadline and time.time() >= deadline:
-                return results, True
-            # Earlier work can outlive a settings edit. Load the effective
-            # prompt, activation and mode together at the point of dispatch.
-            run = next(catalog.for_cycle(repo, cycle, key=candidate["id"]), None)
-            if not run or not run["enabled"]:
-                continue
-            if run["mode"] == "pr" and not worker.cfg.dry_run and budget <= 0:
-                continue
-            if not checked_model:
-                if not _check_models(worker.cfg, [worker.cfg.base_model]):
-                    return results, False
-                checked_model = True
-            result = execute(worker, entry, run, cycle, before_publish=reserve)
-            results.append({**result, "repo": repo, "run_id": run["id"]})
-            _log(f"{run['name']}: {result['status']}", repo=repo)
+    entries = {entry["repo"]: entry for entry in scoped}
+    dry_run = worker.cfg.dry_run
+    for repo, candidate in catalog.for_cycle_many(entries, cycle, dry_run=dry_run):
+        if candidate["builtin"] or not candidate["enabled"]:
+            continue
+        if deadline and time.time() >= deadline:
+            return results, True
+        # Earlier work can outlive a settings edit. Load the effective
+        # prompt, activation and mode together at the point of dispatch.
+        run = next(catalog.for_cycle(repo, cycle, key=candidate["id"], dry_run=dry_run), None)
+        if not run or not run["enabled"]:
+            continue
+        if run["mode"] == "pr" and not dry_run and budget <= 0:
+            continue
+        if not checked_model:
+            if not _check_models(worker.cfg, [worker.cfg.base_model]):
+                return results, False
+            checked_model = True
+        result = execute(worker, entries[repo], run, cycle, before_publish=reserve)
+        results.append({**result, "repo": repo, "run_id": run["id"]})
+        _log(f"{run['name']}: {result['status']}", repo=repo)
     return results, True
 
 
