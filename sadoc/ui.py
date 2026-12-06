@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import persona as persona_mod
 from . import planner, sanitize
 from .config import Config
-from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError
+from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError, RunEditor
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _WEB_DIR = _PACKAGE_DIR / "web"
@@ -42,6 +42,7 @@ _STATIC_FILES: dict[str, tuple[Path, str]] = {
     "/index.html": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
     "/assets/app.css": (_WEB_DIR / "app.css", "text/css; charset=utf-8"),
     "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/assets/runs.js": (_WEB_DIR / "runs.js", "application/javascript; charset=utf-8"),
     "/assets/config.js": (_WEB_DIR / "config.js", "application/javascript; charset=utf-8"),
     "/assets/markdown.js": (_WEB_DIR / "markdown.js", "application/javascript; charset=utf-8"),
     "/assets/logo.png": (_PACKAGE_DIR / "logo.png", "image/png"),
@@ -171,10 +172,8 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 
 def _priority_label(kind: str, priority: int, payload: dict[str, Any]) -> str:
-    if kind == "monitor":
-        return "monitor"
-    if kind == "scan":
-        return "scan"
+    if kind in ("custom", "monitor", "scan"):
+        return kind
     if priority >= 90:
         return "security"
     if payload.get("toolchain"):
@@ -572,6 +571,7 @@ class StateReader:
                 "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
                 "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
                 "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n, "
+                "SUM(CASE WHEN kind='custom' THEN 1 ELSE 0 END) AS custom_n, "
                 "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
                 "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
                 "MIN(CASE WHEN claimed IS NULL THEN due END) AS next_due "
@@ -588,6 +588,7 @@ class StateReader:
                 {"now": now},
             )
             by_kind = {
+                "custom": int((queue_agg["custom_n"] or 0) if queue_agg else 0),
                 "scan": int((queue_agg["scan_n"] or 0) if queue_agg else 0),
                 "update": int((queue_agg["update_n"] or 0) if queue_agg else 0),
                 "monitor": int((queue_agg["monitor_n"] or 0) if queue_agg else 0),
@@ -717,7 +718,7 @@ class StateReader:
         if q:
             clauses.append(
                 "(lower(repo) LIKE :q OR lower(reason) LIKE :q OR lower(key) LIKE :q "
-                "OR lower(CASE WHEN kind='monitor' THEN 'monitor' WHEN kind='scan' THEN 'scan' "
+                "OR lower(CASE WHEN kind IN ('monitor', 'scan', 'custom') THEN kind "
                 "WHEN priority >= 90 THEN 'security' "
                 "WHEN payload LIKE '%\"toolchain\": \"%\"%' THEN 'toolchain' "
                 "WHEN priority >= 40 THEN 'major' ELSE 'routine' END) LIKE :q)"
@@ -735,6 +736,7 @@ class StateReader:
                 "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
                 "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
                 "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+                "SUM(CASE WHEN kind='custom' THEN 1 ELSE 0 END) AS custom_n, "
                 "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
                 "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
                 "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n "
@@ -765,6 +767,7 @@ class StateReader:
             "by_kind": {
                 "update": int((agg["update_n"] or 0) if agg else 0),
                 "monitor": int((agg["monitor_n"] or 0) if agg else 0),
+                "custom": int((agg["custom_n"] or 0) if agg else 0),
                 "scan": int((agg["scan_n"] or 0) if agg else 0),
             },
         }
@@ -1136,6 +1139,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.refresh_prs = refresh_prs
         self.request_run = request_run
         self.config_editor = config_editor
+        self.run_editor = RunEditor(reader.db_path, reader.cfg)
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
         self.trust_proxy_auth = bool(trust_proxy_auth)
@@ -1399,6 +1403,10 @@ class _Handler(BaseHTTPRequestHandler):
 
         reader = self.server.reader
 
+        if path == "/api/runs":
+            self._handle_config("list", repo=self._str_param(query, "repo"), head_only=head_only)
+            return
+
         if path == "/api/config":
             self._handle_config("read", head_only=head_only)
             return
@@ -1532,17 +1540,19 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.auth_token or (self.server.trust_proxy_auth and self.server.trusted_proxies)
         )
 
-    def _handle_config(self, action: str, *, head_only: bool = False) -> None:
+    def _handle_config(self, action: str, *, repo: str = "", head_only: bool = False) -> None:
         editor = self.server.config_editor
         try:
-            if editor is None:
+            if editor is None and action in ("read", "chat", "save"):
                 raise EditorError(HTTPStatus.NOT_FOUND, "Configuration editor unavailable.")
             if not self._config_access_allowed():
                 raise EditorError(
                     HTTPStatus.FORBIDDEN,
                     "Remote configuration access requires a UI token or a configured trusted proxy.",
                 )
-            if action == "read":
+            if action == "list":
+                result = self.server.run_editor.handle("list", {"repo": repo})
+            elif action == "read":
                 result = editor.read()
             else:
                 if self.headers.get("X-Sadoc-Action") != "config":
@@ -1558,12 +1568,23 @@ class _Handler(BaseHTTPRequestHandler):
                     raise EditorError(
                         HTTPStatus.BAD_REQUEST, "Invalid configuration request."
                     ) from None
-                result = editor.save(body) if action == "save" else editor.chat(body)
+                if action == "save":
+                    result = editor.save(body)
+                elif action == "chat":
+                    result = editor.chat(body)
+                else:
+                    result = self.server.run_editor.handle(action, body)
         except EditorError as exc:
             error = {"error": str(exc)}
             if exc.location is not None:
                 error["location"] = exc.location
             self._send_json(error, status=exc.status, head_only=head_only)
+        except sqlite3.Error:
+            self._send_json(
+                {"error": "Run settings unavailable."},
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+                head_only=head_only,
+            )
         except OSError:
             message = "Could not read the configuration file."
             if action == "save":
@@ -1594,7 +1615,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
-        config_action = {"/api/config/save": "save", "/api/config/chat": "chat"}.get(path)
+        config_action = {
+            "/api/config/save": "save",
+            "/api/config/chat": "chat",
+            "/api/runs/draft": "draft",
+            "/api/runs/template": "template",
+            "/api/runs/override": "override",
+        }.get(path)
         if path not in ("/api/auth", "/api/run", "/api/prs/refresh") and config_action is None:
             self.close_connection = True
             self._send_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)

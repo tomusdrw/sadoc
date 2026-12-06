@@ -119,6 +119,7 @@
   }
 
   function kindStamp(kind, priorityLabel) {
+    if (kind === "custom") return stamp("custom", "violet");
     if (kind === "monitor") return stamp("monitor", "info");
     if (kind === "scan") return stamp("scan", "muted");
     if (priorityLabel === "security") return stamp("security", "danger");
@@ -253,7 +254,10 @@
         showAuthGate();
         throw new Error("Authentication required");
       }
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        const error = await resp.json().catch(() => ({}));
+        throw new Error(error.error || `HTTP ${resp.status}`);
+      }
       return await resp.json();
     } finally {
       clearTimeout(timer);
@@ -1127,6 +1131,7 @@
 
     const tabs = [
       { id: "deps", label: `Outdated (${deps.length})` },
+      { id: "runs", label: "Scheduled runs" },
       { id: "setup", label: "Build Recipe" },
       { id: "work", label: `Queue & PRs (${jobs.length + prs.length})` },
       { id: "history", label: `History (${attempts.length})` },
@@ -1166,6 +1171,12 @@
           ` : `<div class="empty-state">No outdated dependencies detected.</div>`}
         </div>
       `;
+    } else if (tab === "runs") {
+      const drawer = state.drawer;
+      const root = document.createElement("section");
+      $("drawer-body").replaceChildren(root);
+      window.SadocRuns.mount(root, r.repo, apiJson, esc,
+        () => root.isConnected && state.drawer === drawer && drawer.tab === "runs");
     } else if (tab === "setup") {
       $("drawer-body").innerHTML = setup ? `
         <dl class="spec-list">
@@ -1335,6 +1346,7 @@
   };
 
   function switchView(view, subtab = null) {
+    if (state.view !== view) closeDrawer();
     state.view = view;
     document.querySelectorAll(".index-tab").forEach((b) => {
       const isActive = b.dataset.view === view;

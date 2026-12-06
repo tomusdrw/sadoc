@@ -6,18 +6,22 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import tomllib
 import urllib.request
+from contextlib import closing
 from http import HTTPStatus
 from http.client import HTTPException
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from urllib.parse import urlsplit
 
 from . import config
-from .piworker import SECRET_PATTERNS
+from .piworker import SECRET_PATTERNS, PiError, PiModel, PiSession
+from .run_catalog import RunCatalog
+from .sanitize import contains_credentials as _contains_credentials
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CHAT_MESSAGES = 12
@@ -25,10 +29,6 @@ MAX_MESSAGE_CHARS = 4000
 # JSON escaping can take up to six bytes per byte of draft or conversation text.
 MAX_REQUEST_BYTES = 6 * (MAX_CONFIG_BYTES + MAX_CHAT_MESSAGES * MAX_MESSAGE_CHARS * 4) + 4096
 _MAX_COMPLETION_BYTES = 512 * 1024
-_CREDENTIAL = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b"
-    r"|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
-)
 _MODEL_KEYS = "provider model base_url context max_tokens reasoning reasoning_effort"
 _SETTINGS = {
     "top level": (
@@ -157,16 +157,6 @@ def _revision(path: Path, raw: bytes | None) -> str:
     if raw is not None:
         digest.update(b"\1" + raw)
     return digest.hexdigest()
-
-
-def _contains_credentials(text: str, secret_names: set[str]) -> bool:
-    if _CREDENTIAL.search(text):
-        return True
-    return any(
-        value and value in text
-        for key, value in os.environ.items()
-        if key in secret_names or key.endswith("_API_KEY")
-    )
 
 
 class ConfigEditor:
@@ -355,3 +345,109 @@ class ConfigEditor:
             raise EditorError(
                 HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
             ) from None
+
+
+_RUN_DRAFT_INSTRUCTIONS = """Draft a recurring repository task for an operator.
+Return a concise, editable prompt in the language of the description. Organize
+it into Task and Expected outcome sections with headings in that language.
+Preserve the operator's intent. Include a Verification section only when the
+request needs one. Immediately before that section put the exact standalone
+line <!-- verification -->, even when the heading is in another language.
+Do not perform the task or decide publication, scheduling or sandbox settings."""
+
+
+class RunEditor:
+    def __init__(self, path: Path, cfg: config.Config):
+        self.path = path
+        self.cfg = cfg
+        self.draft_lock = Lock()
+        self.secret_names = set(SECRET_PATTERNS).union(cfg.notify_secret_names())
+
+    def handle(self, action: str, body: dict) -> dict:
+        if action == "draft":
+            return self._draft(body.get("description"))
+        key = body.get("id")
+        if key is not None and not isinstance(key, str):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run identifier.")
+        with closing(sqlite3.connect(self.path, timeout=5)) as conn:
+            catalog = RunCatalog(conn)
+            if action != "template":
+                repo = body.get("repo")
+                if not isinstance(repo, str) or repo.count("/") != 1:
+                    raise EditorError(HTTPStatus.BAD_REQUEST, "A repository is required.")
+                if not conn.execute(
+                    "SELECT 1 FROM repos WHERE owner=? AND name=?", repo.split("/")
+                ).fetchone():
+                    raise EditorError(HTTPStatus.NOT_FOUND, "Repository not found.")
+                if action == "list":
+                    return {
+                        "runs": catalog.list(repo),
+                        "policy": {
+                            "allow_network": self.cfg.allow_network,
+                            "allow_containers": self.cfg.allow_containers,
+                        },
+                    }
+            try:
+                fields = body.get("fields")
+                if isinstance(fields, dict) and any(
+                    isinstance(value, str) and _contains_credentials(value, self.secret_names)
+                    for value in fields.values()
+                ):
+                    raise EditorError(
+                        HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the run settings."
+                    )
+                if action == "template":
+                    return {"id": catalog.save_template(key, fields)}
+                catalog.set_override(repo, key, fields)
+            except ValueError as exc:
+                raise EditorError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        return {"id": key}
+
+    def _draft(self, description: object) -> dict:
+        if (
+            not isinstance(description, str)
+            or not len(description.strip()) > 0
+            or len(description) > MAX_MESSAGE_CHARS
+        ):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Describe the task in 1 to 4000 characters.")
+        if _contains_credentials(description, self.secret_names):
+            raise EditorError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the description."
+            )
+        if not self.draft_lock.acquire(blocking=False):
+            raise EditorError(HTTPStatus.CONFLICT, "A draft is already being generated.")
+        try:
+            with TemporaryDirectory(prefix="sadoc-draft-") as directory:
+                root = Path(directory)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                with PiSession(
+                    workspace,
+                    PiModel.from_spec(self.cfg.base_model),
+                    root / "agent",
+                    allow_network=False,
+                    allow_containers=False,
+                    scrub_env=True,
+                    extra_secrets=self.cfg.notify_secret_names(),
+                    timeout_s=180,
+                    extra_args=[
+                        "--no-tools",
+                        "--no-mcp",
+                        "--no-skills",
+                        "--no-context-files",
+                        "--no-prompt-templates",
+                        "--system-prompt",
+                        _RUN_DRAFT_INSTRUCTIONS,
+                    ],
+                ) as session:
+                    result = session.prompt(description, report_only=True, idle_timeout=60)
+        except (PiError, OSError):
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "Could not generate the prompt with pi."
+            ) from None
+        finally:
+            self.draft_lock.release()
+        prompt = result.text.strip()
+        if not prompt or len(prompt) > 16000 or result.stop_reason != "stop":
+            raise EditorError(HTTPStatus.BAD_GATEWAY, "The model returned an incomplete prompt.")
+        return {"prompt": prompt}
