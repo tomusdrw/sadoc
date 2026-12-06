@@ -25,7 +25,6 @@ _TAG_REPOS = {
     "rust": "rust-lang/rust",
     "swift": "swiftlang/swift",
 }
-_NPM_TOOLS = {"npm": "npm", "yarn": "@yarnpkg/cli-dist", "pnpm": "pnpm"}
 _STABLE_VERSION = re.compile(r"\d+(?:\.\d+){0,2}")
 
 
@@ -68,8 +67,8 @@ def _versions(tool: str, line: str) -> list[str]:
             "https://storage.googleapis.com/dart-archive/channels/stable/release/latest/VERSION"
         )
         return [version["version"]]
-    if tool in _NPM_TOOLS:
-        name = quote(_NPM_TOOLS[tool], safe="")
+    if tool in registry.NPM_TOOL_PACKAGES:
+        name = quote(registry.NPM_TOOL_PACKAGES[tool], safe="")
         feed = _json(f"https://registry.npmjs.org/{name}")
         return list(feed["versions"]) if line else [feed["dist-tags"]["latest"]]
     if tool in _TAG_REPOS:

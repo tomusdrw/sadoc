@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import cmp_to_key
 from http.client import HTTPException
 from pathlib import Path
@@ -462,3 +463,48 @@ def latest_for(dep, gh=None) -> str | None:
     if eco == "docker":
         return docker_latest(dep.name, dep.current)
     return None
+
+
+# Package-manager toolchain pins use the same distributions as npm dependencies.
+NPM_TOOL_PACKAGES = {"npm": "npm", "yarn": "@yarnpkg/cli-dist", "pnpm": "pnpm"}
+
+
+def registry_target(ecosystem: str, name: str) -> tuple[str, str]:
+    if ecosystem == "toolchain" and name in NPM_TOOL_PACKAGES:
+        return "npm", NPM_TOOL_PACKAGES[name]
+    return ecosystem, name
+
+
+def release_date(ecosystem: str, name: str, version: str) -> str | None:
+    """Publication date of this exact registry version, in UTC."""
+    ecosystem, name = registry_target(ecosystem, name)
+    package = quote(name, safe="")
+    tag = quote(version, safe="")
+    try:
+        if ecosystem == "npm":
+            url = f"https://registry.npmjs.org/{package}"
+        elif ecosystem == "crates":
+            url = f"https://crates.io/api/v1/crates/{package}/{tag}"
+        elif ecosystem == "pypi":
+            url = f"https://pypi.org/pypi/{package}/{tag}/json"
+        elif ecosystem == "go":
+            url = f"https://api.deps.dev/v3/systems/go/packages/{package}/versions/{tag}"
+        elif ecosystem == "action":
+            url = f"https://api.github.com/repos/{quote(name, safe='/')}/releases/tags/{tag}"
+        else:
+            return None
+        data = json.loads(_fetch(url, timeout=8, max_bytes=32 * 1024**2))
+        if ecosystem == "npm":
+            dates = [data["time"][version]]
+        elif ecosystem == "crates":
+            dates = [data["version"]["created_at"]]
+        elif ecosystem == "pypi":
+            dates = [f["upload_time_iso_8601"] for f in data["urls"]]
+        elif ecosystem == "go":
+            dates = [data["publishedAt"]]
+        else:
+            dates = [data["published_at"]]
+        timestamps = [datetime.fromisoformat(d) for d in dates]
+        return min(t.astimezone(UTC) for t in timestamps if t.tzinfo).date().isoformat()
+    except (OSError, HTTPException, RegistryError, KeyError, TypeError, ValueError):
+        return None

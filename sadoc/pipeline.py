@@ -1105,10 +1105,11 @@ class Worker:
             else "Updates outdated dependencies in this repository."
         )
         lines = [intro, ""]
-        lines.append("| Package | From | To |")
-        lines.append("|---|---|---|")
+        lines.append("| Package | From | To | Released (UTC) |")
+        lines.append("|---|---|---|---|")
         for u in updates:
-            lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} |")
+            date = registry.release_date(u.ecosystem, u.name, u.latest) or "Unknown"
+            lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} |")
         lines.append("")
         if note:
             clean_note, _ = sanitize.split_internal_details(note.strip())
@@ -1662,11 +1663,22 @@ class Worker:
             ok, failure = _validate_recipe(session, setup_command, verify)
             if ok or not re.match(r"exit [1-9][0-9]*\n", failure):
                 raise PiError("could not reproduce the baseline failure: " + failure[-1500:])
+            targets = []
             npm_upgrade = npm_repair.select(git, failure)
             git.clean(include_ignored=True, ref=base)
             action_upgrade = None
             git.create_branch(branch)
             if npm_upgrade:
+                targets.append(
+                    {
+                        "ecosystem": "npm",
+                        "name": npm_upgrade.dependency.name,
+                        "latest": npm_upgrade.release.version,
+                    }
+                )
+                reason = advisories.malware_reason(self.gh, targets)
+                if reason:
+                    raise PiError(reason)
                 self._safe_log("rebuilding the npm lockfile with the selected release", repo=key)
                 ok, output = _execute_recipe(
                     session, _recipe_command(setup_command, npm_upgrade.command(git.path))
@@ -1686,6 +1698,10 @@ class Worker:
                         )
                 if action_upgrade:
                     workflow, action, target = action_upgrade
+                    targets.append({"ecosystem": "action", "name": action, "latest": target})
+                    reason = advisories.malware_reason(self.gh, targets)
+                    if reason:
+                        raise PiError(reason)
                     repair_prompt += (
                         f"\nThe orchestrator selected {action}@{target} to replace {pin} in "
                         f"{workflow}. As the sole exception to the instruction to keep dependency "
@@ -1743,6 +1759,10 @@ class Worker:
             result.detail = "dry run - would open a baseline build repair PR"
             return result
 
+        reason = advisories.malware_reason(self.gh, targets)
+        if reason:
+            result.status, result.detail = "skipped", reason
+            return result
         if before_publish is not None:
             before_publish()
         try:
@@ -1762,6 +1782,10 @@ class Worker:
             git.create_branch(replacement)
             git.push(replacement)
             branch = replacement
+        reason = advisories.malware_reason(self.gh, targets)
+        if reason:
+            result.status, result.detail = "skipped", reason
+            return result
         if self._job_progress is not None:
             self._job_progress.pr_submitted = True
         pr = self.gh.open_pr(
@@ -1790,6 +1814,7 @@ class Worker:
                 state="open",
                 details={
                     "tier": BASELINE_REPAIR,
+                    "updates": json.dumps(targets),
                     "branch": branch,
                     "verify_output": (failure + "\n\n" + output)[-20000:],
                 },
@@ -1837,6 +1862,13 @@ class Worker:
                 result.detail = f"PR #{already.get('number')} is already open for this update"
                 self.state.log(result.detail, repo=f"{owner}/{repo}")
                 self.state.end_attempt(attempt_id, "skipped", result.detail)
+                return result
+
+            targets = [u.as_dict() for u in updates]
+            reason = advisories.malware_reason(self.gh, targets)
+            if reason:
+                result.status, result.detail = "skipped", reason
+                self.state.end_attempt(attempt_id, "skipped", reason)
                 return result
 
             with self.prepare_clone(owner, repo, default_branch) as git:
@@ -2256,6 +2288,11 @@ class Worker:
                             return result
                     if not is_toolchain or git.changed_files():
                         git.commit(message)
+                    reason = advisories.malware_reason(self.gh, targets)
+                    if reason:
+                        result.status, result.detail = "skipped", reason
+                        self.state.end_attempt(attempt_id, "skipped", reason)
+                        return result
                     stage = "push"
                     try:
                         git.push(branch)
@@ -2301,6 +2338,11 @@ class Worker:
                     body = self.pr_body(
                         updates, f"{owner}/{repo}", tier, public_note, ref_id, impact
                     )
+                    reason = advisories.malware_reason(self.gh, targets)
+                    if reason:
+                        result.status, result.detail = "skipped", reason
+                        self.state.end_attempt(attempt_id, "skipped", reason)
+                        return result
                     if before_publish is not None:
                         before_publish()
                     if self._job_progress is not None:
@@ -2323,25 +2365,22 @@ class Worker:
                         url=url,
                         branch=branch,
                         state="open",
-                    )
-                    # Everything that must not appear in the PR lives here.
-                    self.state.record_pr_details(
-                        f"{owner}/{repo}",
-                        number or 0,
-                        ref_id=ref_id,
-                        tier=tier,
-                        model=spec.model,
-                        base_url=spec.base_url,
-                        branch=branch,
-                        updates=json.dumps([u.as_dict() for u in updates]),
-                        agent_notes=(
-                            f"Pre-update impact:\n{impact}\n\n" if impact is not None else ""
-                        )
-                        + work_notes,
-                        verify_output=output[-20000:],
-                        transcript=json.dumps(
-                            (previous_transcript + session.transcript[-200:])[-200:]
-                        )[-40000:],
+                        details={
+                            "ref_id": ref_id,
+                            "tier": tier,
+                            "model": spec.model,
+                            "base_url": spec.base_url,
+                            "branch": branch,
+                            "updates": json.dumps(targets),
+                            "agent_notes": (
+                                f"Pre-update impact:\n{impact}\n\n" if impact is not None else ""
+                            )
+                            + work_notes,
+                            "verify_output": output[-20000:],
+                            "transcript": json.dumps(
+                                (previous_transcript + session.transcript[-200:])[-200:]
+                            )[-40000:],
+                        },
                     )
                     self._apply_labels(owner, repo, number, tier)
                     self.state.log(f"opened PR {url} (ref {ref_id})", repo=f"{owner}/{repo}")
@@ -2433,6 +2472,10 @@ class Worker:
                             else self.may_auto_merge(owner, repo, number, tier)
                         )
                         if ok:
+                            blocker = self.merge_blocker(owner, repo, number)
+                            if blocker:
+                                result.detail = blocker
+                                return result
                             self.gh.pr_merge(owner, repo, number)
                             self.state.record_pr(
                                 f"{owner}/{repo}",
@@ -2815,6 +2858,45 @@ class Worker:
 
         return True, "all auto-merge conditions met"
 
+    def merge_blocker(self, owner, repo, number):
+        details = self.state.pr_details(f"{owner}/{repo}", number)
+        if not details or not details["updates"]:
+            return "missing recorded update targets"
+        return self.check_pr_malware(f"{owner}/{repo}", number, dry_run=self.cfg.dry_run)
+
+    def check_pr_malware(self, repo, number, *, dry_run, cache=None):
+        details = self.state.pr_details(repo, number)
+        if not details or not details["updates"]:
+            return None
+        targets = json.loads(details["updates"])
+        reason = advisories.malware_reason(self.gh, targets, cache=cache)
+        if reason and not dry_run:
+            owner, name = repo.split("/")
+            if self.gh.pr_status(owner, name, number) == "open":
+                self.gh.close_malware_pr(owner, name, number, reason)
+                self.state.record_pr(repo, number, state="closed")
+                self.state.log(f"Closed PR #{number}. {reason}", repo=repo)
+        return reason
+
+    def sweep_malware(self, stopped=None):
+        cache = {}
+        failures = 0
+        for row in self.state.open_prs():
+            if stopped is not None and stopped.is_set():
+                break
+            try:
+                self.check_pr_malware(
+                    row["repo"], row["number"], dry_run=self.cfg.dry_run, cache=cache
+                )
+            except Exception as exc:
+                failures += 1
+                self.state.log(
+                    f"Malware check for PR #{row['number']} failed: {exc}",
+                    repo=row["repo"],
+                    level="error",
+                )
+        return failures
+
     # ------------------------------------------------------------ monitor
     def sweep_reminders(self, review_after_h: int = 24, merge_after_h: int = 48) -> list[str]:
         """Email about PRs the human has not dealt with.
@@ -2853,10 +2935,12 @@ class Worker:
             mergeable = view.get("mergeable") == "MERGEABLE"
 
             # A pull request that has gone green can merge itself.
-            if ci_green and not ci_failed:
+            if ci_green and not ci_failed and not self.cfg.dry_run:
                 outcome = self.maybe_auto_merge(owner, name, number, tier)
                 if outcome == "auto-merged":
                     return "auto-merged"
+                if outcome.startswith("Malware advisory"):
+                    continue
 
             # 1. CI is red and the bot could not fix it -> needs a human now.
             if ci_failed:
@@ -3080,6 +3164,10 @@ class Worker:
                 self.nudge_release(owner, name)
             return f"PR is {pr_state.lower()}"
 
+        reason = self.check_pr_malware(repo, number, dry_run=dry_run)
+        if reason:
+            return reason
+
         checks = self._current_checks(owner, name, number)
         buckets = [c.get("bucket") for c in checks]
         ci_state = "none"
@@ -3116,8 +3204,8 @@ class Worker:
             and not branch.startswith("toolchains/")
         ):
             outcome = self.maybe_auto_merge(owner, name, number, tier)
-            if outcome == "auto-merged":
-                return "auto-merged"
+            if outcome == "auto-merged" or outcome.startswith("Malware advisory"):
+                return outcome
         if not fresh and ci_state != "fail":
             return f"ci={ci_state} no new comments"
 
@@ -3227,6 +3315,9 @@ class Worker:
         ok, why = self.may_auto_merge(owner, repo, number, tier)
         if not ok:
             return why
+        blocker = self.merge_blocker(owner, repo, number)
+        if blocker:
+            return blocker
         try:
             self.gh.pr_merge(owner, repo, number)
         except Exception as exc:  # noqa: BLE001

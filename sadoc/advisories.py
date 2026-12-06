@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import time
 
-from . import semver
+from . import registry, semver
 
 # GitHub ecosystem names -> ours
 ECOSYSTEM_MAP = {
@@ -132,4 +132,63 @@ def is_vulnerable(current: str, advisories: list[dict]) -> dict | None:
     for adv in advisories:
         if version_in_range(current, adv.get("range", "")):
             return adv
+    return None
+
+
+_MALWARE_ECOSYSTEMS = {
+    "npm": "npm",
+    "crates": "rust",
+    "pypi": "pip",
+    "go": "go",
+    "composer": "composer",
+    "action": "actions",
+}
+
+
+def _lookup_malware(gh, ecosystem, name, version):
+    # A comma separates multiple targets in the affects query.
+    if not re.fullmatch(r"@?[\w./+-]+", name) or not re.fullmatch(r"[\w.+!-]+", version):
+        raise ValueError("cannot query an exact advisory target")
+    rows = gh.api(
+        "advisories",
+        type="malware",
+        ecosystem=ecosystem,
+        affects=f"{name}@{version}",
+        is_withdrawn=False,
+        per_page=1,
+    )
+    if not isinstance(rows, list):
+        raise ValueError("unexpected malware advisory response")
+    for row in rows:
+        if row.get("type") != "malware" or row.get("withdrawn_at"):
+            continue
+        identifier = row.get("ghsa_id", "")
+        if not re.fullmatch(r"GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}", identifier):
+            raise ValueError("invalid malware advisory identifier")
+        return (
+            f"Malware advisory for `{name}@{version}`: https://github.com/advisories/{identifier}"
+        )
+    return None
+
+
+def malware_reason(gh, targets: list[dict], *, cache=None) -> str | None:
+    """Let GitHub match the proposed version using its ecosystem semantics."""
+    checked = {} if cache is None else cache
+    error = None
+    for target in targets:
+        try:
+            source, name = registry.registry_target(target["ecosystem"], target["name"])
+            ecosystem = _MALWARE_ECOSYSTEMS.get(source)
+            if not ecosystem:
+                continue
+            key = ecosystem, name, target["latest"]
+            if key not in checked:
+                checked[key] = _lookup_malware(gh, *key)
+            if checked[key]:
+                return checked[key]
+        except Exception as exc:
+            # One unavailable lookup must not hide a confirmed match later in the group.
+            error = exc
+    if error is not None:
+        raise error
     return None

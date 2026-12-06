@@ -58,6 +58,7 @@ def test_invalid_run_options(tmp_path, section):
 @pytest.fixture
 def run_command(tmp_path, monkeypatch, capsys):
     gh = Mock()
+    gh.api.return_value = []
     gh.default_branch.return_value = "main"
     gh.pr_list.return_value = []
     gh.api_paginate.return_value = []

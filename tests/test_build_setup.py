@@ -42,6 +42,7 @@ def project(tmp_path, monkeypatch):
     git.commit("initial")
     state = State(tmp_path / "state.db")
     worker = Worker(Config(disable_dependabot=False), Mock(), state)
+    worker.gh.api.return_value = []
     worker.gh.default_branch.return_value = "main"
     worker.prepare_clone = lambda *a: nullcontext(git)
 
@@ -1222,6 +1223,7 @@ def test_toolchain_discovery_failure_reports_stage_and_base(
     worker, git, _ = project
     base = git.commit_sha()
     update = Mock(action="toolchain", bump_kind="minor", toolchain_plan=None)
+    update.as_dict.return_value = {"ecosystem": "toolchain", "name": "rust", "latest": "1.0"}
     group = PrGroup("A", [update])
 
     def prepare(git, updates, session_factory):

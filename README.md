@@ -282,8 +282,8 @@ Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 ```
 
-Use one `OpenFile=` entry so the PEM is descriptor 3. Do this for both the
-nightly and reminder commands if both use App mode. Use absolute paths to
+Use one `OpenFile=` entry so the PEM is descriptor 3. Apply it to each App-mode service,
+including the nightly, reminder and malware-check commands. Use absolute paths to
 the service user's checkout and environment file in the system units.
 The system manager expands `%h` to its own home directory. Keep one copy of the
 key, in the root-only location. The Python command marks the descriptor
@@ -357,11 +357,18 @@ the code that was just fetched. Set `SADOC_SELF_UPDATE=0` to turn it off.
 ```bash
 cp ~/sadoc/systemd/* ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now sadoc.timer sadoc-remind.timer
+systemctl --user enable --now sadoc.timer sadoc-remind.timer sadoc-malware.timer
 ```
 
 `sadoc.timer` runs at 01:00; `sadoc-remind.timer` runs at 09:00 and only sends
 reminders.
+The malware timer checks the recorded target versions of open update PRs every five minutes.
+Continuous service deployments run this check in the background. An active GitHub malware
+advisory matching a proposed package version closes the whole PR with a link to the advisory.
+Ordinary vulnerability advisories continue through the existing security-update workflow.
+The check uses GitHub Advisory Database coverage for the recorded package and version.
+PR tables show the target release date in UTC. An unavailable publication date appears as
+`Unknown`, including for Docker tags without an original publication timestamp.
 
 ---
 

@@ -16,6 +16,8 @@ from threading import Event, Lock, Thread
 
 from . import detect, planner, workspaces
 from .jobqueue import MONITOR_INTERVAL, Queue
+from .pipeline import Worker
+from .state import State
 from .ui import ActivityHub, UIServer
 
 _PR_SWEEP_PAGE = 500
@@ -168,6 +170,17 @@ class Service:
                 logging.getLogger(__name__).exception("Could not refresh tracked pull requests")
             if stopped.wait(MONITOR_INTERVAL):
                 break
+
+    def poll_malware(self, stopped):
+        with closing(State(self.state.path, worker=True)) as state:
+            worker = Worker(self.cfg, self.worker.gh, state)
+            while not stopped.is_set():
+                started = time.monotonic()
+                try:
+                    worker.sweep_malware(stopped)
+                except Exception:
+                    logging.getLogger(__name__).exception("Could not check malware advisories")
+                stopped.wait(max(0, 300 - (time.monotonic() - started)))
 
     def reserve_submission(self):
         # Charge before the remote call. A lost GitHub response still consumes a slot.
@@ -447,6 +460,10 @@ def serve(worker, *, config_path: Path | None = None):
 
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
         poller = Thread(target=daemon.poll_prs, args=(stopped,), name="pr-status", daemon=True)
+        guard = Thread(
+            target=daemon.poll_malware, args=(stopped,), name="malware-check", daemon=True
+        )
+        guard.start()
         poller.start()
         try:
             while True:
@@ -465,6 +482,7 @@ def serve(worker, *, config_path: Path | None = None):
         finally:
             stopped.set()
             poller.join()
+            guard.join()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             worker.log = original_log
