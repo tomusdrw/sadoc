@@ -139,7 +139,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     import subprocess
     from pathlib import Path
 
-    browser = shutil.which("chromium") or shutil.which("google-chrome")
+    browser = shutil.which("google-chrome") or shutil.which("chromium")
     if not browser:
         pytest.skip("Chromium is required for the browser form test")
     js = Path(__file__).resolve().parents[1] / "sadoc/web/runs.js"
@@ -171,8 +171,27 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     await refresh();
     root.querySelector('[data-new]').click();
     const el = (name) => root.querySelector('[name="'+name+'"]');
-    const generate = () => root.querySelector('[data-generate]').click();
-    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    // Dispatch a real DOM event and await its async handler, even when a test
+    // deliberately resolves the mocked HTTP response after another action.
+    function dispatch(element, property, action) {
+        const handler = element[property];
+        let completion;
+        element[property] = function(event) {
+            completion = handler.call(this, event);
+            return completion;
+        };
+        try { action(); } finally { element[property] = handler; }
+        assert(completion instanceof Promise, property + " did not start");
+        return completion;
+    }
+    function generate() {
+        const button = root.querySelector('[data-generate]');
+        return dispatch(button, "onclick", () => button.click());
+    }
+    function submit(button) {
+        const form = root.querySelector("form");
+        return dispatch(form, "onsubmit", () => button ? button.click() : form.requestSubmit());
+    }
     el("description").value = "Check instructions";
     el("name").value = "Docs";
     el("scopeMode").value = "selected";
@@ -186,43 +205,42 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     el("enabled").checked = false;
     await refresh();
     assert(el("name").value === "Docs", "background refresh discarded edits");
-    generate();
+    let request = generate();
     pending.shift().ok({prompt:"generated"});
-    await tick();
+    await request;
     assert(el("prompt").value === "generated", "empty editor should accept draft");
-    generate();
+    request = generate();
     el("prompt").value = "edited by hand";
     el("prompt").dispatchEvent(new Event("input"));
     pending.shift().ok({prompt:"suggestion"});
-    await tick();
+    await request;
     assert(el("prompt").value === "edited by hand", "manual edits overwritten");
     root.querySelector('[data-apply]').click();
     assert(el("prompt").value === "suggestion", "explicit replacement failed");
-    generate();
+    request = generate();
     pending.shift().fail(new Error("pi unavailable"));
-    await tick();
+    await request;
     assert(el("prompt").value === "suggestion" && root.textContent.includes("pi unavailable"), "failure lost draft");
-    generate();
-    generate();
+    const olderRequest = generate();
+    const newerRequest = generate();
     const older = pending.shift(), newer = pending.shift();
     newer.ok({prompt:"newest"});
-    await tick();
+    await newerRequest;
     older.ok({prompt:"stale"});
-    await tick();
+    await olderRequest;
     root.querySelector('[data-apply]').click();
     assert(el("prompt").value === "newest", "stale response used");
-    generate();
+    request = generate();
     active = false;
     leave();
     active = true;
     await refresh();
     pending.shift().ok({prompt:"left page"});
-    await tick();
+    await request;
     assert(!root.textContent.includes("left page"), "navigation accepted stale draft");
     assert(calls.every(([path]) => path.endsWith("draft")), "generation wrote to catalog");
     delaySave = true;
-    root.querySelector("form").requestSubmit();
-    await tick();
+    request = submit();
     const [url, body] = calls.at(-1);
     assert(url.endsWith("template") && body.fields.prompt === "newest" && body.fields.name === "Docs" &&
         body.fields.mode === "report" && !("enabled" in body.fields) && body.enabled === false &&
@@ -233,29 +251,27 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     await refresh();
     el("prompt").value = "edited after returning";
     pending.shift().ok({id:"created"});
-    await tick();
+    await request;
     assert(el("prompt")?.value === "edited after returning", "previous save discarded the resumed editor");
     const save = root.querySelector('[type="submit"]');
     assert(!save.disabled, "previous save left the editor disabled");
-    save.click();
+    request = submit(save);
     assert(calls.at(-1)[1].id === "created", "resaving would create a duplicate run");
     active = false;
     leave();
     pending.shift().fail(new Error("previous save failed"));
-    await tick();
+    await request;
     active = true;
     await refresh();
     assert(!root.textContent.includes("previous save failed") && !save.disabled, "stale failure on return");
     delaySave = false;
-    save.click();
-    await tick();
+    await submit(save);
     assert(calls.at(-1)[1].fields.prompt === "edited after returning", "resumed editor did not save edits");
     root.querySelector('[data-id="scan"] [data-edit]').click();
     assert(el("scopeMode").value === "all" && el("enabled").checked &&
         root.querySelector('[data-repository][value="org/two"]').checked, "lost built-in scope");
     root.querySelector('[data-repository][value="org/one"]').click();
-    root.querySelector("form").requestSubmit();
-    await tick();
+    await submit();
     const [builtInUrl, builtIn] = calls.at(-1);
     assert(builtInUrl.endsWith("template") && builtIn.id === "scan" && builtIn.enabled &&
         Object.keys(builtIn.fields).length === 0 && builtIn.scope.mode === "all" &&
@@ -272,15 +288,17 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             "--no-sandbox",
             "--disable-gpu",
             "--disable-dev-shm-usage",
-            "--virtual-time-budget=5000",
+            "--no-first-run",
+            "--disable-background-networking",
             "--dump-dom",
             f"--user-data-dir={tmp_path / 'profile'}",
             html.as_uri(),
         ],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
     )
+    assert result.returncode == 0, result.stderr[-4000:]
     assert '<output id="result">passed</output>' in result.stdout, result.stdout[:4000]
 
 
