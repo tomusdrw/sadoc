@@ -530,3 +530,25 @@ def test_disabled_scan_recheck_ignores_new_dependency_in_same_queued_manifest(tm
         RunCatalog(state.conn).set_override("o/a", "scan", {"enabled": False})
         service.Service(worker, queue).execute(queue.claim(2, None, True))
         assert [u.name for u in worker.process_repo.call_args.args[3]] == ["known"]
+
+
+def test_instance_scope_dispatches_for_new_repositories_and_removes_exceptions(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        fields = {"name": "Installation", "prompt": "Check the installation instructions"}
+        scope = {"mode": "all", "repos": ["org/archive"]}
+        key = daemon.catalog.save_template(None, fields, enabled=True, scope=scope)
+        daemon.entries = {"org/app": {}, "org/archive": {}}
+
+        def queued():
+            daemon._sync_queue(10, "2026-03-10")
+            return {j["repo"] for j in daemon.queue.status(10) if j["kind"] == "custom"}
+
+        assert queued() == {"org/app"}
+        daemon.entries["org/new"] = {}
+        assert queued() == {"org/new", "org/app"}
+        daemon.catalog.save_template(
+            key, fields, enabled=True, scope={"mode": "selected", "repos": ["org/archive"]}
+        )
+        assert queued() == {"org/archive"}

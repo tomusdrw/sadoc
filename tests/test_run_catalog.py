@@ -63,3 +63,77 @@ def test_schedulers_share_claim_and_partial_settings(tmp_path):
         assert not second.claim("owner/repo", key, "2026-01-01")
         settings = get(second, "Owner/Repo", key)
         assert settings["enabled"] and settings["allow_network"] is False
+
+
+def definition(catalog, key):
+    return next(run for run in catalog.definitions() if run["id"] == key)
+
+
+def test_scope_and_global_switch_apply_to_existing_and_future_repos(catalog):
+    fields = {"name": "Readme", "prompt": "Check commands"}
+    scope = {"mode": "all", "repos": ["O/Excluded", "o/excluded"]}
+    key = catalog.save_template(None, fields, enabled=True, scope=scope)
+    assert definition(catalog, key)["scope"] == {"mode": "all", "repos": ["o/excluded"]}
+    for repo, expected in (("O/Excluded", False), ("o/future", True)):
+        assert get(catalog, repo, key)["enabled"] is expected
+        assert catalog.enabled(repo, key) is expected
+
+    catalog.save_template(key, fields, enabled=False)
+    assert not get(catalog, "o/future", key)["enabled"]
+    assert not catalog.enabled("o/future", key)
+    catalog.save_template(key, fields, enabled=True)
+    assert catalog.enabled("o/future", key)
+    assert not catalog.enabled("o/excluded", key)
+
+
+def test_preexisting_repository_choices_become_scope_and_can_be_replaced(catalog):
+    catalog.conn.executemany(
+        "INSERT INTO run_overrides VALUES (?,?,?)",
+        [
+            ("O/One", "installation-guide", '{"enabled":true,"mode":"pr"}'),
+            ("o/two", "installation-guide", '{"enabled":false}'),
+            ("O/One", "scan", '{"enabled":false}'),
+            ("o/two", "scan", '{"enabled":true}'),
+        ],
+    )
+    catalog.conn.commit()
+    catalog = RunCatalog(catalog.conn)
+    assert definition(catalog, "installation-guide")["enabled"] is True
+    assert definition(catalog, "installation-guide")["scope"] == {
+        "mode": "selected",
+        "repos": ["o/one"],
+    }
+    assert definition(catalog, "scan")["scope"] == {"mode": "all", "repos": ["o/one"]}
+
+    catalog.save_template("scan", {}, scope={"mode": "selected", "repos": ["O/One"]})
+    fields = {"name": "Guide", "prompt": "Check it"}
+    catalog.save_template("installation-guide", fields, scope={"mode": "all", "repos": ["o/one"]})
+    for key, expected in (("installation-guide", False), ("scan", True)):
+        assert catalog.enabled("O/One", key) is expected
+        assert get(catalog, "O/One", key)["enabled"] is expected
+        assert catalog.enabled("o/future", key) is not expected
+    assert get(catalog, "o/one", "installation-guide")["mode"] == "pr"
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"mode": "unknown", "repos": []},
+        {"mode": "all", "repos": "o/one"},
+        {"mode": "selected", "repos": [1]},
+        {"mode": "all", "repos": ["bad"]},
+    ],
+)
+def test_bad_scope_leaves_settings_unchanged(catalog, scope):
+    key = catalog.save_template(None, {"name": "Old", "prompt": "Original"})
+    with pytest.raises(ValueError):
+        catalog.save_template(key, {"name": "New", "prompt": "Changed"}, enabled=False, scope=scope)
+    run = definition(catalog, key)
+    assert run["name"] == "Old"
+    assert run["scope"] == {"mode": "selected", "repos": []}
+    assert run["enabled"]
+
+
+def test_edit_example_replaces_its_optional_settings(catalog):
+    catalog.save_template("installation-guide", {"name": "Docs", "prompt": "Review instructions"})
+    assert definition(catalog, "installation-guide")["verification"] == ""

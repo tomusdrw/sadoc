@@ -371,8 +371,22 @@ class RunEditor:
             raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run identifier.")
         with closing(sqlite3.connect(self.path, timeout=5)) as conn:
             catalog = RunCatalog(conn)
+            policy = {
+                "allow_network": self.cfg.allow_network,
+                "allow_containers": self.cfg.allow_containers,
+            }
+            repo = body.get("repo")
+            if action == "list" and not repo:
+                rows = conn.execute(
+                    "SELECT owner || '/' || name FROM repos WHERE in_scope=1 "
+                    "ORDER BY owner COLLATE NOCASE, name COLLATE NOCASE"
+                )
+                return {
+                    "runs": catalog.definitions(),
+                    "repos": [r[0] for r in rows],
+                    "policy": policy,
+                }
             if action != "template":
-                repo = body.get("repo")
                 if not isinstance(repo, str) or repo.count("/") != 1:
                     raise EditorError(HTTPStatus.BAD_REQUEST, "A repository is required.")
                 if not conn.execute(
@@ -380,13 +394,7 @@ class RunEditor:
                 ).fetchone():
                     raise EditorError(HTTPStatus.NOT_FOUND, "Repository not found.")
                 if action == "list":
-                    return {
-                        "runs": catalog.list(repo),
-                        "policy": {
-                            "allow_network": self.cfg.allow_network,
-                            "allow_containers": self.cfg.allow_containers,
-                        },
-                    }
+                    return {"runs": catalog.list(repo), "policy": policy}
             try:
                 fields = body.get("fields")
                 if isinstance(fields, dict) and any(
@@ -397,7 +405,17 @@ class RunEditor:
                         HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the run settings."
                     )
                 if action == "template":
-                    return {"id": catalog.save_template(key, fields)}
+                    if type(body.get("enabled")) is not bool or not isinstance(
+                        body.get("scope"), dict
+                    ):
+                        raise ValueError("Choose a schedule and repository scope for this run.")
+                    return {
+                        "id": catalog.save_template(
+                            key, fields, enabled=body["enabled"], scope=body["scope"]
+                        )
+                    }
+                if isinstance(fields, dict) and "enabled" in fields:
+                    raise ValueError("Edit the run’s repository scope on the Runs page.")
                 catalog.set_override(repo, key, fields)
             except ValueError as exc:
                 raise EditorError(HTTPStatus.BAD_REQUEST, str(exc)) from None

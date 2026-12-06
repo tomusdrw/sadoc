@@ -40,24 +40,34 @@ def ui(tmp_path):
         server.stop()
 
 
-def test_template_save_is_separate_from_repository_activation(ui):
+def test_save_run_with_instance_scope(ui):
     fields = {"name": "Readme check", "prompt": "Try installing from the README."}
-    assert call(ui, "?repo=a/one", auth=False)[0] == 401
-    assert call(ui, "/template", {"fields": fields}, header=False)[0] == 403
-    status, saved = call(ui, "/template", {"fields": fields})
+    body = {"enabled": True, "scope": {"mode": "all", "repos": ["a/two"]}, "fields": fields}
+    assert call(ui, "", auth=False)[0] == 401
+    assert call(ui, "/template", body, header=False)[0] == 403
+    assert call(ui, "/template", {"fields": fields})[0] == 400
+    status, saved = call(ui, "/template", body)
     assert status == 200
-    template = saved["id"]
-    repo_setting = {"id": template, "repo": "a/one", "fields": {"enabled": True}}
-    assert call(ui, "/override", repo_setting)[0] == 200
+    key = saved["id"]
+    status, catalog = call(ui, "")
+    assert status == 200
+    assert catalog["repos"] == ["a/one", "a/two"]
+    definition = next(run for run in catalog["runs"] if run["id"] == key)
+    assert definition["scope"] == body["scope"]
     for repo, enabled in (("one", True), ("two", False)):
         status, data = call(ui, "?repo=a/" + repo)
         assert status == 200
-        run = next(run for run in data["runs"] if run["id"] == template)
-        assert run["enabled"] is enabled
-        assert run["mode"] == "report"
-    assert call(ui, "/override", {**repo_setting, "fields": {"enabled": None}})[0] == 200
-    assert call(ui, "/override", {**repo_setting, "repo": "other/missing"})[0] == 404
-    assert call(ui, "/override", {**repo_setting, "fields": []})[0] == 400
+        assert next(run for run in data["runs"] if run["id"] == key)["enabled"] is enabled
+    override = {"id": key, "repo": "a/one", "fields": {"enabled": False}}
+    assert call(ui, "/override", override)[0] == 400
+    update = {**body, "id": "scan", "fields": {}, "scope": {"mode": "selected", "repos": ["a/two"]}}
+    assert call(ui, "/template", update)[0] == 200
+    assert (
+        next(r for r in call(ui, "?repo=a/one")[1]["runs"] if r["id"] == "scan")["enabled"] is False
+    )
+    assert (
+        next(r for r in call(ui, "?repo=a/two")[1]["runs"] if r["id"] == "scan")["enabled"] is True
+    )
 
 
 def test_generate_uses_an_isolated_base_pi_session(ui, tmp_path, monkeypatch):
@@ -142,18 +152,37 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     const calls = [], pending = [];
     let active = true;
     const api = async (path, opts) => {
-        if (!opts) return {runs: [], policy: {allow_network: true, allow_containers: false}};
+        if (!opts) {
+            assert(path === "/api/runs", "global editor requested a repository");
+            return {
+                runs: [{id:"scan", name:"Dependency scan", builtin:true, enabled:true,
+                        scope:{mode:"all", repos:["org/two"]}}],
+                repos: ["org/one", "org/two"], policy: {allow_network:true, allow_containers:false}
+            };
+        }
         calls.push([path, JSON.parse(opts.body)]);
         if (path.endsWith("draft")) return await new Promise((ok, fail) => pending.push({ok,fail}));
         return {id: "saved"};
     };
-    await window.SadocRuns.mount(root, "org/project", api, String, () => active);
+    const {refresh, leave} = window.SadocRuns.init(root, null, api, String, () => active);
+    await refresh();
     root.querySelector('[data-new]').click();
     const el = (name) => root.querySelector('[name="'+name+'"]');
     const generate = () => root.querySelector('[data-generate]').click();
     const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     el("description").value = "Check instructions";
     el("name").value = "Docs";
+    el("scopeMode").value = "selected";
+    el("scopeMode").dispatchEvent(new Event("change"));
+    root.querySelector('[data-repository][value="org/one"]').click();
+    el("repoSearch").value = "two";
+    el("repoSearch").dispatchEvent(new Event("input"));
+    assert(root.querySelector('[data-repository][value="org/one"]').closest("label").hidden,
+           "search did not filter the repository list");
+    root.querySelector('[data-repository][value="org/two"]').click();
+    el("enabled").checked = false;
+    await refresh();
+    assert(el("name").value === "Docs", "background refresh discarded edits");
     generate();
     pending.shift().ok({prompt:"generated"});
     await tick();
@@ -181,16 +210,29 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     assert(el("prompt").value === "newest", "stale response used");
     generate();
     active = false;
+    leave();
+    active = true;
+    await refresh();
     pending.shift().ok({prompt:"left page"});
     await tick();
     assert(!root.textContent.includes("left page"), "navigation accepted stale draft");
-    active = true;
     assert(calls.every(([path]) => path.endsWith("draft")), "generation wrote to catalog");
     root.querySelector("form").requestSubmit();
     await tick();
     const [url, body] = calls.at(-1);
     assert(url.endsWith("template") && body.fields.prompt === "newest" && body.fields.name === "Docs" &&
-        body.fields.mode === "report" && !("enabled" in body.fields), "wrong save");
+        body.fields.mode === "report" && !("enabled" in body.fields) && body.enabled === false &&
+        body.scope.mode === "selected" && body.scope.repos.join() === "org/one,org/two", "wrong save");
+    root.querySelector('[data-id="scan"] [data-edit]').click();
+    assert(el("scopeMode").value === "all" && el("enabled").checked &&
+        root.querySelector('[data-repository][value="org/two"]').checked, "lost built-in scope");
+    root.querySelector('[data-repository][value="org/one"]').click();
+    root.querySelector("form").requestSubmit();
+    await tick();
+    const [builtInUrl, builtIn] = calls.at(-1);
+    assert(builtInUrl.endsWith("template") && builtIn.id === "scan" && builtIn.enabled &&
+        Object.keys(builtIn.fields).length === 0 && builtIn.scope.mode === "all" &&
+        builtIn.scope.repos.join() === "org/one,org/two", "wrong built-in exceptions");
     document.querySelector("output").textContent = "passed";
 })().catch(err => document.querySelector("output").textContent = String(err));
 </script>

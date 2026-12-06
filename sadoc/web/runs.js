@@ -1,4 +1,4 @@
-/* Repository run settings. All template and model text is operator-controlled. */
+/* Scheduled runs and repository overrides. All template and model text is operator-controlled. */
 (() => {
   "use strict";
 
@@ -12,15 +12,70 @@
     mode: "Publication", allow_network: "Network access", allow_containers: "Containers",
   };
 
-  async function mount(root, repo, api, esc, active) {
+  function scopeSummary(scope) {
+    const names = scope.repos.join(", ");
+    if (scope.mode === "all") return names ? "All in-scope repositories except " + names : "All in-scope repositories";
+    return names || "No repositories selected";
+  }
+
+  function setupScope(form, scope, repos, esc) {
+    const mode = form.elements.namedItem("scopeMode");
+    const search = form.elements.namedItem("repoSearch");
+    const caption = form.querySelector("[data-repo-caption]");
+    const count = form.querySelector("[data-repo-count]");
+    const list = form.querySelector("[data-repo-list]");
+    // Keep saved targets visible even if they're outside the current inventory.
+    const options = new Map([...scope.repos, ...repos].map(name => [name.toLowerCase(), name]));
+    const names = [...options.values()].sort((a, b) => a.localeCompare(b));
+    const selected = {all: new Set(), selected: new Set()};
+    selected[scope.mode] = new Set(scope.repos.map(name => name.toLowerCase()));
+    mode.value = scope.mode;
+    function updateCount() {
+      const n = selected[mode.value].size;
+      count.textContent = n + (mode.value === "all" ? " excluded" : " selected");
+    }
+    function render() {
+      caption.textContent = mode.value === "all" ? "Exclude repositories" : "Include repositories";
+      form.querySelector("[data-all-help]").hidden = mode.value !== "all";
+      list.innerHTML = names.map(name =>
+        `<label class="run-repository"><input type="checkbox" data-repository value="${esc(name)}"
+          ${selected[mode.value].has(name.toLowerCase()) ? "checked" : ""}> ${esc(name)}</label>`
+      ).join("");
+      filter();
+      updateCount();
+    }
+    function filter() {
+      const needle = search.value.trim().toLowerCase();
+      let matches = 0;
+      for (const label of list.children) {
+        label.hidden = !label.textContent.toLowerCase().includes(needle);
+        if (!label.hidden) ++matches;
+      }
+      form.querySelector("[data-no-repos]").hidden = matches > 0;
+    }
+    list.onchange = event => {
+      const name = event.target.value.toLowerCase();
+      if (event.target.checked) selected[mode.value].add(name);
+      else selected[mode.value].delete(name);
+      updateCount();
+    };
+    search.oninput = filter;
+    mode.onchange = render;
+    render();
+    return () => ({mode: mode.value, repos: names.filter(name => selected[mode.value].has(name.toLowerCase()))});
+  }
+
+  function init(root, repo, api, esc, active) {
     let policy;
+    let repos;
+    let revision = 0;
+    let generation = 0;
     const post = (action, data) => api("/api/runs/" + action, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Sadoc-Action": "config"},
       body: JSON.stringify(data),
     }, action === "draft" ? 195000 : 15000);
     const option = (value, label, selected) =>
       `<option value="${esc(value)}"${selected === value ? " selected" : ""}>${esc(label)}</option>`;
-    const rows = new Map();
 
     function resultDetails(result) {
       if (!result) return "";
@@ -34,92 +89,86 @@
     }
 
     async function list() {
-      root.textContent = "Loading run settings…";
+      const seq = ++revision;
+      if (!root.childElementCount) root.textContent = "Loading run settings…";
       try {
-        const data = await api("/api/runs?" + new URLSearchParams({repo}));
-        if (!active()) return;
+        const data = await api(repo ? "/api/runs?" + new URLSearchParams({repo}) : "/api/runs");
+        if (!active() || seq !== revision) return;
         policy = data.policy;
-        rows.clear();
-        root.innerHTML = `<div class="run-list-head"><h3 class="drawer-section-label">Scheduled runs</h3>
-          <button type="button" class="tool-btn" data-new>New shared template</button></div>
+        repos = data.repos;
+        root.innerHTML = `<div class="run-list-head"><h3>Scheduled runs</h3>
+          ${repo ? '<button type="button" class="tool-btn" data-jump="runs">Manage runs</button>' :
+            '<button type="button" class="tool-btn tool-btn-ink" data-new>New run</button>'}</div>
           <div class="entry-stack">${data.runs.map(run => {
-            rows.set(run.id, run);
-            const inherited = run.defaults.enabled ? "on" : "off";
-            const selected = String(run.overrides.enabled ?? "");
+            const description = run.builtin ? explanations[run.id] :
+              run.mode === "pr" ? "Pull request when changes are needed" : "Report only";
             return `<section class="entry-item" data-id="${esc(run.id)}">
               <div class="entry-item-head"><strong>${esc(run.name)}</strong>
-                <label class="run-activation">Schedule
-                  <select class="field-select" data-enabled aria-label="Schedule for ${esc(run.name)}">
-                    ${option("", "Inherit (" + inherited + ")", selected)}
-                    ${option("true", "On for this repository", selected)}
-                    ${option("false", "Off for this repository", selected)}
-                  </select>
-                </label></div>
-              ${run.builtin ? `<p class="cell-sub">${esc(explanations[run.id])}</p>` :
-                `<p class="cell-sub">${run.mode === "pr" ? "Pull request when changes are needed" : "Report only"}</p>
-                <div class="run-actions">
-                  <button type="button" class="inline-action" data-edit="repo">Repository settings</button>
-                  <button type="button" class="inline-action" data-edit="shared">Edit shared template</button>
-                </div>${resultDetails(run.result)}`}
-              <div role="status" class="config-status"></div>
+                <span class="mono">${run.enabled ? "Enabled" : "Off"}</span></div>
+              <p class="cell-sub">${esc(description)}</p>
+              ${repo ? resultDetails(run.result) : `<p class="run-targets">${esc(scopeSummary(run.scope))}</p>`}
+              ${!repo || !run.builtin ? `<div class="run-actions">
+                <button type="button" class="inline-action" data-edit aria-label="${esc((repo ? "Repository settings for " : "Edit ") + run.name)}">
+                ${repo ? "Repository settings" : "Edit run"}</button></div>` : ""}
             </section>`;
           }).join("")}</div>`;
-        root.querySelector("[data-new]").onclick = () => edit(null, false);
-        for (const section of root.querySelectorAll("[data-id]")) {
-          const run = rows.get(section.dataset.id);
-          const enabled = section.querySelector("[data-enabled]");
-          enabled.onchange = async () => {
-            enabled.disabled = true;
-            const value = enabled.value === "" ? null : enabled.value === "true";
-            try {
-              await post("override", {repo, id: run.id, fields: {enabled: value}});
-              if (value === null) delete run.overrides.enabled;
-              else run.overrides.enabled = value;
-              section.querySelector('[role="status"]').textContent = "Schedule saved.";
-            } catch (error) {
-              enabled.value = String(run.overrides.enabled ?? "");
-              section.querySelector('[role="status"]').textContent = error.message;
-            } finally { enabled.disabled = false; }
-          };
-          for (const button of section.querySelectorAll("[data-edit]")) {
-            button.onclick = () => edit(run, button.dataset.edit === "repo");
-          }
+        if (!repo) root.querySelector("[data-new]").onclick = () => edit(null);
+        const rows = new Map(data.runs.map(run => [run.id, run]));
+        for (const button of root.querySelectorAll("[data-edit]")) {
+          button.onclick = () => edit(rows.get(button.closest("[data-id]").dataset.id));
         }
       } catch (error) {
-        if (active()) root.textContent = error.message;
+        if (active() && seq === revision) root.textContent = error.message;
       }
     }
 
-    function edit(run, local) {
-      const defaults = run?.defaults || {name: "", prompt: "", verification: "", mode: "report",
+    function edit(run) {
+      ++revision;
+      const local = Boolean(repo);
+      const defaults = (local ? run.defaults : run) || {name: "", prompt: "", verification: "", mode: "report",
         allow_network: null, allow_containers: null};
       const values = local ? run : defaults;
-      const title = local ? "Repository settings" : run ? "Edit shared template" : "New shared template";
+      const title = local ? "Repository settings" : run?.builtin ? run.name : run ? "Edit run" : "New run";
+      const keys = run?.builtin ? [] : Object.keys(labels);
+      const fieldId = key => (local ? "repo-run-" : "run-") + key;
       function field(key) {
         let control;
         const value = values[key];
         if (key === "prompt" || key === "verification") {
           control = `<textarea class="field-input" rows="${key === "prompt" ? 8 : 3}"
-            name="${key}" id="run-${key}" maxlength="16000"${key === "prompt" ? " required" : ""}></textarea>`;
+            name="${key}" id="${fieldId(key)}" maxlength="16000"${key === "prompt" ? " required" : ""}></textarea>`;
         } else {
           const choices = key === "mode" ? [["report", "Report only"], ["pr", "Pull request when changes are needed"]] :
             [["", "Use operator policy (" + (policy[key] ? "allowed" : "blocked") + ")"],
              ["false", "Block"], ["true", "Allow within operator policy"]];
           if (local && key !== "mode") choices.shift(); // Inheritance is controlled by the checkbox.
-          control = `<select class="field-select" name="${key}" id="run-${key}">
+          control = `<select class="field-select" name="${key}" id="${fieldId(key)}">
             ${choices.map(([v, text]) => option(v, text, String(value ?? ""))).join("")}</select>`;
         }
         // A missing repository field inherits the shared value. The checkbox
         // allows a reset even when the current local and shared values match.
-        return `<div class="run-field"><div class="run-field-head"><label for="run-${key}">${labels[key]}</label>
+        return `<div class="run-field"><div class="run-field-head"><label for="${fieldId(key)}">${labels[key]}</label>
           ${local ? `<label class="cell-sub"><input type="checkbox" data-inherit="${key}" ${Object.hasOwn(run.overrides, key) ? "" : "checked"}> Use shared value</label>` : ""}
           </div>${control}</div>`;
       }
 
       root.innerHTML = `<form class="run-form"><h3>${esc(title)}</h3>
-        ${local ? `<p class="cell-sub">${esc(run.name)} · ${esc(repo)}</p>` :
-        `<label class="run-field">Template name<input class="field-input" name="name" maxlength="160" required></label>
-         <p class="cell-sub">${run ? "Changes apply to repositories that inherit these values." : "After saving, switch the schedule on for each repository that should run this task."}</p>`}
+        ${local ? `<p class="cell-sub">${esc(run.name)} · ${esc(repo)}</p>` : `
+          ${run?.builtin ? `<p class="cell-sub">${esc(explanations[run.id])}</p>` :
+            '<label class="run-field">Run name<input class="field-input" name="name" maxlength="160" required></label>'}
+          <fieldset class="run-scope"><legend>Schedule</legend>
+            <label><input type="checkbox" name="enabled" ${(run?.enabled ?? true) ? "checked" : ""}> Enabled</label>
+            <label class="run-field">Repository scope<select class="field-select" name="scopeMode">
+              <option value="selected">Selected repositories</option><option value="all">All in-scope repositories</option>
+            </select></label>
+            <p class="cell-sub" data-all-help hidden>Newly discovered in-scope repositories are included automatically.</p>
+            <div class="run-field"><div class="run-field-head"><label for="run-repo-search" data-repo-caption></label>
+              <span class="cell-sub" data-repo-count></span></div>
+              <input class="field-input" id="run-repo-search" name="repoSearch" type="search" placeholder="Find a repository">
+              <div class="run-repositories" data-repo-list></div><p class="cell-sub" data-no-repos>No matching repositories.</p>
+            </div>
+          </fieldset>`}
+        ${run?.builtin ? "" : `
         <div class="run-assist"><label class="run-field">Describe the task
           <textarea class="field-input" rows="2" name="description" maxlength="4000"></textarea></label>
           <button type="button" class="tool-btn" data-generate>Generate prompt</button>
@@ -127,16 +176,18 @@
           <div data-suggestion hidden><pre class="code-block"></pre>
             <button type="button" class="tool-btn" data-apply>Replace prompt with suggestion</button></div>
         </div>
-        ${Object.keys(labels).map(field).join("")}
-        <div class="run-actions"><button type="submit" class="tool-btn tool-btn-ink">Save ${local ? "repository settings" : "template"}</button>
+        ${keys.map(field).join("")}`}
+        <div class="run-actions"><button type="submit" class="tool-btn tool-btn-ink">Save ${local ? "repository settings" : "run"}</button>
         <button type="button" class="tool-btn" data-cancel>Cancel</button></div>
         <p class="config-status" role="status" data-save-status></p>
       </form>`;
       const form = root.querySelector("form");
       const input = (key) => form.elements.namedItem(key);
       const inherit = (key) => form.querySelector(`[data-inherit="${key}"]`);
-      if (!local) input("name").value = defaults.name;
-      for (const key of Object.keys(labels)) {
+      const getScope = local ? null : setupScope(form, run?.scope || {mode: "selected", repos: []}, repos, esc);
+      if (!local && !run?.builtin) input("name").value = defaults.name;
+      const updateAssistant = run?.builtin ? null : setupAssistant(form, input);
+      for (const key of keys) {
         const control = input(key);
         const sharedValue = defaults[key] ?? (local ? policy[key] : "");
         control.value = String(values[key] ?? sharedValue);
@@ -149,7 +200,40 @@
           if (key === "prompt") updateAssistant();
         };
       }
-      let generation = 0;
+      if (updateAssistant) updateAssistant();
+      form.querySelector("[data-cancel]").onclick = () => {
+        root.replaceChildren();
+        list();
+      };
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const fields = {};
+        if (!local && !run?.builtin) fields.name = input("name").value;
+        for (const key of keys) {
+          let value = input(key).value;
+          if (key === "allow_network" || key === "allow_containers") {
+            value = value === "" ? null : value === "true";
+          }
+          if (local && inherit(key).checked) value = null;
+          if (!local || value !== (run.overrides[key] ?? null)) fields[key] = value;
+        }
+        const save = form.querySelector('[type="submit"]');
+        save.disabled = true;
+        try {
+          if (local) await post("override", {repo, id: run.id, fields});
+          else await post("template", {id: run?.id ?? null, fields, enabled: input("enabled").checked, scope: getScope()});
+          if (form.isConnected) {
+            root.replaceChildren();
+            if (active()) await list();
+          }
+        } catch (error) {
+          form.querySelector("[data-save-status]").textContent = error.message;
+          save.disabled = false;
+        }
+      };
+    }
+
+    function setupAssistant(form, input) {
       let promptRevision = 0;
       const prompt = input("prompt");
       const suggest = form.querySelector("[data-suggestion]");
@@ -161,7 +245,6 @@
         suggest.hidden = true;
         draftStatus.textContent = prompt.disabled ? "Clear “Use shared value” to draft a repository prompt." : "";
       };
-      updateAssistant();
       prompt.oninput = () => { ++promptRevision; };
       generate.onclick = async () => {
         const description = input("description").value.trim();
@@ -193,32 +276,20 @@
           if (active() && form.isConnected && seq === generation) draftStatus.textContent = error.message;
         }
       };
-      form.querySelector("[data-cancel]").onclick = list;
-      form.onsubmit = async (event) => {
-        event.preventDefault();
-        const fields = {};
-        if (!local) fields.name = input("name").value;
-        for (const key of Object.keys(labels)) {
-          let value = input(key).value;
-          if (key === "allow_network" || key === "allow_containers") {
-            value = value === "" ? null : value === "true";
-          }
-          if (local && inherit(key).checked) value = null;
-          if (!local || value !== (run.overrides[key] ?? null)) fields[key] = value;
-        }
-        const save = form.querySelector('[type="submit"]');
-        save.disabled = true;
-        try {
-          if (local) await post("override", {repo, id: run.id, fields});
-          else await post("template", {id: run?.id ?? null, fields});
-          if (active() && form.isConnected) await list();
-        } catch (error) {
-          form.querySelector("[data-save-status]").textContent = error.message;
-          save.disabled = false;
-        }
-      };
+      return updateAssistant;
     }
-    await list();
+
+    return {
+      refresh() {
+        if (!root.querySelector("form")) return list();
+      },
+      leave() {
+        ++revision;
+        ++generation;
+        const draftStatus = root.querySelector("[data-draft-status]");
+        if (draftStatus) draftStatus.textContent = "";
+      },
+    };
   }
-  window.SadocRuns = {mount};
+  window.SadocRuns = {init};
 })();

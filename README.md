@@ -459,25 +459,29 @@ default. This option requires pi with `chatTemplateKwargs` support.
 If only some of your model endpoints support this field, set it in the task
 tables for those endpoints and leave it unset in `[model]`.
 
-### Repository runs
+### Instance runs
 
-Open a repository in the dashboard to see its runs. Dependency scanning,
-updates and PR monitoring start enabled. Switch them independently for each
-repository. A custom run starts disabled and defaults to reporting its result
-in the dashboard.
+Open **Runs** in the dashboard to manage built-in and custom runs for the
+instance. Each run has an enabled switch and one repository selection rule:
 
-To add a custom run, give its shared template a name and a prompt, or start
-with **Check installation instructions**. Describe the task to the drafting
-assistant to have the configured base model fill in the prompt using pi.
-Review the text before saving. Choose the expected output and add a verification
-step when the result should be checked. In pull request mode a requested check
-must pass before Sadoc publishes changes. Custom PRs support inspectable text files up to
-2 MB per changed file. Dependency version changes use the built-in update run.
+- **All repositories** includes every repository in Sadoc’s scope, including
+  repositories discovered later. Select exceptions to skip individual repositories.
+- **Selected repositories** runs only on the repositories you choose.
 
-Enable the template for the intended repositories. Each repository can inherit
-the shared settings or override the prompt, output mode, verification or sandbox
-settings. Network and container access remain subject to the operator's sandbox
-policy. Sadoc stores these settings and run results in its SQLite state database.
+Disabling a run pauses it across the instance and preserves its selection.
+Dependency scanning, dependency updates and PR monitoring initially cover
+all in-scope repositories. Previously saved repository selections are preserved.
+
+To add a custom run, enter its name and prompt, or edit the installation
+instructions example. The drafting assistant uses pi and the configured base
+model to turn a description into an editable prompt. Choose the repository
+scope, output (report or pull request), optional verification and sandbox settings
+before saving. Network and container access remain subject to the operator’s policy.
+
+A requested verification must pass before Sadoc publishes changes. Custom PRs
+support inspectable text files up to 2 MB per changed file. Dependency version
+changes use the built-in update run. Each repository’s detail view shows its
+effective runs and results.
 
 ### Parallel nightly updates
 

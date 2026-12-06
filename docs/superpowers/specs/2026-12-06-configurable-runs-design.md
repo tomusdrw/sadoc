@@ -2,15 +2,17 @@
 
 ## Intent
 
-Operators can see and control the work Sadoc schedules for each repository. An operator can add a recurring task by describing the work in ordinary language. The first example checks the installation instructions in the README.
+Operators define and enable runs once for the instance, choosing their repository scope in the run editor. An operator can add a recurring task by describing the work in ordinary language. The first example checks the installation instructions in the README.
 
 ## Approaches
 
-A separate prompt per repository makes one-off tasks easy but duplicates shared instructions. Shared templates with repository overrides support reuse while keeping activation, results and sandbox settings specific to each repository. Use the latter approach, as agreed. Both manual editing and assisted drafting use the same form.
+A separate prompt per repository makes one-off tasks easy but duplicates shared instructions. Instance definitions with an explicit target rule support reuse while keeping results and optional execution overrides specific to each repository. Use the latter approach, as agreed. Both manual editing and assisted drafting use the same form.
 
 ## Repository controls
 
-Show built-in and custom runs with their effective enabled state in the repository panel. Built-ins retain their current defaults and deterministic behavior. Expose existing scheduling units such as scanning, updating and monitoring with labels explaining their dependencies. Disabling a unit stops future dispatches for that repository, including already queued work, and lets active work finish. Apply the same effective configuration in service and nightly execution. The scan switch controls scheduled discovery. An enabled update may still recheck its selected candidate. The monitor switch controls follow-up on existing PRs independently. Enable a new custom template explicitly for each target repository.
+The instance Runs view lists built-in and custom definitions. The same form saves the definition, global enabled flag, and one targeting rule. All repositories includes future in-scope repositories and supports explicit exceptions. Selected repositories includes only the named repositories and may be empty. Pausing a run retains its rule. A repository detail view shows effective inclusion and results.
+
+Built-ins retain their current defaults and deterministic behavior. The scan switch controls scheduled discovery. An enabled update may still recheck its selected candidate. The monitor switch controls follow-up on existing PRs independently. Apply the same effective rule at dispatch in the service and nightly execution, including already queued work. Let active work finish.
 
 ## Custom templates and execution
 

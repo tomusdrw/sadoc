@@ -7,10 +7,10 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import defaultdict
 
 BUILTINS = {"scan": "Dependency scan", "update": "Dependency updates", "monitor": "PR monitoring"}
 _BASE = {
-    "enabled": False,
     "mode": "report",
     "verification": "",
     "allow_network": None,
@@ -27,6 +27,9 @@ RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_templates (
     id TEXT PRIMARY KEY, fields TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_activation (
+    id TEXT PRIMARY KEY, fields TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run_overrides (
     repo TEXT COLLATE NOCASE NOT NULL, id TEXT NOT NULL, fields TEXT NOT NULL,
     PRIMARY KEY (repo, id)
@@ -36,6 +39,18 @@ CREATE TABLE IF NOT EXISTS custom_executions (
     started REAL NOT NULL, result TEXT NOT NULL, PRIMARY KEY (repo, id, cycle)
 );
 """
+
+
+_UPSERT_OVERRIDE = """
+    INSERT INTO run_overrides(repo,id,fields) VALUES (?1,?2,json_patch('{}',?3))
+    ON CONFLICT(repo,id) DO UPDATE SET fields=json_patch(run_overrides.fields,?3)
+"""
+
+
+def _repo_name(repo):
+    if not isinstance(repo, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo):
+        raise ValueError("Invalid repository")
+    return repo.lower()
 
 
 def _validate(fields, allowed, *, reset=False):
@@ -66,22 +81,64 @@ class RunCatalog:
             if statement.strip():
                 conn.execute(statement)
 
-    def _templates(self):
-        templates = {
-            key: {"name": name, "prompt": "", "enabled": True} for key, name in BUILTINS.items()
-        }
+    def _runs(self, *, repo=None, key=None):
+        """Read template settings and scope membership from one SQLite snapshot."""
+        templates = {key: {"name": name, "prompt": ""} for key, name in BUILTINS.items()}
         templates["installation-guide"] = _EXAMPLE
-        for key, raw in self.conn.execute("SELECT id, fields FROM run_templates ORDER BY rowid"):
-            templates[key] = json.loads(raw)
-        return templates
+        if key is not None:
+            templates = {key: templates[key]} if key in templates else {}
+        activation = {}
+        overrides = defaultdict(dict)
+        # A repository's enabled field records membership. Old databases already
+        # encode built-in exclusions and custom inclusions in this format.
+        where_repo = (
+            "repo=:repo" if repo is not None else "json_type(fields,'$.enabled') IS NOT NULL"
+        )
+        where_key = "id=:key" if key is not None else "1"
+        query = f"""
+            SELECT id, 'template', NULL, fields FROM run_templates WHERE {where_key}
+            UNION ALL
+            SELECT id, 'activation', NULL, fields FROM run_activation WHERE {where_key}
+            UNION ALL
+            SELECT id, 'override', lower(repo), fields FROM run_overrides WHERE {where_key} AND {where_repo}
+        """
+        for run_id, source, member, raw in self.conn.execute(query, {"repo": repo, "key": key}):
+            fields = json.loads(raw)
+            if source == "template":
+                templates[run_id] = fields
+            elif source == "activation":
+                activation[run_id] = fields
+            else:
+                overrides[run_id][member] = fields
+        for run_id, fields in templates.items():
+            defaults = {**_BASE, **fields}
+            builtin = run_id in BUILTINS
+            settings = activation.get(run_id, {})
+            mode = settings.get("scope_mode", "all" if builtin else "selected")
+            active = settings.get("enabled", True)
+            run = {"id": run_id, "builtin": builtin, **defaults}
+            if repo is None:
+                members = sorted(
+                    member
+                    for member, override in overrides[run_id].items()
+                    if override["enabled"] != (mode == "all")
+                )
+                yield {**run, "enabled": active, "scope": {"mode": mode, "repos": members}}
+            else:
+                override = overrides[run_id].get(repo.lower(), {}).copy()
+                included = override.pop("enabled", mode == "all")
+                yield {
+                    **run,
+                    **override,
+                    "enabled": active and included,
+                    "defaults": {**defaults, "enabled": active and mode == "all"},
+                    "overrides": override,
+                }
+
+    def definitions(self):
+        return list(self._runs())
 
     def list(self, repo):
-        overrides = {
-            key: json.loads(raw)
-            for key, raw in self.conn.execute(
-                "SELECT id, fields FROM run_overrides WHERE repo=?", (repo,)
-            )
-        }
         latest = {
             key: json.loads(raw)
             for key, raw in self.conn.execute(
@@ -91,59 +148,73 @@ class RunCatalog:
                 (repo,),
             )
         }
-        result = []
-        for key, fields in self._templates().items():
-            defaults = {**_BASE, **fields}
-            override = overrides.get(key, {})
-            result.append(
-                {
-                    **defaults,
-                    **override,
-                    "id": key,
-                    "builtin": key in BUILTINS,
-                    "defaults": defaults,
-                    "overrides": override,
-                    "result": latest.get(key),
-                }
-            )
-        return result
+        return [{**run, "result": latest.get(run["id"])} for run in self._runs(repo=repo)]
 
     def enabled(self, repo, key):
-        row = self.conn.execute(
-            "SELECT fields FROM run_overrides WHERE repo=? AND id=?", (repo, key)
-        ).fetchone()
-        return (json.loads(row[0]) if row else {}).get("enabled", key in BUILTINS)
+        return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)
 
-    def save_template(self, key, fields):
+    def save_template(self, key, fields, *, enabled=None, scope=None):
+        builtin = key in BUILTINS
         _validate(
-            fields, {"name", "prompt", "mode", "verification", "allow_network", "allow_containers"}
+            fields,
+            set()
+            if builtin
+            else {"name", "prompt", "mode", "verification", "allow_network", "allow_containers"},
         )
-        if not all(fields.get(k) for k in ("name", "prompt")):
+        if not builtin and not all(fields.get(k) for k in ("name", "prompt")):
             raise ValueError("A name and prompt are required")
-        if key is not None and (key in BUILTINS or key not in self._templates()):
-            raise ValueError("Unknown or built-in template")
+        if key is not None and not any(self._runs(key=key)):
+            raise ValueError("Unknown template")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("Invalid value for enabled")
+        if scope is not None:
+            if (
+                not isinstance(scope, dict)
+                or set(scope) != {"mode", "repos"}
+                or scope["mode"] not in ("all", "selected")
+                or not isinstance(scope["repos"], list)
+            ):
+                raise ValueError("Invalid repository scope")
+            members = sorted({_repo_name(repo) for repo in scope["repos"]})
         if key is None:
             key = uuid.uuid4().hex
+        activation = {}
+        if enabled is not None:
+            activation["enabled"] = enabled
+        if scope is not None:
+            activation["scope_mode"] = scope["mode"]
         with self.conn:
-            self.conn.execute(
-                """INSERT INTO run_templates(id,fields) VALUES (?,?)
-                   ON CONFLICT(id) DO UPDATE SET fields=excluded.fields""",
-                (key, json.dumps(fields)),
-            )
+            if not builtin:
+                self.conn.execute(
+                    """INSERT INTO run_templates(id,fields) VALUES (?,?)
+                       ON CONFLICT(id) DO UPDATE SET fields=excluded.fields""",
+                    (key, json.dumps(fields)),
+                )
+            if activation:
+                self.conn.execute(
+                    """INSERT INTO run_activation(id,fields) VALUES (?,?)
+                       ON CONFLICT(id) DO UPDATE SET fields=json_patch(run_activation.fields,excluded.fields)""",
+                    (key, json.dumps(activation)),
+                )
+            if scope is not None:
+                self.conn.execute(
+                    """UPDATE run_overrides SET fields=json_remove(fields,'$.enabled')
+                       WHERE id=? AND json_type(fields,'$.enabled') IS NOT NULL""",
+                    (key,),
+                )
+                patch = json.dumps({"enabled": scope["mode"] == "selected"})
+                self.conn.executemany(_UPSERT_OVERRIDE, ((repo, key, patch) for repo in members))
         return key
 
     def set_override(self, repo, key, fields):
-        if not isinstance(repo, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo):
-            raise ValueError("Invalid repository")
-        if key not in self._templates():
+        repo = _repo_name(repo)
+        if not any(self._runs(repo=repo, key=key)):
             raise ValueError("Unknown run")
-        _validate(fields, {"enabled"} if key in BUILTINS else {*_BASE, "prompt"}, reset=True)
+        _validate(
+            fields, {"enabled"} if key in BUILTINS else {"enabled", *_BASE, "prompt"}, reset=True
+        )
         with self.conn:
-            self.conn.execute(
-                """INSERT INTO run_overrides(repo,id,fields) VALUES (?,?,json_patch('{}',?))
-                   ON CONFLICT(repo,id) DO UPDATE SET fields=json_patch(run_overrides.fields,?)""",
-                (repo, key, json.dumps(fields), json.dumps(fields)),
-            )
+            self.conn.execute(_UPSERT_OVERRIDE, (repo, key, json.dumps(fields)))
 
     def claim(self, repo, key, cycle):
         with self.conn:
