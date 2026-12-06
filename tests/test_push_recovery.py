@@ -102,7 +102,9 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(git, "push", Mock())
     monkeypatch.setattr(git, "has_remote_branch", Mock(return_value=False))
     state = State(tmp_path / "state.db")
+    monkeypatch.setattr("sadoc.registry.release_date", lambda *args: "2026-03-01")
     gh = Mock()
+    gh.api.return_value = []
     gh.default_branch.return_value = "main"
     gh.pr_list.return_value = []
     gh.open_pr.return_value = {"url": "https://github.com/o/r/pull/7"}
@@ -417,3 +419,13 @@ def test_toolchain_ci_repair_reports_discovery_failure(project, monkeypatch):
     alert = worker.notify.call_args.args[0]
     assert note in alert.failure_context[1]
     project.git.push.assert_called_once()
+
+
+def test_malware_listed_during_build_blocks_publication_and_retries(project):
+    advisory = [{"ghsa_id": "GHSA-1234-5678-abcd", "type": "malware"}]
+    project.gh.api.side_effect = [[], advisory, advisory]
+    assert project.run().status == "skipped"
+    assert project.session.events == ["bump", "prnote"]
+    assert project.run().status == "skipped"
+    assert project.session.events == []
+    project.gh.open_pr.assert_not_called()

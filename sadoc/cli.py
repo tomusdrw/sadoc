@@ -770,6 +770,13 @@ def main() -> int:
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(func=cmd_run)
 
+    guard = sub.add_parser(
+        "check-malware", help="check tracked update targets for confirmed malware"
+    )
+    guard.set_defaults(
+        func=lambda args, cfg, gh, state: int(bool(pipeline.Worker(cfg, gh, state).sweep_malware()))
+    )
+
     p_mon = sub.add_parser("monitor", help="watch open PRs")
     p_mon.add_argument("--json", action="store_true")
     p_mon.add_argument(

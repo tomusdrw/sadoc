@@ -52,7 +52,9 @@ def project(tmp_path, monkeypatch):
     git.commit("initial")
     monkeypatch.setattr(git, "push", Mock())
     state = State(tmp_path / "state.db")
+    monkeypatch.setattr("sadoc.registry.release_date", lambda *args: "2026-03-01")
     gh = Mock()
+    gh.api.return_value = []
     gh.default_branch.return_value = "main"
     gh.open_pr.return_value = {"url": "https://github.com/o/r/pull/7"}
     worker = Worker(Config(disable_dependabot=False), gh, state)
@@ -151,6 +153,7 @@ def test_breaking_updates_are_assessed_before_bump_and_published(project, tier, 
     }
     body = project.gh.open_pr.call_args.args[3]
     assert ASSESSMENT.strip() in body
+    assert f"| `widget` | {current} | {latest} | 2026-03-01 |" in body
     assert "before changes" in body.lower()
     assert ASSESSMENT.strip() in project.state.pr_details("o/r", 7)["agent_notes"]
     assert current in project.session.prompts["impact"]

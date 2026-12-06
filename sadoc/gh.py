@@ -414,6 +414,12 @@ class Gh:
         proc = self._invoke(args)
         return proc.returncode, (proc.stdout + proc.stderr)
 
+    def close_malware_pr(self, owner, repo, number, reason):
+        body = sanitize.scrub_text(reason)
+        if sanitize.contains_leak(body):
+            raise GhError("pull request comment contains internal detail")
+        self.run("pr", "close", str(number), "--repo", f"{owner}/{repo}", "--comment", body)
+
     def pr_merge(
         self, owner: str, repo: str, number: int, method: str = "squash", delete_branch: bool = True
     ) -> str:

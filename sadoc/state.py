@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 CREATE INDEX IF NOT EXISTS idx_deps_repo ON deps(repo);
 CREATE INDEX IF NOT EXISTS idx_prs_state ON prs(state);
+CREATE INDEX IF NOT EXISTS idx_open_pr_keys ON prs(state, repo, number) WHERE state='open';
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events(repo, ts);
 """
 
@@ -335,6 +336,13 @@ class State:
             )
             if details is not None:
                 self._write_pr_details(c, repo, number, **details)
+
+    def open_pr_page(self, after: tuple[str, int], limit: int = 100) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT repo, number FROM prs WHERE state='open' AND (repo, number) > (?, ?) "
+            "ORDER BY repo, number LIMIT ?",
+            (*after, limit),
+        ).fetchall()
 
     def open_prs(self, repo: str | None = None) -> list[sqlite3.Row]:
         if repo:

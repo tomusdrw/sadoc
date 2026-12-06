@@ -38,6 +38,7 @@ def project(tmp_path, monkeypatch):
     )
     git._run("remote", "add", "origin", str(remote))
     gh = Mock()
+    gh.api.return_value = []
     gh.pr_view.return_value = {
         "state": "OPEN",
         "mergeable": "CONFLICTING",

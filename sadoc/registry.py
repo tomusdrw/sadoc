@@ -6,12 +6,14 @@ cached on disk (JSON, keyed by ecosystem/name) so a re-scan is cheap.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import cmp_to_key
 from http.client import HTTPException
 from pathlib import Path
@@ -53,8 +55,8 @@ def _cache_get(ecosystem: str, name: str):
 
 def _cache_put(ecosystem: str, name: str, value) -> None:
     p = _cache_path(ecosystem, name)
-    p.parent.mkdir(parents=True, exist_ok=True)
     try:
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"ts": time.time(), "value": value}))
     except OSError:
         pass
@@ -114,6 +116,12 @@ def npm_latest(name: str) -> str | None:
     dist = data.get("dist-tags", {}).get("latest")
     if not dist:
         return None
+    try:
+        date = _utc_date(data["time"][dist])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    else:
+        _cache_put("release-date", _date_key("npm", name, dist), date)
     _cache_put("npm", name, dist)
     return dist
 
@@ -462,3 +470,63 @@ def latest_for(dep, gh=None) -> str | None:
     if eco == "docker":
         return docker_latest(dep.name, dep.current)
     return None
+
+
+# Package-manager toolchain pins use the same distributions as npm dependencies.
+NPM_TOOL_PACKAGES = {"npm": "npm", "yarn": "@yarnpkg/cli-dist", "pnpm": "pnpm"}
+
+
+def registry_target(ecosystem: str, name: str) -> tuple[str, str]:
+    if ecosystem == "toolchain" and name in NPM_TOOL_PACKAGES:
+        return "npm", NPM_TOOL_PACKAGES[name]
+    return ecosystem, name
+
+
+def _date_key(ecosystem: str, name: str, version: str) -> str:
+    return hashlib.sha256(json.dumps([ecosystem, name, version]).encode()).hexdigest()
+
+
+def _utc_date(timestamp: str) -> str:
+    dt = datetime.fromisoformat(timestamp)
+    if dt.tzinfo is None:
+        raise ValueError("publication timestamp has no timezone")
+    return dt.astimezone(UTC).date().isoformat()
+
+
+def release_date(ecosystem: str, name: str, version: str) -> str | None:
+    """Publication date of this exact registry version, in UTC."""
+    ecosystem, name = registry_target(ecosystem, name)
+    key = _date_key(ecosystem, name, version)
+    if cached := _cache_get("release-date", key):
+        return cached
+    package = quote(name, safe="")
+    tag = quote(version, safe="")
+    try:
+        if ecosystem == "npm":
+            url = f"https://registry.npmjs.org/{package}"
+        elif ecosystem == "crates":
+            url = f"https://crates.io/api/v1/crates/{package}/{tag}"
+        elif ecosystem == "pypi":
+            url = f"https://pypi.org/pypi/{package}/{tag}/json"
+        elif ecosystem == "go":
+            url = f"https://api.deps.dev/v3/systems/go/packages/{package}/versions/{tag}"
+        elif ecosystem == "action":
+            url = f"https://api.github.com/repos/{quote(name, safe='/')}/releases/tags/{tag}"
+        else:
+            return None
+        data = json.loads(_fetch(url, timeout=8, max_bytes=32 * 1024**2))
+        if ecosystem == "npm":
+            dates = [data["time"][version]]
+        elif ecosystem == "crates":
+            dates = [data["version"]["created_at"]]
+        elif ecosystem == "pypi":
+            dates = [f["upload_time_iso_8601"] for f in data["urls"]]
+        elif ecosystem == "go":
+            dates = [data["publishedAt"]]
+        else:
+            dates = [data["published_at"]]
+        date = min(_utc_date(d) for d in dates)
+        _cache_put("release-date", key, date)
+        return date
+    except (OSError, HTTPException, RegistryError, KeyError, TypeError, ValueError, OverflowError):
+        return None
