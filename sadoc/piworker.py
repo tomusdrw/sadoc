@@ -150,6 +150,7 @@ class PiSession:
         http_idle_timeout_s: int | None = None,
         *,
         session_suffix: str = "",
+        restrict_checkout: bool = False,
     ):
         self.cwd = str(cwd)
         self.model = model
@@ -161,6 +162,7 @@ class PiSession:
         self._events: queue.Queue = queue.Queue()
         self._reader: threading.Thread | None = None
         self._stderr: list[str] = []
+        self._restrict_checkout = restrict_checkout
         self._allow_network = allow_network
         self._scrub_env = scrub_env
         self._extra_args = extra_args or []
@@ -276,7 +278,9 @@ class PiSession:
         env["SADOC_TOOL_INSTALLER"] = str(REPO_ROOT / "extensions" / "tool_install.py")
         env["SADOC_SESSION_ID"] = self._session_id
         env["SADOC_DISCOVERY"] = "1" if self._discovery else "0"
-        if KEY_DIR.exists() or KEY_FD_ENV in os.environ:
+        if self._restrict_checkout:
+            env["SADOC_RESTRICT_CHECKOUT"] = "1"
+        if self._restrict_checkout or KEY_DIR.exists() or KEY_FD_ENV in os.environ:
             env["SADOC_APP_SANDBOX"] = "1"
         env["SADOC_REAL_HOME"] = str(Path.home())
         env["SADOC_ALLOW_NET"] = "1" if self._allow_network else "0"

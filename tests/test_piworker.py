@@ -738,3 +738,16 @@ def test_isolated_podman_cleanup_starts_from_a_public_directory(tmp_path, monkey
     session._cleanup_containers()
 
     assert [call.kwargs.get("cwd") for call in run.call_args_list] == ["/tmp", "/tmp"]
+
+
+def test_custom_checkout_restriction_without_app_key(tmp_path, monkeypatch):
+    from sadoc import piworker
+
+    monkeypatch.setattr(piworker, "KEY_DIR", tmp_path / "absent")
+    monkeypatch.delenv(piworker.KEY_FD_ENV, raising=False)
+    monkeypatch.delenv("SADOC_APP_SANDBOX", raising=False)
+    session = PiSession(
+        tmp_path, PiModel("test", "http://localhost:1", "test"), tmp_path, restrict_checkout=True
+    )
+    env = session._build_env()
+    assert env["SADOC_RESTRICT_CHECKOUT"] == env["SADOC_APP_SANDBOX"] == "1"

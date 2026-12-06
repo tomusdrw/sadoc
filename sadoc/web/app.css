@@ -2088,3 +2088,37 @@ a:focus-visible {
     display: none;
   }
 }
+
+.run-catalog { max-width: 860px; }
+.run-catalog .run-form { padding: 18px; border: 1px solid var(--rule); background: var(--paper-raised); }
+.run-list-head, .run-field-head, .run-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.run-list-head, .run-field-head { justify-content: space-between; }
+.run-list-head { margin-bottom: 12px; }
+.run-list-head h3, .run-form h3, .run-form p, .run-result p { margin: 0; }
+.run-form, .run-field, .run-assist, .run-scope { display: grid; gap: 8px; }
+.run-form { gap: 16px; }
+.run-scope { gap: 12px; min-width: 0; border: 1px solid var(--rule); padding: 12px; }
+.run-scope legend { padding: 0 4px; font-weight: 600; }
+.run-repositories { max-height: 12rem; overflow: auto; }
+.run-repository { display: block; padding: 4px 0; cursor: pointer; overflow-wrap: anywhere; }
+.run-repository[hidden] { display: none; }
+.run-targets { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.run-form h3 { font: 20px var(--font-serif); }
+.run-field, .run-field-head { font-size: 13px; }
+.run-form .field-input { width: 100%; }
+.run-form textarea { height: auto; min-width: 0; padding: 7px 9px; resize: vertical; font: inherit; line-height: 1.45; }
+[data-id] .entry-item-head { flex-wrap: wrap; overflow-wrap: anywhere; }
+.run-form :disabled { opacity: .7; }
+.run-assist { background: var(--paper-raised); border: 1px solid var(--rule); padding: 12px; }
+.run-assist .tool-btn { justify-self: start; }
+.run-assist [role="status"], .run-result { font-size: 13px; }
+.run-assist [role="status"]:empty, .entry-item .config-status:empty { display: none; }
+.run-result { margin-top: 10px; }
+.run-result p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-result summary { cursor: pointer; }

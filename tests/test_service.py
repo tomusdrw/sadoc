@@ -1,5 +1,7 @@
 import json
 import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -97,7 +99,7 @@ def test_refresh_only_dispatches_in_scope_prs(monkeypatch, tmp_path):
     assert not daemon.tick()
     args, kwargs = daemon.queue.sync.call_args
     assert args[1] == [("o/in", 2)]
-    assert kwargs == {"priorities": {"o/in": 7}}
+    assert kwargs["priorities"] == {"o/in": 7}
     state.close()
 
 
@@ -380,3 +382,229 @@ def test_sweep_resumes_unchecked_rows_after_deadline(tmp_path, monkeypatch):
     assert daemon.refresh_prs() == {"failed": 0, "skipped": 1}
     assert [c.args[2] for c in worker.gh.pr_status.call_args_list] == [1, 2]
     state.close()
+
+
+def test_disabled_update_discards_an_existing_claim_before_detection(tmp_path):
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        queue = Queue(state.conn)
+        queue.sync(["o/r"], [], 0)
+        queue.scanned(queue.claim(0, None, True), [("a", 30, {})], 900, 1, "active")
+        job = queue.claim(2, None, True)
+        RunCatalog(state.conn).set_override("o/r", "update", {"enabled": False})
+        service.Service(worker, queue).execute(job)
+        assert [row["kind"] for row in queue.status(2)] == ["scan"]
+        worker.detect_repo.assert_not_called()
+
+
+def test_custom_runs_follow_local_day_and_react_to_dashboard_edits(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from sadoc.run_catalog import RunCatalog
+
+    state = State(tmp_path / "state.db")
+    cfg = Config(max_prs_per_night=0)
+    cfg.service = replace(cfg.service, timezone=ZoneInfo("Pacific/Honolulu"))
+    worker = Mock(cfg=cfg, state=state)
+    daemon = service.Service(worker, Queue(state.conn))
+    daemon.entries = {"o/app": {"repo": "o/app"}}
+    daemon.refresh_at = float("inf")
+    catalog = RunCatalog(state.conn)
+    catalog.set_override("o/app", "scan", {"enabled": False})
+    clock = [service.datetime.fromisoformat("2026-03-10T09:59:00+00:00").timestamp()]
+    monkeypatch.setattr(service.time, "time", lambda: clock[0])
+    calls = []
+
+    def execute(_worker, entry, run, cycle, *, before_publish):
+        calls.append((entry["repo"], run["id"], cycle))
+        assert catalog.claim(entry["repo"], run["id"], cycle)
+        catalog.finish(entry["repo"], run["id"], cycle, {"status": "report"})
+        return {"status": "report"}
+
+    monkeypatch.setattr("sadoc.custom_runs.execute", execute)
+    assert not daemon.tick()
+    with sqlite3.connect(state.path) as db:
+        RunCatalog(db).set_override("o/app", "installation-guide", {"enabled": True})
+    assert daemon.tick()
+    assert not daemon.tick()
+    clock[0] += 120
+    assert daemon.tick()
+    assert calls == [
+        ("o/app", "installation-guide", "2026-03-09"),
+        ("o/app", "installation-guide", "2026-03-10"),
+    ]
+    state.close()
+
+
+def test_saved_settings_clear_pending_work_while_the_service_window_is_closed(
+    tmp_path, monkeypatch
+):
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        daemon.entries = {"o/r": {"repo": "o/r"}}
+        daemon.refresh_at = float("inf")
+        daemon.queue.sync(daemon.entries, [], service.time.time() + 86400)
+        assert not daemon.tick()
+        monkeypatch.setattr(service.planner, "remaining_window", lambda cfg, now: 0)
+        with sqlite3.connect(state.path) as db:
+            RunCatalog(db).set_override("o/r", "scan", {"enabled": False})
+        assert not daemon.tick()
+        assert daemon.queue.status(service.time.time()) == []
+        assert daemon.request_run("scan:o/r") is None
+
+
+def test_overnight_custom_run_uses_the_opening_date_and_keeps_calendar_pr_budget(
+    tmp_path, monkeypatch
+):
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        cfg = Config(max_prs_per_night=1)
+        cfg.service = replace(
+            cfg.service, start=time(22), end=time(2), timezone=ZoneInfo("Europe/Warsaw")
+        )
+        worker = Mock(cfg=cfg, state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        daemon.entries = {"o/app": {"repo": "o/app"}}
+        daemon.refresh_at = float("inf")
+        catalog = RunCatalog(state.conn)
+        catalog.set_override("o/app", "scan", {"enabled": False})
+        catalog.set_override("o/app", "installation-guide", {"enabled": True})
+        calls = []
+
+        def execute(_worker, entry, run, cycle, *, before_publish):
+            calls.append(cycle)
+            assert catalog.claim(entry["repo"], run["id"], cycle)
+            catalog.finish(entry["repo"], run["id"], cycle, {"status": "report"})
+            return {"status": "report"}
+
+        monkeypatch.setattr("sadoc.custom_runs.execute", execute)
+
+        def at(instant):
+            now = service.datetime.fromisoformat(instant).timestamp()
+            monkeypatch.setattr(service.time, "time", lambda: now)
+            return now
+
+        previous = at("2026-10-24T23:59:00+02:00")
+        assert daemon.tick()
+        daemon.reserve_submission()
+        assert not daemon.budget_available(previous)
+        after_midnight = at("2026-10-25T00:01:00+02:00")
+        assert daemon.budget_available(after_midnight)
+        assert not daemon.tick()
+        at("2026-10-25T22:00:00+01:00")
+        assert daemon.tick()
+        assert calls == ["2026-10-24", "2026-10-25"]
+
+
+def test_disabled_scan_recheck_ignores_new_dependency_in_same_queued_manifest(tmp_path):
+    from sadoc.run_catalog import RunCatalog
+
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        existing, new = (
+            Update("o/a", "package.json", "npm", name, "", "", "1", "2", "major", None)
+            for name in ("known", "fresh")
+        )
+        worker.detect_repo.return_value = [existing, new]
+        worker.build_groups.side_effect = group_updates
+        worker.overlapping_pr.return_value = None
+        queue = Queue(state.conn)
+        queue.sync(["o/a"], [], 0)
+        queue.scanned(
+            queue.claim(0, None, True),
+            service._pending_groups(group_updates([existing])),
+            900,
+            1,
+            "active",
+        )
+        state.record_dep("o/a", existing.as_dict())
+        RunCatalog(state.conn).set_override("o/a", "scan", {"enabled": False})
+        service.Service(worker, queue).execute(queue.claim(2, None, True))
+        assert [u.name for u in worker.process_repo.call_args.args[3]] == ["known"]
+
+
+def test_instance_scope_dispatches_for_new_repositories_and_removes_exceptions(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        fields = {"name": "Installation", "prompt": "Check the installation instructions"}
+        scope = {"mode": "all", "repos": ["org/archive"]}
+        key = daemon.catalog.save_template(None, fields, enabled=True, scope=scope)
+        daemon.entries = {"org/app": {}, "org/archive": {}}
+
+        def queued():
+            daemon._sync_queue(10, "2026-03-10")
+            return {j["repo"] for j in daemon.queue.status(10) if j["kind"] == "custom"}
+
+        assert queued() == {"org/app"}
+        daemon.entries["org/new"] = {}
+        assert queued() == {"org/new", "org/app"}
+        daemon.catalog.save_template(
+            key, fields, enabled=True, scope={"mode": "selected", "repos": ["org/archive"]}
+        )
+        assert queued() == {"org/archive"}
+
+
+def test_reconciliation_checks_requested_cycle_even_with_a_newer_result(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        daemon = service.Service(Mock(cfg=Config(), state=state), Queue(state.conn))
+        repo, key = "org/app", "installation-guide"
+        daemon.entries = {repo: {}}
+        daemon.catalog.set_override(repo, key, {"enabled": True})
+        for cycle in ("2026-03-10", "2026-03-11"):
+            assert daemon.catalog.claim(repo, key, cycle)
+            daemon.catalog.finish(repo, key, cycle, {"status": "report"})
+
+        # A window change can move the effective cycle back one day.
+        daemon._sync_queue(10, "2026-03-10")
+        assert all(job["kind"] != "custom" for job in daemon.queue.status(10))
+        daemon._sync_queue(10, "2026-03-12")
+        assert any(job["kind"] == "custom" for job in daemon.queue.status(10))
+
+
+def test_reconciliation_reads_catalog_once_for_the_whole_scope(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        daemon = service.Service(Mock(cfg=Config(), state=state), Queue(state.conn))
+        daemon.entries = {f"org/App{i}": {} for i in range(50)}
+        daemon.catalog.set_override("org/app3", "installation-guide", {"enabled": True})
+        daemon.catalog.set_override("org/app7", "installation-guide", {"enabled": True})
+        daemon.catalog.claim("org/app7", "installation-guide", "2026-03-10")
+        statements = []
+        state.conn.set_trace_callback(statements.append)
+        daemon._sync_queue(10, "2026-03-10")
+        state.conn.set_trace_callback(None)
+        assert [j["repo"] for j in daemon.queue.status(10) if j["kind"] == "custom"] == ["org/App3"]
+        catalog_reads = [
+            sql for sql in statements if "run_templates" in sql or "custom_executions" in sql
+        ]
+        assert len(catalog_reads) == 1
+
+
+def test_restart_skips_claimed_preview_but_allows_real_run(tmp_path):
+    from sadoc.run_catalog import RunCatalog
+
+    db = tmp_path / "state.db"
+    repo, key, cycle = "org/app", "installation-guide", "2026-03-10"
+    with closing(State(db)) as state:
+        catalog = RunCatalog(state.conn)
+        catalog.set_override(repo, key, {"enabled": True})
+        assert catalog.claim(repo, key, cycle, dry_run=True)
+
+    with closing(State(db)) as state:
+        worker = Mock(cfg=Config(dry_run=True), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        daemon.entries = {repo: {}}
+        daemon._sync_queue(10, cycle)
+        assert all(job["kind"] != "custom" for job in daemon.queue.status(10))
+        worker.cfg.dry_run = False
+        daemon._sync_queue(10, cycle)
+        assert any(job["kind"] == "custom" for job in daemon.queue.status(10))

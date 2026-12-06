@@ -34,12 +34,13 @@ if __package__ in (None, ""):  # running as a script
 
 from sadoc import alerts as alerts_mod  # noqa: E402
 from sadoc import config as config_mod  # noqa: E402
-from sadoc import detect, ecosystems, pipeline, release_check, workspaces  # noqa: E402
+from sadoc import detect, ecosystems, pipeline, planner, release_check, workspaces  # noqa: E402
 from sadoc.config import ModelSpec  # noqa: E402
 from sadoc.gh import Gh, GhError  # noqa: E402
 from sadoc.github_app import GitHubApp, GitHubAppError, protect_key_descriptor  # noqa: E402
 from sadoc.notify import ConsoleBackend, Notifier, NotifyError, NullBackend, build_backend  # noqa: E402
 from sadoc.piworker import PiError, container_runtime_command  # noqa: E402
+from sadoc.run_catalog import RunCatalog  # noqa: E402
 from sadoc.state import State  # noqa: E402
 
 
@@ -184,8 +185,11 @@ def cmd_scan(args, cfg, gh, state) -> int:
         cfg, gh, state, log=_log, notifier=_make_notifier(cfg, state, cfg.dry_run)
     )
 
+    catalog = RunCatalog(state.conn)
     total = 0
     for entry in scoped:
+        if not catalog.enabled(entry["repo"], "scan"):
+            continue
         owner, name = entry["owner"], name_of(entry)
         repo = entry["repo"]
         # Say so when a repository uses something Sadoc cannot update, rather
@@ -245,8 +249,10 @@ def cmd_scope(args, cfg, gh, state) -> int:
 
 
 # -------------------------------------------------------------------- run
-def _run_group(worker, entry, group, log):
+def _run_group(worker, entry, group, log, *, before_publish=None):
     owner, name, repo = entry["owner"], entry["name"], entry["repo"]
+    if not RunCatalog(worker.state.conn).enabled(repo, "update"):
+        return None
     try:
         existing = worker.overlapping_pr(owner, name, group)
     except Exception as exc:  # noqa: BLE001
@@ -262,7 +268,9 @@ def _run_group(worker, entry, group, log):
         f"--- {repo} tier {group.tier}: {len(group.updates)} updates "
         f"({', '.join(group.manifests[:4])})"
     )
-    result = worker.process_repo(owner, name, group.tier, group.updates, group=group)
+    result = worker.process_repo(
+        owner, name, group.tier, group.updates, group=group, before_publish=before_publish
+    )
     log(f"    -> {result.status} {result.detail or result.pr_url}")
     return result
 
@@ -277,11 +285,12 @@ def _run_pool(coordinator, candidates, budget, deadline):
         and (group.tier != pipeline.TIER_C or cfg.tier_c_security)
     ]
     if not jobs:
-        return []
+        return [], 0
 
     # A reservation is held from dispatch until the group returns. A submitted
     # PR consumes it even when GitHub's response is lost or CI follow-up fails.
-    reservations = BoundedSemaphore(max(0, min(budget, 5)))
+    submitted = 0
+    reservations = BoundedSemaphore(max(0, budget))
     pending = dict(enumerate(jobs))
     available = set(range(1, cfg.run_workers + 1))
     active_repos = set()
@@ -345,7 +354,9 @@ def _run_pool(coordinator, candidates, budget, deadline):
                 slot, index, repo, progress = running.pop(future)
                 available.add(slot)
                 active_repos.remove(repo)
-                if not progress.pr_submitted:
+                if progress.pr_submitted:
+                    submitted += 1
+                else:
                     reservations.release()
                 try:
                     result = future.result()
@@ -370,10 +381,11 @@ def _run_pool(coordinator, candidates, budget, deadline):
                         )
                 if result is not None:
                     results[index] = result
-    return [results[index] for index in sorted(results)]
+    return [results[index] for index in sorted(results)], submitted
 
 
 def cmd_run(args, cfg, gh, state) -> int:
+    cycle = planner.custom_cycle(cfg, datetime.now(cfg.service.timezone).timestamp(), nightly=True)
     deadline = getattr(args, "deadline", None)
     try:
         deadline_label = time.strftime("%H:%M", time.localtime(deadline)) if deadline else "none"
@@ -387,19 +399,6 @@ def cmd_run(args, cfg, gh, state) -> int:
     worker = pipeline.Worker(
         cfg, gh, state, log=_log, notifier=_make_notifier(cfg, state, cfg.dry_run)
     )
-    models = None
-    if cfg.run_workers > 1:
-        models = [cfg.model_for("bump"), cfg.model_for("migrate"), cfg.discovery_model]
-        slot_models = models
-        if (
-            worker.notifier
-            and not cfg.dry_run
-            and not isinstance(worker.notifier.backend, NullBackend)
-        ):
-            slot_models = [*models, cfg.model_for("diagnose")]
-        if not _check_model_slots(cfg, slot_models):
-            _log("not starting: the model slot requirement is not met")
-            return 1
     scoped = detect.resolve_scope(cfg, gh, state)
     if args.repo:
         scoped = [s for s in scoped if s["name"] == args.repo]
@@ -407,9 +406,53 @@ def cmd_run(args, cfg, gh, state) -> int:
             _log(f"repo '{args.repo}' is not in scope")
             return 1
 
+    catalog = RunCatalog(state.conn)
+    candidates = _update_candidates(worker, scoped, catalog)
+    budget = args.max_prs if args.max_prs is not None else cfg.max_prs_per_night
+    if cfg.run_workers > 1:
+        budget = min(budget, 5)
+    results, submitted, opened = [], 0, 0
+    ready = True
+    if candidates or not scoped:
+        ready = _update_models_ready(worker)
+        if ready and cfg.run_workers > 1:
+            try:
+                results, submitted = _run_pool(worker, candidates, budget, deadline)
+            except (OSError, workspaces.WorkspaceError) as exc:
+                _log(f"parallel run failed; PR submission count unknown: {exc}", level="error")
+                # Cleanup can fail after publication, leaving the remaining budget unknown.
+                submitted = budget
+                ready = False
+                opened = None
+            else:
+                opened = sum(
+                    result.status == "pr_opened" or bool(result.pr_url) for result in results
+                )
+        elif ready:
+            results, submitted, opened = _run_sequential(worker, candidates, budget, deadline)
+
+    custom_results, custom_ready = _run_custom(
+        worker, scoped, catalog, cycle, budget - submitted, deadline
+    )
+    if opened is not None:
+        opened += sum(result["status"] == "pr_opened" for result in custom_results)
+    _report_run(args, opened, [r.__dict__ for r in results] + custom_results)
+    return 0 if ready and custom_ready else 1
+
+
+def _update_candidates(worker, scoped, catalog):
+    state, gh = worker.state, worker.gh
     # Rank: security first, then how much is outdated, then staleness.
     candidates = []
     for entry in scoped:
+        repo = entry["repo"]
+        if not catalog.enabled(repo, "update"):
+            continue
+        known = None
+        if not catalog.enabled(repo, "scan"):
+            known = {(r["manifest"], r["name"]) for r in state.outdated_deps(repo)}
+            if not known:
+                continue
         try:
             updates = worker.detect_repo(
                 entry["owner"], entry["name"], gh.default_branch(entry["owner"], entry["name"])
@@ -424,6 +467,8 @@ def cmd_run(args, cfg, gh, state) -> int:
             state.log(f"scan failed: {detail}", repo=entry["repo"], level="error")
             worker.notify(alerts_mod.failure(entry["repo"], "detection", detail))
             continue
+        if known is not None:
+            updates = [u for u in updates if (u.manifest, u.name) in known]
         if not updates:
             continue
         groups = worker.build_groups(updates)
@@ -436,25 +481,42 @@ def cmd_run(args, cfg, gh, state) -> int:
     candidates.sort(key=lambda x: -x[0])
     _log(f"{len(candidates)} repos have outdated dependencies")
 
-    models_ready = _check_models(cfg) if models is None else _check_models(cfg, models)
-    if not models_ready:
-        _log("not starting: the model is not answering")
-        return 1
+    return candidates
 
-    budget = args.max_prs if args.max_prs is not None else cfg.max_prs_per_night
+
+def _update_models_ready(worker):
+    cfg = worker.cfg
+    models = None
     if cfg.run_workers > 1:
-        try:
-            results = _run_pool(worker, candidates, budget, deadline)
-        except (OSError, workspaces.WorkspaceError) as exc:
-            _log(f"parallel run could not use its work directories: {exc}", level="error")
-            return 1
-        opened = sum(result.status == "pr_opened" or bool(result.pr_url) for result in results)
-        return _report_run(args, opened, results)
+        models = [cfg.model_for("bump"), cfg.model_for("migrate"), cfg.discovery_model]
+        slot_models = models
+        if (
+            worker.notifier
+            and not cfg.dry_run
+            and not isinstance(worker.notifier.backend, NullBackend)
+        ):
+            slot_models = [*models, cfg.model_for("diagnose")]
+        if not _check_model_slots(cfg, slot_models):
+            _log("not starting: the model slot requirement is not met")
+            return False
+    ready = _check_models(cfg) if models is None else _check_models(cfg, models)
+    if not ready:
+        _log("not starting: the model is not answering")
+    return ready
+
+
+def _run_sequential(worker, candidates, budget, deadline):
+    cfg = worker.cfg
+    submitted = 0
+
+    def reserve():
+        nonlocal submitted
+        submitted += 1
 
     opened = 0
     results = []
     for priority, entry, groups in candidates:
-        if opened >= budget:
+        if submitted >= budget:
             _log("PR budget reached, stopping")
             break
         if deadline and time.time() >= deadline:
@@ -463,25 +525,62 @@ def cmd_run(args, cfg, gh, state) -> int:
         repo = entry["repo"]
         _log(f"{repo}: priority {priority}, {len(groups)} group(s)")
         for group in groups:
-            if opened >= budget:
+            if submitted >= budget:
                 break
             if group.tier == pipeline.TIER_B and not cfg.tier_b_major:
                 continue
             if group.tier == pipeline.TIER_C and not cfg.tier_c_security:
                 continue
-            res = _run_group(worker, entry, group, _log)
+            res = _run_group(worker, entry, group, _log, before_publish=reserve)
             if res is None:
                 continue
             results.append(res)
             if res.status == "pr_opened":
                 opened += 1
-    return _report_run(args, opened, results)
+    return results, submitted, opened
+
+
+def _run_custom(worker, scoped, catalog, cycle, budget, deadline):
+    from sadoc.custom_runs import execute
+
+    results = []
+    checked_model = False
+
+    def reserve():
+        nonlocal budget
+        if budget <= 0:
+            raise RuntimeError("nightly pull request budget exhausted")
+        budget -= 1
+
+    entries = {entry["repo"]: entry for entry in scoped}
+    dry_run = worker.cfg.dry_run
+    for repo, candidate in catalog.for_cycle_many(entries, cycle, dry_run=dry_run):
+        if candidate["builtin"] or not candidate["enabled"]:
+            continue
+        if deadline and time.time() >= deadline:
+            return results, True
+        # Earlier work can outlive a settings edit. Load the effective
+        # prompt, activation and mode together at the point of dispatch.
+        run = next(catalog.for_cycle(repo, cycle, key=candidate["id"], dry_run=dry_run), None)
+        if not run or not run["enabled"]:
+            continue
+        if run["mode"] == "pr" and not dry_run and budget <= 0:
+            continue
+        if not checked_model:
+            if not _check_models(worker.cfg, [worker.cfg.base_model]):
+                return results, False
+            checked_model = True
+        result = execute(worker, entries[repo], run, cycle, before_publish=reserve)
+        results.append({**result, "repo": repo, "run_id": run["id"]})
+        _log(f"{run['name']}: {result['status']}", repo=repo)
+    return results, True
 
 
 def _report_run(args, opened, results):
-    _log(f"opened {opened} PR(s)")
+    if opened is not None:
+        _log(f"opened {opened} PR(s)")
     if args.json:
-        print(json.dumps([r.__dict__ for r in results], indent=2, default=str))
+        print(json.dumps(results, indent=2, default=str))
     return 0
 
 
@@ -495,7 +594,10 @@ def cmd_monitor(args, cfg, gh, state) -> int:
         _log("no open PRs tracked")
         return 0
     deadline = getattr(args, "deadline", None)
+    catalog = RunCatalog(state.conn)
     for row in prs:
+        if not catalog.enabled(row["repo"], "monitor"):
+            continue
         if deadline and time.time() >= deadline:
             _log("past the deadline, stopping the monitor pass")
             break

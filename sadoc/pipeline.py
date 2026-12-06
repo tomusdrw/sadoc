@@ -502,7 +502,9 @@ class Worker:
         return None
 
     @contextmanager
-    def prepare_clone(self, owner: str, repo: str, branch: str) -> Iterator[Git]:
+    def prepare_clone(
+        self, owner: str, repo: str, branch: str, *, private_metadata: bool = False
+    ) -> Iterator[Git]:
         checkout = (
             self._pool_checkout(owner, repo)
             if self._pool_checkout
@@ -510,14 +512,18 @@ class Worker:
         )
         with checkout as dest:
             url = f"https://github.com/{owner}/{repo}.git"
-            if self.cfg.github_app_id:
-                # App-authenticated Git never follows the checkout's .git pointer.
+            if self.cfg.github_app_id or private_metadata:
+                # Keep orchestrator Git operations independent of edits to the checkout's .git.
                 with TemporaryDirectory(prefix="sadoc-git-", dir="/tmp") as private:
                     git = Git(
                         dest,
-                        github_token=self.gh.app.token,
+                        github_token=self.gh.app.token if self.cfg.github_app_id else None,
                         git_dir=Path(private).resolve(),
-                        commit_identity=lambda: self.gh.app_commit_identity,
+                        commit_identity=(
+                            (lambda: self.gh.app_commit_identity)
+                            if self.cfg.github_app_id
+                            else None
+                        ),
                     )
                     git.clone(url, branch)
                     if self.cfg.allow_containers and (

@@ -91,6 +91,9 @@
           <button class="index-tab" data-view="config" type="button">
             <span class="index-label">Configuration</span>
           </button>
+          <button class="index-tab" data-view="runs" type="button">
+            <span class="index-label">Runs</span>
+          </button>
         </div>
         <div class="index-sub mono" id="topbar-sub"></div>
       </nav>
@@ -205,6 +208,7 @@
               <button class="kind-btn active" data-qkind="all" type="button">All</button>
               <button class="kind-btn" data-qkind="update" type="button">Update</button>
               <button class="kind-btn" data-qkind="monitor" type="button">Monitor</button>
+              <button class="kind-btn" data-qkind="custom" type="button">Custom</button>
               <button class="kind-btn" data-qkind="scan" type="button">Scan</button>
             </div>
             <input class="field-input" id="queue-search" type="search" placeholder="Filter repo, reason… (/)">
@@ -331,11 +335,14 @@
           </section>
         </div>
       </section>
+      <section class="view" id="view-runs" aria-label="Runs">
+        <div class="run-catalog" id="run-catalog"></div>
+      </section>
     </main>
 
     <span id="view-title" class="sr-only" aria-live="polite">Ledger</span>
     <footer class="folio-foot mono">
-      <span>Keys: <kbd>1</kbd>–<kbd>6</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
+      <span>Keys: <kbd>1</kbd>–<kbd>7</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
     </footer>
   </div>
 
@@ -373,6 +380,7 @@
   </div>
 
   <script src="/assets/markdown.js" defer></script>
+  <script src="/assets/runs.js" defer></script>
   <script src="/assets/config.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </body>

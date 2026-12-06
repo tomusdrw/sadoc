@@ -14,7 +14,23 @@ Two jobs:
 
 from __future__ import annotations
 
+import os
 import re
+
+_CREDENTIAL = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    r"|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
+)
+
+
+def contains_credentials(text: str, secret_names: set[str]) -> bool:
+    if _CREDENTIAL.search(text):
+        return True
+    return any(
+        value and value in text
+        for key, value in os.environ.items()
+        if key in secret_names or key.endswith("_API_KEY")
+    )
 
 
 def strip_terminal_sequences(text: str) -> str:

@@ -750,3 +750,20 @@ the next scan deadline. Overlap with an existing PR defers the update.
 Keep claim release, completion and retry paths together when adding a job type.
 Job-local build discovery state is reset between jobs. The advisory cache spans
 jobs for its 24-hour TTL, and a failed lookup can be retried on the next job.
+
+### Instance run definitions and scheduling
+
+The Runs page writes through `RunEditor` in `sadoc/ui_config.py`. Both
+schedulers resolve the effective settings through `RunCatalog` in
+`sadoc/run_catalog.py`. An all-repositories rule stores exceptions, so a newly
+discovered in-scope repository is included automatically. A selected-repositories
+rule stores inclusions. The instance enabled flag gates either rule. Saving the
+template, flag and repository selection uses one SQLite transaction and preserves
+repository-specific prompt, verification and sandbox overrides.
+
+`RunCatalog.list(repo)` supplies the dashboard with the latest result.
+`RunCatalog.for_cycle(repo, cycle)` checks the specific work window when building
+the queue and again at dispatch. A cycle uses the opening date of its window,
+which can differ from today's date after midnight. An atomic claim in
+`sadoc/custom_runs.py` prevents concurrent schedulers from executing the same
+repository, run and cycle twice. A preview stores its claim and result separately, so a service restart skips a completed preview while a real run can still claim the same cycle.

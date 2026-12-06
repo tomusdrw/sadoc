@@ -35,6 +35,7 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  let runsView;
   const loadConfig = window.SadocConfigEditor.init(showAuthGate);
 
   function esc(val) {
@@ -119,6 +120,7 @@
   }
 
   function kindStamp(kind, priorityLabel) {
+    if (kind === "custom") return stamp("custom", "violet");
     if (kind === "monitor") return stamp("monitor", "info");
     if (kind === "scan") return stamp("scan", "muted");
     if (priorityLabel === "security") return stamp("security", "danger");
@@ -253,7 +255,10 @@
         showAuthGate();
         throw new Error("Authentication required");
       }
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        const error = await resp.json().catch(() => ({}));
+        throw new Error(error.error || `HTTP ${resp.status}`);
+      }
       return await resp.json();
     } finally {
       clearTimeout(timer);
@@ -312,6 +317,10 @@
       else if (state.view === "repos") await refreshRepos();
       else if (state.view === "logs") await refreshActivitySubtab();
       else if (state.view === "config") await loadConfig();
+      else if (state.view === "runs") {
+        runsView ??= window.SadocRuns.init($("run-catalog"), null, apiJson, esc, () => state.view === "runs");
+        await runsView.refresh();
+      }
       if (state.lastSyncAt) {
         $("last-sync").textContent = `Synced ${fmtClock(state.lastSyncAt)}`;
       }
@@ -1127,6 +1136,7 @@
 
     const tabs = [
       { id: "deps", label: `Outdated (${deps.length})` },
+      { id: "runs", label: "Scheduled runs" },
       { id: "setup", label: "Build Recipe" },
       { id: "work", label: `Queue & PRs (${jobs.length + prs.length})` },
       { id: "history", label: `History (${attempts.length})` },
@@ -1166,6 +1176,13 @@
           ` : `<div class="empty-state">No outdated dependencies detected.</div>`}
         </div>
       `;
+    } else if (tab === "runs") {
+      const drawer = state.drawer;
+      const root = document.createElement("section");
+      $("drawer-body").replaceChildren(root);
+      const repoRuns = window.SadocRuns.init(root, r.repo, apiJson, esc,
+        () => root.isConnected && state.drawer === drawer && drawer.tab === "runs");
+      repoRuns.refresh();
     } else if (tab === "setup") {
       $("drawer-body").innerHTML = setup ? `
         <dl class="spec-list">
@@ -1324,7 +1341,7 @@
   }
 
   // ---- VIEW SWITCHING & EVENTS ----
-  const VIEW_ORDER = ["overview", "queue", "prs", "repos", "logs", "config"];
+  const VIEW_ORDER = ["overview", "queue", "prs", "repos", "logs", "config", "runs"];
   const VIEW_TITLES = {
     overview: "Ledger",
     queue: "Queue",
@@ -1332,9 +1349,14 @@
     repos: "Repositories",
     logs: "Chronicle",
     config: "Configuration",
+    runs: "Runs",
   };
 
   function switchView(view, subtab = null) {
+    if (state.view !== view) {
+      closeDrawer();
+      if (state.view === "runs") runsView?.leave();
+    }
     state.view = view;
     document.querySelectorAll(".index-tab").forEach((b) => {
       const isActive = b.dataset.view === view;
@@ -1603,7 +1625,7 @@
         if (el && !el.classList.contains("hidden")) el.focus();
       } else if (ev.key === "r") {
         manualRefresh();
-      } else if (ev.key >= "1" && ev.key <= "6") {
+      } else if (ev.key >= "1" && ev.key <= "7") {
         const nextView = VIEW_ORDER[Number(ev.key) - 1];
         if (nextView) switchView(nextView);
       }

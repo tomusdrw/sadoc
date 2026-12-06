@@ -459,6 +459,34 @@ default. This option requires pi with `chatTemplateKwargs` support.
 If only some of your model endpoints support this field, set it in the task
 tables for those endpoints and leave it unset in `[model]`.
 
+### Instance runs
+
+Open **Runs** in the dashboard to manage built-in and custom runs for the
+instance. Each run has an enabled switch and one repository selection rule:
+
+- **All repositories** includes every repository in Sadoc’s scope, including
+  repositories discovered later. Select exceptions to skip individual repositories.
+- **Selected repositories** runs only on the repositories you choose.
+
+Disabling a run pauses it across the instance and preserves its selection.
+Dependency scanning, dependency updates and PR monitoring initially cover
+all in-scope repositories. For example, choose **All in-scope repositories** and
+check `example/archive` under **Exclude repositories** to cover future projects
+while skipping that repository.
+
+To add a custom run, enter its name and prompt, or edit the installation
+instructions example. The drafting assistant uses pi and the configured base
+model to turn a description into an editable prompt. Choose the repository
+scope, output (report or pull request), optional verification and sandbox settings
+before saving. Network and container access remain subject to the operator’s policy.
+
+A requested verification must pass before Sadoc publishes changes. Custom PRs
+support inspectable text files up to 2 MB per changed file. Dependency version
+changes use the built-in update run. Each repository’s detail view shows its
+effective runs and results. A custom run in dry-run mode is previewed once
+per repository and work window, even across restarts. A regular run can still
+execute in the same window and publish its result.
+
 ### Parallel nightly updates
 
 Keep `workers = 1` while rolling out `reasoning_effort` and `[timeouts]`. Measure
