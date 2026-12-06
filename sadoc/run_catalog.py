@@ -204,6 +204,7 @@ class RunCatalog:
                 )
                 patch = json.dumps({"enabled": scope["mode"] == "selected"})
                 self.conn.executemany(_UPSERT_OVERRIDE, ((repo, key, patch) for repo in members))
+                self.conn.execute("DELETE FROM run_overrides WHERE id=? AND fields='{}'", (key,))
         return key
 
     def set_override(self, repo, key, fields):
