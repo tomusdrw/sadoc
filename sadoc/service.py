@@ -199,12 +199,16 @@ class Service:
                 (self._day(now),),
             )
 
-    def _groups(self, repo):
+    def _groups(self, repo, *, known_only=False):
+        known = None
+        if known_only:
+            known = {(r["manifest"], r["name"]) for r in self.state.outdated_deps(repo)}
+            if not known:
+                return [], []
         owner, name = repo.split("/")
         branch = self.worker.gh.default_branch(owner, name)
         updates = self.worker.detect_repo(owner, name, branch)
-        if not self.catalog.enabled(repo, "scan"):
-            known = {(r["manifest"], r["name"]) for r in self.state.outdated_deps(repo)}
+        if known is not None:
             updates = [u for u in updates if (u.manifest, u.name) in known]
         if len(updates) < self.cfg.min_outdated_count:
             return updates, []
@@ -297,7 +301,7 @@ class Service:
         else:
             # A queued group can outlive a merge, registry release or configuration edit.
             # Rebuild its targets against today's default branch before editing any files.
-            _, groups = self._groups(repo)
+            _, groups = self._groups(repo, known_only=not self.catalog.enabled(repo, "scan"))
             owner, name = repo.split("/")
             group = next((g for g in groups if _group_payload(g) == payload), None)
             if group is None:
