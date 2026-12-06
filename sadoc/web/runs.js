@@ -70,6 +70,7 @@
     let repos;
     let revision = 0;
     let generation = 0;
+    let pendingSave;
     const post = (action, data) => api("/api/runs/" + action, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Sadoc-Action": "config"},
       body: JSON.stringify(data),
@@ -124,6 +125,7 @@
 
     function edit(run) {
       ++revision;
+      let runId = run?.id ?? null;
       const local = Boolean(repo);
       const defaults = (local ? run.defaults : run) || {name: "", prompt: "", verification: "", mode: "report",
         allow_network: null, allow_containers: null};
@@ -207,6 +209,9 @@
       };
       form.onsubmit = async (event) => {
         event.preventDefault();
+        const seq = revision;
+        const save = form.querySelector('[type="submit"]');
+        if (pendingSave === save) return;
         const fields = {};
         if (!local && !run?.builtin) fields.name = input("name").value;
         for (const key of keys) {
@@ -217,18 +222,25 @@
           if (local && inherit(key).checked) value = null;
           if (!local || value !== (run.overrides[key] ?? null)) fields[key] = value;
         }
-        const save = form.querySelector('[type="submit"]');
+        pendingSave = save;
         save.disabled = true;
         try {
-          if (local) await post("override", {repo, id: run.id, fields});
-          else await post("template", {id: run?.id ?? null, fields, enabled: input("enabled").checked, scope: getScope()});
-          if (form.isConnected) {
-            root.replaceChildren();
-            if (active()) await list();
+          // A retained editor must use the committed ID and overrides on its next save.
+          if (local) {
+            await post("override", {repo, id: runId, fields});
+            Object.assign(run.overrides, fields);
+          } else {
+            const result = await post("template", {id: runId, fields, enabled: input("enabled").checked, scope: getScope()});
+            runId = result.id;
           }
+          if (!active() || !form.isConnected || seq !== revision) return;
+          root.replaceChildren();
+          await list();
         } catch (error) {
-          form.querySelector("[data-save-status]").textContent = error.message;
-          save.disabled = false;
+          if (active() && form.isConnected && seq === revision) form.querySelector("[data-save-status]").textContent = error.message;
+        } finally {
+          if (pendingSave === save) pendingSave = null;
+          if (active() && form.isConnected) save.disabled = false;
         }
       };
     }
@@ -281,7 +293,9 @@
 
     return {
       refresh() {
-        if (!root.querySelector("form")) return list();
+        const save = root.querySelector('form [type="submit"]');
+        if (!save) return list();
+        save.disabled = pendingSave === save;
       },
       leave() {
         ++revision;

@@ -152,6 +152,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     const assert = (condition, message) => {if (!condition) throw Error(message)};
     const root = document.querySelector("main");
     const calls = [], pending = [];
+    let delaySave = false;
     let active = true;
     const api = async (path, opts) => {
         if (!opts) {
@@ -163,7 +164,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             };
         }
         calls.push([path, JSON.parse(opts.body)]);
-        if (path.endsWith("draft")) return await new Promise((ok, fail) => pending.push({ok,fail}));
+        if (path.endsWith("draft") || delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
         return {id: "saved"};
     };
     const {refresh, leave} = window.SadocRuns.init(root, null, api, String, () => active);
@@ -219,12 +220,36 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     await tick();
     assert(!root.textContent.includes("left page"), "navigation accepted stale draft");
     assert(calls.every(([path]) => path.endsWith("draft")), "generation wrote to catalog");
+    delaySave = true;
     root.querySelector("form").requestSubmit();
     await tick();
     const [url, body] = calls.at(-1);
     assert(url.endsWith("template") && body.fields.prompt === "newest" && body.fields.name === "Docs" &&
         body.fields.mode === "report" && !("enabled" in body.fields) && body.enabled === false &&
         body.scope.mode === "selected" && body.scope.repos.join() === "org/one,org/two", "wrong save");
+    active = false;
+    leave();
+    active = true;
+    await refresh();
+    el("prompt").value = "edited after returning";
+    pending.shift().ok({id:"created"});
+    await tick();
+    assert(el("prompt")?.value === "edited after returning", "previous save discarded the resumed editor");
+    const save = root.querySelector('[type="submit"]');
+    assert(!save.disabled, "previous save left the editor disabled");
+    save.click();
+    assert(calls.at(-1)[1].id === "created", "resaving would create a duplicate run");
+    active = false;
+    leave();
+    pending.shift().fail(new Error("previous save failed"));
+    await tick();
+    active = true;
+    await refresh();
+    assert(!root.textContent.includes("previous save failed") && !save.disabled, "stale failure on return");
+    delaySave = false;
+    save.click();
+    await tick();
+    assert(calls.at(-1)[1].fields.prompt === "edited after returning", "resumed editor did not save edits");
     root.querySelector('[data-id="scan"] [data-edit]').click();
     assert(el("scopeMode").value === "all" && el("enabled").checked &&
         root.querySelector('[data-repository][value="org/two"]').checked, "lost built-in scope");
