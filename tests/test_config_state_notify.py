@@ -454,3 +454,36 @@ def test_a_dead_model_endpoint_is_detected():
     from sadoc.cli import _model_reachable
 
     assert _model_reachable("http://127.0.0.1:9/v1") is False
+
+
+def test_failure_incidents_track_repeat_observations_and_recovery(tmp_path):
+    with closing(state_mod.State(tmp_path / "state.db")) as state:
+        notifier = notify.Notifier(notify.ConsoleBackend(), state=state)
+
+        def blocked(detail, version):
+            return alerts.failure("o/r", "build discovery", detail, incident=f"postgres:{version}")
+
+        assert notifier.send(blocked("database missing", 17)) == "sent"
+        assert notifier.send(blocked("database startup refused again", 17)) == "duplicate"
+        assert notifier.send(blocked("different required version", 18)) == "sent"
+        rows = state.conn.execute(
+            "SELECT occurrences,last_seen,first_seen FROM failure_incidents"
+        ).fetchall()
+        assert sorted(row[0] for row in rows) == [1, 2]
+        assert all(row[1] >= row[2] for row in rows)
+        state.resolve_incidents("o/r", "build discovery")
+        assert notifier.send(blocked("database missing", 17)) == "sent"
+
+
+def test_failed_incident_delivery_remains_retryable_after_restart(tmp_path):
+    from unittest.mock import Mock
+
+    path = tmp_path / "state.db"
+    backend = Mock()
+    backend.send.side_effect = [notify.NotifyError("unavailable"), "sent"]
+    alert = alerts.failure("o/r", "advisory lookup", "HTTP 502", incident="npm:widget@1:502")
+    with closing(state_mod.State(path)) as state:
+        assert notify.Notifier(backend, state=state).send(alert) == "failed"
+    with closing(state_mod.State(path)) as state:
+        assert notify.Notifier(backend, state=state).send(alert) == "sent"
+        assert notify.Notifier(backend, state=state).send(alert) == "duplicate"

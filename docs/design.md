@@ -417,36 +417,34 @@ set. Only the recovered settled reply is parsed; earlier assistant messages neve
 substitute for a final report. Another malformed reply, provider error, or timeout
 remains a failure. A recovered ready report still requires clean replay.
 
-Playwright projects have an executable container path via
-`node "$SADOC_PLAYWRIGHT_RUNNER" [--network NAME] [--postgres-env NAME] -- COMMAND...`.
-After a locked dependency install, the helper resolves the installed Playwright
-version (rejecting conflicting package versions) and runs its matching official
-Ubuntu image through the existing Podman shim. It mounts only workspace/cache,
-uses the caller's uid in a rootless user namespace, enables Chromium sandboxing
-for its preflight, and uses the image's `/ms-playwright` browsers. The requested
-suite retains its own browser launch configuration. All three browser engines must
-launch/render/close before the requested suite runs. Optional PostgreSQL preflight
-uses the project's `pg` package and an explicit test URL to perform `SELECT 1`
-from the same container as the tests. Suite exit codes propagate unchanged.
+Playwright checks invoke `node "$SADOC_PLAYWRIGHT_RUNNER"` from the tested
+package after a locked dependency install. The runner resolves the installed
+version on every replay, rejects conflicting versions, and uses the matching
+official Ubuntu image with its bundled browsers. Each requested `--browser`
+engine must launch, render and close a page before the suite starts. The
+default covers all three engines. Chromium preflight enables its sandbox.
+`--postgres-env NAME` probes the test URL with the installed `pg` or `postgres`
+client using an authenticated query. Test failures propagate to the recipe.
 
-For a separately validated container layout (for example, sharing a disposable
-database container's network namespace), `--image-only` prints just the matching
-image reference and starts nothing. The recipe must invoke it from the tested
-package directory after every locked install, then use that image in its Podman
-command and prove its own browser/database preflight. Fixed versioned Playwright
-image references are rejected in discovery reports and cannot be replayed from
-the cache. Old cached recipes are supplied as reference during rediscovery so
-their working network layout and checks can be preserved, then replayed cleanly.
-The shim checks mount sources directly from argv so workspace/cache paths with
-spaces or literal quotes retain their boundaries; outside mounts remain refused.
+The host accepts a typed browser request. It chooses the rootless user, resource
+names, mount, working directory and Podman options. The registered checkout is
+read-only and gets copied to a writable container directory. The relative test
+package path is taken from the validated request cwd. Recipes stage any needed
+project-pinned executables or package-manager files inside that checkout.
+No host cache or credentials are mounted. The default browser network is
+isolated. With `--database NAME`, the browser joins the session-owned PostgreSQL
+container's user and network namespaces as the unprivileged user. This provides
+localhost:5432 in each job without reserving a fixed host port. Shell tests can
+use the host transport's `podman port` relay instead. The service operations
+accept PostgreSQL 16 and 17 Alpine; each database has a fresh writable layer.
 
-Database containers and tests can share a disposable private network. Where
-rootless DNS services are unavailable, create it with `--disable-dns` and inspect
-the database's address. Never confuse a host-published port with the database's
-internal port. Recipes own network cleanup as well as database cleanup. Image
-and runtime errors remain blocking; do not copy mismatched browser libraries
-onto the host or weaken security settings. The image's Node version must also
-satisfy the target project's toolchain requirements.
+The earlier validated visual build still resolves its base with `--image-only`
+and verifies its constrained Containerfile through a separate host operation.
+Fixed versioned Playwright image references are rejected in discovery reports
+and cannot be replayed from the cache. Other arbitrary image builds and runtime
+security profiles remain unsupported. A project test specifically exercising
+such a container-engine integration can be delegated to its equivalent mandatory
+CI job while its other browser and database checks run locally.
 
 The recipe is evidence only after independent replay. Discovery saves the
 original commit, resets to it, removes ignored artifacts and nested fixture
@@ -547,8 +545,13 @@ used across runs. During dependency editing, verification deliberately uses the
 recipe established on the default branch; it must not rediscover a weaker recipe
 from the edited branch just because its tree changed.
 
-When discovery reports `baseline_failed` with a complete local recipe, Sadoc
-replays it on the default branch before attempting a minimal project fix.
+When discovery reports `baseline_failed`, it supplies each required local
+check's exact command, tool version probe, observed version, exit code and
+diagnostic. Sadoc compares that inventory to VERIFY and replays each check
+after the same setup. Missing checks, different errors and toolchain mismatches
+block repair. Two complete passing replays establish a ready recipe. A matching
+failure qualifies for reproduction on the default branch before a minimal
+project fix. The local setup record retains this evidence for the operator.
 Sadoc replays the same setup, build, and test commands on the clean repair
 commit. A passing repair gets a separate pull request for human review and
 blocks new dependency updates until it is resolved. Sadoc keeps the failed

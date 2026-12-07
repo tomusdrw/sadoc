@@ -10,10 +10,18 @@ STATUS: ready | blocked | baseline_failed | tool_mismatch | fixture_missing
 SETUP: <the reproducible setup already established, or NONE>
 VERIFY: <the actual local build/test commands already established, or NONE>
 PREREQUISITES: <unmet local requirements, or NONE>
+BLOCKER_IDS: <stable operation:version or release:tag/asset identifiers for unmet requirements, or NONE>
 CI_ONLY: <checks genuinely requiring CI/production access, or NONE>
 INPUTS: <JSON array of tracked recipe input paths, or ["."] if uncertain>
 NOTES: <what was verified and any unresolved failures>
 CI_ACTION: <exact workflow action pin for an established tool incompatibility, or NONE>
+CHECKS: <for baseline_failed, the complete ordered JSON check inventory>
+
+For baseline_failed, preserve one object per required check with the exact
+command, exit (null if unrun), literal diagnostic, version_command and observed
+version line. VERIFY must contain the same command blocks in order. Report
+blocked if the existing findings do not establish this evidence. Preserve any
+failure of CI's plain pnpm frozen install and its build approval policy.
 
 Preserve failures and missing prerequisites. Keep tool_mismatch only when the
 findings identify a mismatch between the local tool and the project's pin.

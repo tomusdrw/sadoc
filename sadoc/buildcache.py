@@ -374,6 +374,7 @@ def fingerprint(
     allow_network: bool,
     allow_containers: bool = False,
     container_runtime: str = "",
+    release_inputs: list[dict] | None = None,
 ) -> str:
     """Hash the tracked input paths, modes and content, ignoring version churn.
 
@@ -403,7 +404,14 @@ def fingerprint(
             resolved, followed = _resolve_link(git, entries, path)
             if resolved is None:
                 # Loops and external targets cannot safely narrow the input set.
-                return fingerprint(git, None, allow_network=allow_network)
+                return fingerprint(
+                    git,
+                    None,
+                    allow_network=allow_network,
+                    allow_containers=allow_containers,
+                    container_runtime=container_runtime,
+                    release_inputs=release_inputs,
+                )
             selected.update(followed)
             targets = (
                 [resolved]
@@ -432,6 +440,7 @@ def fingerprint(
     payload = json.dumps(
         {
             "inputs": inputs,
+            **({"release_inputs": release_inputs} if release_inputs else {}),
             "allow_network": allow_network,
             "allow_containers": allow_containers,
             "container_runtime": container_runtime,

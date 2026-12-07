@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .recipe_runtime import RecipeRuntime
 
-PROTOCOL = 1
+PROTOCOL = 2
 MAX_REQUEST = 256 * 1024
 
 

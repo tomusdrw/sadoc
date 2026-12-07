@@ -95,3 +95,102 @@ def test_host_cleanup_on_worker_disconnect(tmp_path, monkeypatch):
         client = recipe_transport.HostRecipes(workspace, "abcdef123456")
         client._shutdown()
         assert closed.wait(2)
+
+
+def test_nested_browser_runner_request_reaches_the_registered_database(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+
+    from sadoc.recipe_runtime import RecipeRuntime
+
+    if not shutil.which("node"):
+        pytest.skip("Node is needed for the Playwright helper")
+    calls = []
+
+    def podman(self, args, timeout, *, cleanup=False):
+        calls.append(args)
+        return {"code": 0, "stdout": "", "stderr": ""}
+
+    monkeypatch.setattr(RecipeRuntime, "_podman", podman)
+    with broker(tmp_path, monkeypatch) as workspace:
+        package = workspace / "app"
+        pw = package / "node_modules/playwright"
+        pw.mkdir(parents=True)
+        (pw / "package.json").write_text('{"version":"1.60.0"}')
+        shim = tmp_path / "podman"
+        shim.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "open('browser-request.json', 'w').write(json.dumps(sys.argv[1:]))\n"
+        )
+        shim.chmod(0o755)
+        client = recipe_transport.HostRecipes(workspace, "abcdef123456")
+        try:
+            assert (
+                shell(client, package, ["network", "create", "--disable-dns", "net"])["code"] == 0
+            )
+            database = [
+                "run",
+                "--label",
+                "io.sadoc.session=abcdef123456",
+                "-d",
+                "--rm",
+                "--name",
+                "db",
+                "--network",
+                "net",
+                "-p",
+                "127.0.0.1::5432",
+                "-e",
+                "POSTGRES_USER=tester",
+                "-e",
+                "POSTGRES_PASSWORD=fixture",
+                "-e",
+                "POSTGRES_DB=tests",
+                "-e",
+                "PGDATA=/var/lib/postgresql/sadoc-data",
+                "docker.io/library/postgres:16-alpine",
+            ]
+            assert shell(client, package, database)["code"] == 0
+            host_name = calls[-1][calls[-1].index("--name") + 1]
+            url = "postgres://tester:fixture@localhost:5432/tests"
+            proc = subprocess.run(
+                [
+                    "node",
+                    str(Path(__file__).resolve().parents[1] / "extensions/playwright-runner.mjs"),
+                    "--database",
+                    "db",
+                    "--postgres-env",
+                    "DATABASE_URL",
+                    "--browser",
+                    "chromium",
+                    "--",
+                    "npm",
+                    "test",
+                ],
+                cwd=package,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                    "SADOC_WORKSPACE": str(workspace),
+                    "SADOC_TOOL_CACHE": str(tmp_path),
+                    "SADOC_SANDBOX": "1",
+                    "SADOC_HOST_TRANSPORT": "1",
+                    "SADOC_CONTAINER_RUNTIME": "podman",
+                    "DATABASE_URL": url,
+                },
+            )
+            assert proc.returncode == 0, proc.stderr
+            request = json.loads((package / "browser-request.json").read_text())
+            result = shell(client, package, request)
+            assert result["code"] == 0, result
+            browser = calls[-1]
+            assert browser[browser.index("--network") + 1] == "container:" + host_name
+            assert "--userns=container:" + host_name in browser
+            assert f"{workspace}:/src:ro" in browser and "DATABASE_URL=" + url in browser
+            assert browser.count("--volume") == 1
+            assert "app" in browser and browser[-2:] == ["npm", "test"]
+        finally:
+            client.close()

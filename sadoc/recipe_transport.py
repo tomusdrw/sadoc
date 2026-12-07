@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SOCKET = "/run/sadoc-host/recipes.sock"
-PROTOCOL = 1
+PROTOCOL = 2
 MAX_REPLY = 16 * 1024 * 1024
 
 

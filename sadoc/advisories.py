@@ -7,10 +7,12 @@ security fixes are never blocked behind a risky major bump.
 
 from __future__ import annotations
 
+import random
 import re
 import time
 
 from . import registry, semver
+from .gh import GhError
 
 # GitHub ecosystem names -> ours
 ECOSYSTEM_MAP = {
@@ -145,18 +147,39 @@ _MALWARE_ECOSYSTEMS = {
 }
 
 
+class AdvisoryUnavailable(GhError):
+    """An exact release could not be checked after retrying transient failures."""
+
+    def __init__(self, ecosystem, name, version, status):
+        self.target = (ecosystem, name, version)
+        super().__init__(
+            f"Malware check unavailable for {ecosystem} {name}@{version} "
+            f"(HTTP {status} after three attempts)"
+        )
+
+
 def _lookup_malware(gh, ecosystem, name, version):
     # A comma separates multiple targets in the affects query.
     if not re.fullmatch(r"@?[\w./+-]+", name) or not re.fullmatch(r"[\w.+!-]+", version):
         raise ValueError("cannot query an exact advisory target")
-    rows = gh.api(
-        "advisories",
-        type="malware",
-        ecosystem=ecosystem,
-        affects=f"{name}@{version}",
-        is_withdrawn=False,
-        per_page=1,
-    )
+    for attempt in range(3):
+        try:
+            rows = gh.api(
+                "advisories",
+                type="malware",
+                ecosystem=ecosystem,
+                affects=f"{name}@{version}",
+                is_withdrawn=False,
+                per_page=1,
+            )
+            break
+        except GhError as exc:
+            status = re.search(r"\(HTTP (502|503|504)\)", str(exc))
+            if not status:
+                raise
+            if attempt == 2:
+                raise AdvisoryUnavailable(ecosystem, name, version, status[1]) from exc
+            time.sleep(random.uniform(0.5, 1.0) * 2**attempt)
     if not isinstance(rows, list):
         raise ValueError("unexpected malware advisory response")
     for row in rows:

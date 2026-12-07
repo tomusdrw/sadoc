@@ -429,3 +429,18 @@ def test_malware_listed_during_build_blocks_publication_and_retries(project):
     assert project.run().status == "skipped"
     assert project.session.events == []
     project.gh.open_pr.assert_not_called()
+
+
+def test_unavailable_advisory_defers_before_checkout_and_publication(project, monkeypatch):
+    from sadoc.gh import GhError
+
+    project.gh.api.side_effect = GhError("gh: Bad Gateway (HTTP 502)")
+    monkeypatch.setattr("sadoc.advisories.time.sleep", lambda _: None)
+    project.worker.prepare_clone = Mock(side_effect=AssertionError("unexpected checkout"))
+    result = project.worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+    assert result.status == "deferred"
+    assert result.retry_at > 0
+    assert "HTTP 502" in result.detail and "retry at" in result.detail
+    project.worker.prepare_clone.assert_not_called()
+    project.git.push.assert_not_called()
+    project.gh.open_pr.assert_not_called()

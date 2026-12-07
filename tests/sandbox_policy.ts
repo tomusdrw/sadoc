@@ -107,6 +107,16 @@ const timed = spawnSync("bash", ["-c", buildSandbox("sleep 5; echo escaped-timeo
 assert.equal(timed.status, 124, timed.stderr);
 assert.ok(!timed.stdout.includes("escaped-timeout"));
 
+// Both model commands and replay use this mount after /tmp is masked.
+const readInput = spawnSync("bash", ["-c", buildSandbox(
+    'cat "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8"});
+assert.equal(readInput.status, 0, readInput.stderr);
+assert.equal(readInput.stdout, "fixture bytes");
+const changeInput = spawnSync("bash", ["-c", buildSandbox(
+    'echo changed > "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8"});
+assert.notEqual(changeInput.status, 0);
+assert.match(changeInput.stderr, /Read-only file system/);
+
 const handlers: Record<string, Function> = {};
 let activeTools = ["bash", "read", "write", "edit"];
 sandbox({on(name: string, handler: Function) { handlers[name] = handler; },

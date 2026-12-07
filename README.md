@@ -367,6 +367,16 @@ Continuous service deployments run this check in the background. An active GitHu
 advisory matching a proposed package version closes the whole PR with a link to the advisory.
 Ordinary vulnerability advisories continue through the existing security-update workflow.
 The check uses GitHub Advisory Database coverage for the recorded package and version.
+Sadoc retries HTTP 502, 503 and 504 responses up to two times during each malware
+lookup. If the advisory service remains unavailable, publication waits. The
+continuous service keeps the update in its queue with a retry time 15 minutes
+later. Nightly runs check it again on the next run.
+
+Repeated discovery failures with the same prerequisite and version share one
+notification. The Notifications tab shows the occurrence count and last-seen
+time. A changed prerequisite or a recurrence after recovery triggers another
+email.
+
 PR tables show the target release date in UTC. An unavailable publication date appears as
 `Unknown`, including for Docker tags without an original publication timestamp.
 

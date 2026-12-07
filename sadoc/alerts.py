@@ -8,6 +8,7 @@ The GitHub side of the identity is handled separately - see `persona.py`.
 
 from __future__ import annotations
 
+import hashlib
 import time
 
 from . import email_template as et
@@ -83,6 +84,7 @@ class Alert:
         self.persona = persona or Persona()
         self.footer = footer or self.persona.signature()
         self.failure_context = failure_context
+        self.incident_scope = ""
         self.attention = attention
         self.tone = tone
         self.headers = {
@@ -489,7 +491,14 @@ def baseline_repair_opened(repo: str, number: int, url: str, persona: Persona) -
     )
 
 
-def failure(repo: str, stage: str, detail: str, persona: Persona | None = None) -> Alert:
+def failure(
+    repo: str,
+    stage: str,
+    detail: str,
+    persona: Persona | None = None,
+    *,
+    incident: str = "",
+) -> Alert:
     p = persona or Persona()
     detail = strip_terminal_sequences(detail).strip()
     blocks = _rows(
@@ -505,17 +514,43 @@ def failure(repo: str, stage: str, detail: str, persona: Persona | None = None) 
             value="Something went wrong and I could not finish. It needs a hand.",
         )
     )
-    return Alert(
+    scope = "build discovery" if stage == "toolchain build discovery" else stage
+    identity = hashlib.sha256((incident or detail).encode()).hexdigest()
+    alert = Alert(
         FAILURE,
         p.subject(f"I could not finish {repo}", attention=True),
         blocks,
         repo=repo,
-        dedupe_key=f"{FAILURE}:{repo}:{stage}:{int(time.time() // 86400)}",
+        dedupe_key=f"{FAILURE}:{repo}:{scope}:{identity}"
+        if incident
+        else f"{FAILURE}:{repo}:{stage}:{int(time.time() // 86400)}:{identity}",
         heading="Something went wrong",
         persona=p,
         failure_context=(stage, detail[-12000:]) if detail.strip() else None,
         attention=True,
     )
+    if incident:
+        alert.incident_scope = scope
+    return alert
+
+
+def advisory_deferred(
+    repo: str, target: tuple[str, str, str], reason: str, detail: str, persona: Persona
+) -> Alert:
+    scope = "advisory " + " ".join(target)
+    identity = hashlib.sha256(reason.encode()).hexdigest()
+    alert = Alert(
+        "advisory_deferred",
+        persona.subject(f"waiting for the advisory check on {repo}"),
+        [*_rows(("Repository", repo)), Block(kind="paragraph", value=detail)],
+        repo=repo,
+        dedupe_key=f"advisory_deferred:{repo}:{identity}",
+        heading="Advisory lookup deferred",
+        persona=persona,
+        tone="warn",
+    )
+    alert.incident_scope = scope
+    return alert
 
 
 def unsupported_ecosystem(

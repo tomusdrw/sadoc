@@ -90,8 +90,9 @@ sudo apparmor_parser -r /etc/apparmor.d/sadoc-worker
 
 ## Run host recipes with rootless Podman
 
-This mode supports Sadoc's disposable PostgreSQL 16 Alpine database and its
-validated Playwright browser recipe. Two host services handle requests over
+This mode supports disposable PostgreSQL 16 and 17 Alpine databases and the
+version-matched Playwright runner, including nested packages and a browser
+sharing its own test database's loopback interface. Two host services handle requests over
 separate Unix sockets. A dedicated `sadoc-podman` account owns recipe
 containers, networks and images. A root service signs short-lived JWTs for one
 GitHub App using the host PEM. Pi receives a per-session recipe connection.

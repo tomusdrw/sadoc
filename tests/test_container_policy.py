@@ -143,7 +143,7 @@ def test_the_runtime_is_read_from_the_sandbox_section(tmp_path):
     assert cfg.container_runtime == "podman"
 
 
-def test_the_extension_enforces_the_same_rules(tmp_path):
+def test_the_extension_enforces_the_same_rules(tmp_path, tmp_path_factory):
     """Run the real extension against the real rules, if bun is around."""
     import shutil
     import subprocess
@@ -170,6 +170,8 @@ def test_the_extension_enforces_the_same_rules(tmp_path):
     (tmp_path / "sandbox.ts").write_text((root / "extensions" / "sandbox.ts").read_text())
     (tmp_path / "run.ts").write_text((root / "tests" / "sandbox_policy.ts").read_text())
     (tmp_path / "cache").mkdir()
+    release_inputs = tmp_path_factory.mktemp("release-inputs")
+    (release_inputs / "fixture.tar.gz").write_bytes(b"fixture bytes")
 
     result = subprocess.run(
         [bun, "run", "run.ts"],
@@ -178,6 +180,7 @@ def test_the_extension_enforces_the_same_rules(tmp_path):
             **os.environ,
             "SADOC_CONTAINER_POLICY": policy.policy_json(),
             "SADOC_WORKSPACE": str(tmp_path),
+            "SADOC_RELEASE_INPUTS": str(release_inputs),
             "SADOC_DISCOVERY": "1",
             "SADOC_APP_SANDBOX": "1",
             "SADOC_ALLOW_CONTAINERS": "0",

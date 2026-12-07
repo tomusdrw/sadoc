@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from . import semver, toolchain_releases
+from . import pnpm_ci, semver, toolchain_releases
+from .gitops import Git
 
 _VERSION = re.compile(r"v?(\d+(?:\.\d+){0,2})(?:\.x)?")
 _EXACT = r"v?\d+(?:\.\d+){0,2}(?:\.x)?"
@@ -857,7 +858,7 @@ _IMMUTABLE_INSTALLS = {
 }
 
 
-def verification_commands(root: Path, plans: Sequence[dict]) -> str:
+def verification_commands(root: Path, plans: Sequence[dict], git: Git | None = None) -> str:
     """Check the running version in the same environment as the build recipe."""
     scripts = []
     installs = set()
@@ -883,5 +884,10 @@ def verification_commands(root: Path, plans: Sequence[dict]) -> str:
             if command := _IMMUTABLE_INSTALLS.get(lock.name):
                 installs.add((lock.parent.as_posix(), command))
     for scope, install in sorted(installs):
+        if install.startswith("pnpm ") and not pnpm_ci.allows_override(git):
+            install = (
+                "env -u PNPM_CONFIG_STRICT_DEP_BUILDS -u pnpm_config_strict_dep_builds "
+                "-u NPM_CONFIG_STRICT_DEP_BUILDS -u npm_config_strict_dep_builds " + install
+            )
         scripts.append(f"(cd {shlex.quote(str(root / scope))} && {install})")
     return "\n".join(scripts)

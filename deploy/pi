@@ -3,6 +3,11 @@
 # Rebuild it from the image's tools and the individual inputs to this session.
 set -eu
 : "${SADOC_WORKSPACE:?}" "${SADOC_CACHE_DIR:?}" "${PI_CODING_AGENT_DIR:?}"
+inputs=()
+if [[ -n ${SADOC_RELEASE_INPUTS:-} ]]; then
+    inputs=(--ro-bind "$SADOC_RELEASE_INPUTS" /tmp/sadoc-release-inputs
+            --setenv SADOC_RELEASE_INPUTS /tmp/sadoc-release-inputs)
+fi
 recipe=()
 if [[ ${SADOC_ALLOW_CONTAINERS:-0} == 1 ]]; then
     : "${SADOC_RECIPE_PROXY:?missing per-session recipe transport}"
@@ -34,4 +39,4 @@ exec bwrap --unshare-user --unshare-pid --unshare-ipc --unshare-uts --die-with-p
     --setenv SADOC_DISCOVERY "${SADOC_DISCOVERY:-0}" \
     --setenv SADOC_PLAYWRIGHT_RUNNER /opt/sadoc/extensions/playwright-runner.mjs \
     --setenv SADOC_TOOL_INSTALLER /opt/sadoc/extensions/tool_install.py \
-    "${recipe[@]}" /opt/pi/node_modules/.bin/pi --no-mcp "$@"
+    "${inputs[@]}" "${recipe[@]}" /opt/pi/node_modules/.bin/pi --no-mcp "$@"

@@ -312,12 +312,15 @@ class Queue:
 
     def blocked(self, job: sqlite3.Row, now: float) -> None:
         """An open pull request still owns this group's files; check again next cycle."""
+        self.defer(job, now + MONITOR_INTERVAL, "waiting for overlapping pull request")
+
+    def defer(self, job, due, reason):
         with self.conn as db:
             db.execute("DELETE FROM service_manual WHERE key=?", (job["key"],))
             db.execute(
                 """UPDATE service_jobs SET due=?, claimed=NULL,
-                   reason='waiting for overlapping pull request' WHERE key=?""",
-                (now + MONITOR_INTERVAL, job["key"]),
+                   reason=? WHERE key=?""",
+                (due, reason, job["key"]),
             )
 
     def failed(self, job: sqlite3.Row, now: float) -> None:
