@@ -222,3 +222,20 @@ def test_native_database_uses_matching_user_and_network_namespaces(browser_repo)
     assert argv[argv.index("--network") + 1] == "container:owned-db"
     assert "--userns=container:owned-db" in argv
     assert "--userns=keep-id" not in argv
+
+
+def test_postgres_preflight_keeps_query_and_cleanup_errors(browser_repo):
+    repo, _, run = browser_repo
+    (repo / "node_modules/pg").rename(repo / "unused-pg")
+    postgres = repo / "node_modules/postgres"
+    postgres.mkdir()
+    (postgres / "index.js").write_text("""
+module.exports = () => {
+    const sql = async () => { throw Error('query failed'); };
+    sql.end = async () => { throw Error('cleanup failed'); };
+    return sql;
+};
+""")
+    proc = run("--postgres-env", "TEST_DATABASE_URL", "--", "true")
+    assert proc.returncode != 0
+    assert "Error: query failed" in proc.stderr and "Error: cleanup failed" in proc.stderr

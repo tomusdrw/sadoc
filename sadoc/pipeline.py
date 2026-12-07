@@ -1971,9 +1971,11 @@ class Worker:
 
             targets = [u.as_dict() for u in updates]
             checked_targets = {}
-            reason = advisories.malware_reason(self.gh, targets, cache=checked_targets)
-            for checked in checked_targets:
-                self.state.resolve_incidents(result.repo, "advisory " + " ".join(checked))
+            try:
+                reason = advisories.malware_reason(self.gh, targets, cache=checked_targets)
+            finally:
+                for checked in checked_targets:
+                    self.state.resolve_incidents(result.repo, "advisory " + " ".join(checked))
             if reason:
                 result.status, result.detail = "skipped", reason
                 self.state.end_attempt(attempt_id, "skipped", reason)

@@ -10,6 +10,16 @@ import { parseArgs } from "node:util";
 
 // Serialized into the container so no mount outside workspace/cache is needed.
 async function preflight(packageName, expectedVersion, browsers, postgresEnv) {
+    async function withCleanup(check, close) {
+        try {
+            await check();
+        } catch (error) {
+            try { await close(); }
+            catch (cleanupError) { console.error("Preflight cleanup failed:", cleanupError); }
+            throw error;
+        }
+        await close();
+    }
     const require = (await import("node:module")).createRequire(process.cwd() + "/package.json");
     const actual = require(packageName + "/package.json").version;
     if (actual !== expectedVersion) throw Error(`Playwright changed: ${expectedVersion} -> ${actual}`);
@@ -19,14 +29,12 @@ async function preflight(packageName, expectedVersion, browsers, postgresEnv) {
             headless: true, timeout: 30000,
             ...(name === "chromium" ? { chromiumSandbox: true } : {}),
         });
-        try {
+        await withCleanup(async () => {
             const page = await browser.newPage();
             await page.setContent("<title>sadoc</title>", { timeout: 10000 });
             if (await page.title() !== "sadoc") throw Error(`${name} did not render`);
             console.log(`${name}: launch/render passed`);
-        } finally {
-            await browser.close();
-        }
+        }, () => browser.close());
     }
     if (postgresEnv) {
         let pg;
@@ -37,24 +45,20 @@ async function preflight(packageName, expectedVersion, browsers, postgresEnv) {
             const sql = postgres(process.env[postgresEnv], {
                 max: 1, connect_timeout: 10, connection: { statement_timeout: 10000 },
             });
-            try {
+            await withCleanup(async () => {
                 await sql`SELECT 1`;
                 console.log("PostgreSQL: authenticated query passed");
-            } finally {
-                await sql.end({ timeout: 1 });
-            }
+            }, () => sql.end({ timeout: 1 }));
             return;
         }
         const { Client } = require(pg);
         const client = new Client({ connectionString: process.env[postgresEnv],
             connectionTimeoutMillis: 10000, query_timeout: 10000 });
-        try {
+        await withCleanup(async () => {
             await client.connect();
             await client.query("SELECT 1");
             console.log("PostgreSQL: authenticated query passed");
-        } finally {
-            await client.end();
-        }
+        }, () => client.end());
     }
 }
 

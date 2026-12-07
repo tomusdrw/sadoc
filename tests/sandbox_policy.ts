@@ -109,11 +109,13 @@ assert.ok(!timed.stdout.includes("escaped-timeout"));
 
 // Both model commands and replay use this mount after /tmp is masked.
 const readInput = spawnSync("bash", ["-c", buildSandbox(
-    'cat "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8"});
+    'cat "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8", timeout: 5000});
+assert.ifError(readInput.error);
 assert.equal(readInput.status, 0, readInput.stderr);
 assert.equal(readInput.stdout, "fixture bytes");
 const changeInput = spawnSync("bash", ["-c", buildSandbox(
-    'echo changed > "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8"});
+    'echo changed > "$SADOC_RELEASE_INPUTS/fixture.tar.gz"', WORKSPACE)], {encoding: "utf8", timeout: 5000});
+assert.ifError(changeInput.error);
 assert.notEqual(changeInput.status, 0);
 assert.match(changeInput.stderr, /Read-only file system/);
 

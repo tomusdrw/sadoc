@@ -467,9 +467,9 @@ def test_failure_incidents_track_repeat_observations_and_recovery(tmp_path):
         assert notifier.send(blocked("database startup refused again", 17)) == "duplicate"
         assert notifier.send(blocked("different required version", 18)) == "sent"
         rows = state.conn.execute(
-            "SELECT occurrences,last_seen,first_seen FROM failure_incidents"
+            "SELECT occurrences,last_seen,first_seen FROM failure_incidents ORDER BY occurrences,key LIMIT 3"
         ).fetchall()
-        assert sorted(row[0] for row in rows) == [1, 2]
+        assert [row[0] for row in rows] == [1, 2]
         assert all(row[1] >= row[2] for row in rows)
         state.resolve_incidents("o/r", "build discovery")
         assert notifier.send(blocked("database missing", 17)) == "sent"

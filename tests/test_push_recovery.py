@@ -444,3 +444,16 @@ def test_unavailable_advisory_defers_before_checkout_and_publication(project, mo
     project.worker.prepare_clone.assert_not_called()
     project.git.push.assert_not_called()
     project.gh.open_pr.assert_not_called()
+
+
+def test_partial_advisory_recovery_resolves_successful_target(project, monkeypatch):
+    state = project.state
+    scope = "advisory npm widget 1.1.0"
+    claim = state.observe_incident("prior", "o/r", scope)
+    state.finish_incident_delivery("prior", claim, True)
+    project.gh.api.side_effect = [[]] + [GhError("gh: Bad Gateway (HTTP 502)")] * 3
+    monkeypatch.setattr("sadoc.advisories.time.sleep", lambda _: None)
+    result = project.worker.process_repo("o", "r", "B", [update(), update("other")])
+    assert result.status == "deferred"
+    assert state.observe_incident("prior", "o/r", scope) is not None
+    project.git.push.assert_not_called()
