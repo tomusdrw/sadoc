@@ -273,13 +273,33 @@ def test_alert_body_has_no_internal_detail():
     assert alert.dedupe_key
 
 
+def test_manual_merge_is_recorded_without_a_merge_notification(tmp_path):
+    from unittest.mock import Mock
+
+    from sadoc.pipeline import Worker
+
+    gh = Mock()
+    gh.pr_view.return_value = {"state": "MERGED"}
+    with closing(state_mod.State(tmp_path / "state.db")) as state:
+        state.record_pr("o/r", 1, branch="deps/update")
+        worker = Worker(config_mod.Config(), gh, state)
+        worker.notify = Mock()
+        worker.nudge_release = Mock()
+
+        worker.monitor_pr(state.open_prs()[0])
+
+        row = state.conn.execute("SELECT state FROM prs WHERE repo='o/r' AND number=1").fetchone()
+        assert row["state"] == "merged"
+        worker.notify.assert_not_called()
+        worker.nudge_release.assert_called_once_with("o", "r")
+
+
 def test_email_subjects_distinguish_informative_from_attention_required():
     from sadoc import email_template as et
 
     informative = [
         alerts.pr_opened("o/r", 1, "http://x", "A", 1, ["a: 1 -> 2"]),
         alerts.auto_merged("o/r", 1, "http://x", "A"),
-        alerts.merged_by_human("o/r", 1, "http://x", "A"),
         alerts.review_received("o/r", 1, "http://x", "alice", "thanks", addressed=True),
         alerts.unsupported_ecosystem("o/r", ["Gradle"], ["build.gradle"]),
         alerts.nightly_summary(["o/r"], 1, 1, []),
