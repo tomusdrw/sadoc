@@ -66,20 +66,19 @@ PR_TITLES = {
 PR_LABELS = {TIER_A: ["dependencies"], TIER_B: ["dependencies"], TIER_C: ["dependencies"]}
 
 
-def _release_cell(published: datetime | None, now: datetime) -> str:
+def _release_age_marker(published: datetime | None, now: datetime) -> str:
     if published is None:
-        return "Unknown"
-    date = published.date().isoformat()
+        return ""
     days = (now - published).days
     if days < 0:
-        return date
+        return ""
     if days < 1:
-        return f"{date} 🚨 **Critical: under 1 day**"
+        return "🚨 **<24h**"
     if days < 3:
-        return f"{date} 🟠 **Under 3 days**"
+        return "🟠 **<3d**"
     if days < 7:
-        return f"{date} 🟡 Under 7 days"
-    return date
+        return "🟡 <7d"
+    return ""
 
 
 @dataclass
@@ -1223,12 +1222,15 @@ class Worker:
             else "Updates outdated dependencies in this repository."
         )
         lines = [intro, ""]
-        lines.append("| Package | From | To | Released (UTC) |")
-        lines.append("|---|---|---|---|")
-        now = datetime.now(UTC)
+        lines.append("| Package | From | To | Released (UTC) | Release age |")
+        lines.append("|---|---|---|---|---|")
         for u in updates:
-            date = _release_cell(registry.release_time(u.ecosystem, u.name, u.latest), now)
-            lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} |")
+            published = registry.release_time(u.ecosystem, u.name, u.latest)
+            date = published.date().isoformat() if published else "Unknown"
+            marker = _release_age_marker(published, datetime.now(UTC))
+            lines.append(
+                f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} | {marker} |"
+            )
         lines.append("")
         if note:
             clean_note, _ = sanitize.split_internal_details(note.strip())

@@ -156,6 +156,7 @@ def test_breaking_updates_are_assessed_before_bump_and_published(project, tier, 
     }
     body = project.gh.open_pr.call_args.args[3]
     assert ASSESSMENT.strip() in body
+    assert "| Package | From | To | Released (UTC) | Release age |" in body
     assert f"| `widget` | {current} | {latest} | 2026-03-01 |" in body
     assert "before changes" in body.lower()
     assert ASSESSMENT.strip() in project.state.pr_details("o/r", 7)["agent_notes"]
