@@ -90,8 +90,9 @@ sudo apparmor_parser -r /etc/apparmor.d/sadoc-worker
 
 ## Run host recipes with rootless Podman
 
-This mode supports Sadoc's disposable PostgreSQL 16 Alpine database and its
-validated Playwright browser recipe. Two host services handle requests over
+This mode supports disposable PostgreSQL 16 and 17 Alpine databases and the
+version-matched Playwright runner, including nested packages and a browser
+sharing its own test database's loopback interface. Two host services handle requests over
 separate Unix sockets. A dedicated `sadoc-podman` account owns recipe
 containers, networks and images. A root service signs short-lived JWTs for one
 GitHub App using the host PEM. Pi receives a per-session recipe connection.
@@ -120,8 +121,11 @@ The installer reuses a dedicated non-login worker account and its existing
 subordinate IDs, or provisions one for a fresh host. It enables linger,
 installs a root-owned revision of the Python modules and enables
 `sadoc-host-recipes.socket` and `sadoc-host-sign.socket`. Both sockets use
-mode 0600 and belong to the orchestration account. Rerun the installer when
-upgrading the host protocol. The shared work and cache roots belong to the
+mode 0600 and belong to the orchestration account. For a protocol upgrade, drain active recipe jobs, rerun
+the installer from the incoming worker revision, then roll out that worker
+image. The worker checks the protocol before registering a checkout. A
+mismatch at this step indicates that the host helper and worker need matching
+revisions. The shared work and cache roots belong to the
 orchestration user. The managed checkout directory grants the recipe worker
 read/traverse access through inherited ACLs.
 

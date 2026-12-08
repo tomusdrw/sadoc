@@ -62,3 +62,51 @@ def test_replay_preserves_the_shell_exit_and_ci_only_notes(tmp_path, replay, cap
     assert "exit 34" in session.bash.call_args.args[0]
     out = capsys.readouterr().out
     assert "deployment" in out and "verify failed" in out
+
+
+def test_staging_replay_discards_obsolete_pnpm_override(tmp_path, replay):
+    db = tmp_path / "snapshot.db"
+    make_db(db, verify="PNPM_CONFIG_STRICT_DEP_BUILDS=false pnpm install --frozen-lockfile")
+    with pytest.raises(ValueError, match="strict"):
+        replay["read_recipe"](db, "owner/demo")
+
+
+def test_staging_replay_provides_its_verified_release_asset(tmp_path, replay):
+    import hashlib
+
+    from sadoc.config import parse
+
+    data = b"private fixture"
+    cfg = parse(
+        '[[repos."owner/demo".release_inputs]]\n'
+        'tag = "inputs-v1"\nasset = "input.bin"\n'
+        f'sha256 = "{hashlib.sha256(data).hexdigest()}"\n'
+    )
+    db = tmp_path / "snapshot.db"
+    make_db(db, verify='test -r "$SADOC_RELEASE_INPUTS/input.bin"')
+    func = replay["replay"]
+    gh = Mock()
+    mounted = []
+
+    def download(*args, **kwargs):
+        Path(args[args.index("--output") + 1]).write_bytes(data)
+
+    def shell(*args, release_inputs_dir, **kwargs):
+        assert (release_inputs_dir / "input.bin").read_bytes() == data
+        mounted.append(release_inputs_dir)
+        ctx = Mock()
+        ctx.__enter__ = Mock(return_value=Mock())
+        ctx.__exit__ = Mock(return_value=None)
+        return ctx
+
+    gh.run.side_effect = download
+    with patch.dict(
+        func.__globals__,
+        {
+            "Gh": Mock(return_value=gh),
+            "PiSession": shell,
+            "_execute_recipe": Mock(return_value=(True, "")),
+        },
+    ):
+        assert func(db, "owner/demo", tmp_path, cfg) == 0
+    assert len(mounted) == 1 and not mounted[0].exists()

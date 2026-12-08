@@ -32,6 +32,8 @@ const APP_SANDBOX = process.env.SADOC_APP_SANDBOX === "1";
 const ALLOW_NET = process.env.SADOC_ALLOW_NET === "1";
 // A persistent, writable directory for the package managers' caches. Without
 // it every run re-downloads the whole registry, which is slow and flaky.
+const RELEASE_INPUTS = process.env.SADOC_RELEASE_INPUTS;
+const RELEASE_INPUT_MOUNT = "/tmp/sadoc-release-inputs";
 const TOOL_CACHE = process.env.SADOC_CACHE_DIR || "/tmp/depsbot-toolcache";
 // Rootless containers, for test environments that would otherwise be installed
 // onto the machine. Off by default.
@@ -516,6 +518,10 @@ export function buildSandbox(command: string, cwd: string, timeoutSeconds: numbe
 		"--tmpfs /tmp",
 		// Custom tasks only need the checkout and tool cache from the operator's home.
 		...(process.env.SADOC_RESTRICT_CHECKOUT === "1" ? [`--tmpfs ${q(realHome)}`, "--tmpfs /run/user"] : []),
+		...(RELEASE_INPUTS ? [
+			`--ro-bind ${q(RELEASE_INPUTS)} ${q(RELEASE_INPUT_MOUNT)}`,
+			`--setenv SADOC_RELEASE_INPUTS ${q(RELEASE_INPUT_MOUNT)}`,
+		] : []),
 		`--dir ${q(scratch)}`,
 		`--dir ${q(cache)}`,
 		`--bind ${q(cache)} ${q(cache)}`,

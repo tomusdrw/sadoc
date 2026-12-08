@@ -51,7 +51,7 @@ _SETTINGS = {
         "smtp_host smtp_port smtp_user smtp_password_env smtp_starttls"
     ),
     "persona": "name tagline subject_prefix attention_tag pr_flourish pr_flourishes comment_signoff",
-    'repos."owner/name"': "verify priority hold_major",
+    'repos."owner/name"': "verify priority hold_major release_inputs",
 }
 _INSTRUCTIONS = """You help the operator edit Sadoc's TOML configuration.
 Reply in the user's language. Return a JSON object with "reply" (brief explanation)

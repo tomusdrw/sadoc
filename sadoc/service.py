@@ -322,6 +322,9 @@ class Service:
                 defer_ci=True,
                 before_publish=self.reserve_submission,
             )
+            if result.status == "deferred":
+                self.queue.defer(job, result.retry_at, result.detail)
+                return "deferred"
             if result.status == "failed":
                 raise RuntimeError(result.detail)
         self.queue.done(job, time.time(), time.monotonic() - started)
@@ -432,7 +435,7 @@ class Service:
             self.hub.job_started(job)
         try:
             self.worker.log(f"{job['kind']} {job['repo']}")
-            self.execute(job)
+            status = self.execute(job) or "ok"
         except Exception as exc:
             try:
                 self.queue.failed(job, time.time())
@@ -445,7 +448,7 @@ class Service:
             self.sync_prs = True
         else:
             if self.hub is not None:
-                self.hub.job_finished(job, status="ok", duration=time.monotonic() - started)
+                self.hub.job_finished(job, status=status, duration=time.monotonic() - started)
         return True
 
 

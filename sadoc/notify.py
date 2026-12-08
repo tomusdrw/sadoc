@@ -254,11 +254,30 @@ class Notifier:
         """Send an alert. Returns 'sent', 'duplicate', 'dry-run' or 'failed'."""
         if (
             self.state is not None
+            and getattr(alert, "incident_scope", "")
+            and not self.dry_run
+            and not force
+        ):
+            claim = self.state.observe_incident(alert.dedupe_key, alert.repo, alert.incident_scope)
+            if claim is None:
+                return "duplicate"
+            sent = False
+            try:
+                status = self._send(alert, prepare=prepare)
+                sent = status == "sent"
+                return status
+            finally:
+                self.state.finish_incident_delivery(alert.dedupe_key, claim, sent)
+        if (
+            self.state is not None
             and alert.dedupe_key
             and not force
             and self.state.notification_sent(alert.dedupe_key)
         ):
             return "duplicate"
+        return self._send(alert, prepare=prepare)
+
+    def _send(self, alert, *, prepare):
         if self.dry_run:
             # A test run must not send mail. The alert is still recorded, so a
             # later real run can still send it.

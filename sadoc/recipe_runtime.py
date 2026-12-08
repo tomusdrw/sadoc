@@ -31,7 +31,16 @@ _BASE = re.compile(
     rb"FROM (mcr\.microsoft\.com/playwright:v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-noble)\n"
 )
 _INSTALL = b"RUN apt-get update -qq && apt-get install -y -qq python3.12-venv >/dev/null && rm -rf /var/lib/apt/lists/*\n"
-_POSTGRES = "docker.io/library/postgres:16-alpine"
+_POSTGRES = {"docker.io/library/postgres:16-alpine", "docker.io/library/postgres:17-alpine"}
+# Both the package path and the suite are positional arguments to bash. The
+# checkout is mounted read-only and writes stay in the disposable container.
+_BROWSER_SUITE = """mkdir -p "$HOME" /tmp/sadoc-work
+cp -a --no-preserve=ownership /src/. /tmp/sadoc-work/
+cd -- "/tmp/sadoc-work/$1"
+timeout --kill-after=5s 180s node -e "$2"
+shift 2
+exec "$@"
+"""
 _OUTPUT_LIMIT = 128 * 1024
 _DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 
@@ -75,8 +84,7 @@ class RecipeRuntime:
         self._lock = threading.Lock()
         self._closing = threading.Event()
         self._pipes = []
-        # The cache belongs to the recipe shell. Neither supported container
-        # operation needs to mount it or use it as runtime configuration.
+        # Cache contents are available to the recipe shell, never mounted by the host.
 
     def _spawn(self, args, stdin, stdout, stderr):
         uid = os.geteuid()
@@ -129,17 +137,17 @@ class RecipeRuntime:
             process.stderr.close()
 
     def run(self, argv: list[str], cwd: Path, timeout: int) -> dict:
+        cwd = Path(cwd)
         if (
             not isinstance(argv, list)
             or not 1 <= len(argv) <= 48
             or any(not isinstance(a, str) or len(a) > 4096 or "\0" in a for a in argv)
-            or Path(cwd) != self.workspace
+            or not cwd.is_relative_to(self.workspace)
+            or ".." in cwd.parts
             or type(timeout) not in (int, float)
             or not 0 < timeout <= 1800
         ):
             return _result(1, stderr="invalid recipe runtime request")
-        # Both runtime calls in the browser wrapper use the workspace root;
-        # no caller-selected path is ever passed as the host process cwd.
         if argv[:3] == ["run", "--label", f"io.sadoc.session={self.session}"]:
             argv = ["run", *argv[3:]]
         reason = policy.violation(" ".join(argv))
@@ -150,13 +158,21 @@ class RecipeRuntime:
         try:
             if self._closing.is_set():
                 return _result(1, stderr="closed recipe session")
-            return self._dispatch(argv, timeout)
+            if cwd.resolve(strict=True) != cwd or not cwd.is_dir():
+                raise ValueError("expected a package directory within the registered checkout")
+            if not os.path.samestat(os.fstat(self._directory), self.workspace.lstat()):
+                raise ValueError("the registered checkout was replaced")
+            return self._dispatch(argv, cwd, timeout)
         except (OSError, ValueError) as exc:
             return _result(1, stderr=str(exc))
         finally:
             self._lock.release()
 
-    def _dispatch(self, args, timeout):
+    def _dispatch(self, args, cwd, timeout):
+        # The host supplies these exact PostgreSQL user mappings itself. The
+        # explicit form also works against a local rootless Podman backend.
+        if args[:5] == ["run", "--userns=keep-id", "--user", "0:0", "-d"]:
+            args = ["run", *args[4:]]
         match args:
             case ["network", "create", "--disable-dns", name] if (
                 _ALIAS.fullmatch(name) and not self._network_alias
@@ -164,7 +180,12 @@ class RecipeRuntime:
                 # Reserve before invoking Podman: an interrupted creation can still
                 # leave a resource behind. close() must know which name to remove.
                 self._network_alias = name
-                return self._podman(["network", "create", "--disable-dns", self._network], timeout)
+                result = self._podman(
+                    ["network", "create", "--disable-dns", self._network], timeout
+                )
+                if result["code"] == 0:
+                    result["stdout"] = name + "\n"
+                return result
             case ["network", "rm", name] if name and name == self._network_alias:
                 result = self._podman(["network", "rm", self._network], timeout)
                 if result["code"] == 0:
@@ -216,9 +237,10 @@ class RecipeRuntime:
                 database,
                 "-e",
                 "PGDATA=/var/lib/postgresql/sadoc-data",
-                "docker.io/library/postgres:16-alpine",
+                image,
             ] if (
-                network
+                image in _POSTGRES
+                and network
                 and network == self._network_alias
                 and not self._db_alias
                 and _ALIAS.fullmatch(name)
@@ -229,11 +251,14 @@ class RecipeRuntime:
                 self._db_alias = name
                 self._pg_user = user.split("=", 1)[1]
                 self._pg_db = database.split("=", 1)[1]
-                return self._podman(
+                result = self._podman(
                     [
                         "run",
                         "--label",
                         f"io.sadoc.session={self.session}",
+                        "--userns=keep-id",
+                        "--user",
+                        "0:0",
                         "-d",
                         "--rm",
                         "--name",
@@ -250,10 +275,13 @@ class RecipeRuntime:
                         database,
                         "-e",
                         "PGDATA=/var/lib/postgresql/sadoc-data",
-                        _POSTGRES,
+                        image,
                     ],
                     timeout,
                 )
+                if result["code"] == 0:
+                    result["stdout"] = name + "\n"
+                return result
             case [
                 "run",
                 "--rm",
@@ -273,8 +301,6 @@ class RecipeRuntime:
                 and volume == f"{self.workspace}:/src:ro"
                 and re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", user)
             ):
-                if not os.path.samestat(os.fstat(self._directory), self.workspace.lstat()):
-                    raise ValueError("the registered checkout was replaced")
                 self._browser_attempted = True
                 return self._podman(
                     [
@@ -299,9 +325,71 @@ class RecipeRuntime:
                     ],
                     timeout,
                 )
+            case ["sadoc-playwright", image, network, pg_env, smoke, *command] if (
+                command and _BASE.fullmatch(f"FROM {image}\n".encode())
+            ):
+                if network == "none":
+                    podman_network = "none"
+                elif self._db_alias and network == "container:" + self._db_alias:
+                    podman_network = "container:" + self._database
+                elif self._network_alias and network == self._network_alias:
+                    podman_network = self._network
+                else:
+                    raise ValueError("expected the session's database or private network")
+                env = []
+                if pg_env:
+                    if not self._db_alias or not re.fullmatch(
+                        r"[A-Za-z_][A-Za-z_0-9]*=postgres(?:ql)?://[^\s]+", pg_env
+                    ):
+                        raise ValueError("expected a test PostgreSQL URL and session database")
+                    env = ["--env", pg_env]
+                if ":" in str(self.workspace):
+                    raise ValueError("unsupported checkout mount path")
+                self._browser_attempted = True
+                return self._podman(
+                    [
+                        "run",
+                        "--rm",
+                        "--init",
+                        "--name",
+                        self._browser,
+                        "--label",
+                        f"io.sadoc.session={self.session}",
+                        "--userns="
+                        + (podman_network if network.startswith("container:") else "keep-id"),
+                        "--user",
+                        f"{os.geteuid()}:{os.getegid()}",
+                        "--shm-size=1g",
+                        "--network",
+                        podman_network,
+                        "--volume",
+                        f"{self.workspace}:/src:ro",
+                        "--workdir",
+                        "/tmp",
+                        "--env",
+                        "HOME=/tmp/sadoc-playwright",
+                        "--env",
+                        "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright",
+                        *env,
+                        image,
+                        "bash",
+                        "-e",
+                        "-o",
+                        "pipefail",
+                        "-c",
+                        _BROWSER_SUITE,
+                        "sadoc-playwright",
+                        str(cwd.relative_to(self.workspace)),
+                        smoke,
+                        *command,
+                    ],
+                    timeout,
+                )
         if args == _BUILD:
             return self._build(timeout)
-        raise ValueError("unsupported operation or unowned resource")
+        raise ValueError(
+            "unsupported operation or unowned resource; use the documented PostgreSQL or Playwright recipe"
+        )
 
     def _build(self, timeout):
         self._image_id = ""

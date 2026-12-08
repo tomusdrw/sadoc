@@ -163,3 +163,35 @@ def test_release_markers_at_elapsed_time_boundaries():
         published = now - timedelta(hours=hours)
         assert _release_cell(published, now) == published.date().isoformat() + marker
     assert _release_cell(None, now) == "Unknown"
+
+
+def test_transient_malware_lookup_recovers(monkeypatch):
+    from sadoc.gh import GhError
+
+    gh = Mock()
+    gh.api.side_effect = [GhError("gh: Server Error (HTTP 502)"), []]
+    sleep = Mock()
+    monkeypatch.setattr(advisories.time, "sleep", sleep)
+    guard = advisories.PublicationCheck(gh, [{"ecosystem": "npm", "name": "pkg", "latest": "3"}])
+    assert guard.check() is None
+    assert gh.api.call_count == 2
+    sleep.assert_called_once()
+
+
+def test_exhausted_lookup_stays_unverified(monkeypatch):
+    import pytest
+
+    from sadoc.gh import GhError
+
+    gh = Mock()
+    gh.api.side_effect = GhError("gh: Service Unavailable (HTTP 503)")
+    monkeypatch.setattr(advisories.time, "sleep", lambda _: None)
+    guard = advisories.PublicationCheck(gh, [{"ecosystem": "npm", "name": "pkg", "latest": "3"}])
+    with pytest.raises(advisories.AdvisoryUnavailable, match=r"pkg@3.*HTTP 503"):
+        guard.check()
+    assert gh.api.call_count == 3
+    assert guard.clean_until == 0
+    gh.api.side_effect = GhError("gh: Forbidden (HTTP 403)")
+    with pytest.raises(GhError, match="403"):
+        guard.check()
+    assert gh.api.call_count == 4

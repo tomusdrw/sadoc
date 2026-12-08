@@ -191,6 +191,14 @@ class Config:
     def base_model(self) -> ModelSpec:
         return self.models.get("base", self.default_model)
 
+    def release_inputs_for(self, repo: str) -> list[dict]:
+        overrides = self.repos.get(repo, {})
+        if "release_inputs" not in overrides:
+            return []
+        values = overrides["release_inputs"]
+        _validate_release_inputs(repo, values)
+        return values
+
     def model_for(self, task: str) -> ModelSpec:
         return self.models.get(task, self.base_model)
 
@@ -203,6 +211,32 @@ class Config:
     @property
     def discovery_model(self) -> ModelSpec:
         return self.models.get("prepare") or self.model_for("bump")
+
+
+def _validate_release_inputs(repo: str, values: object) -> None:
+    setting = f"repos.{repo}.release_inputs"
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+", repo) or repo.split("/")[
+        -1
+    ] in (".", ".."):
+        raise ConfigError(f"{setting} requires an owner-qualified repository name")
+    if not isinstance(values, list):
+        raise ConfigError(f"{setting} must be an array of tables")
+    assets = set()
+    for entry in values:
+        if not isinstance(entry, dict) or set(entry) != {"tag", "asset", "sha256"}:
+            raise ConfigError(f"{setting} entries require exactly tag, asset and sha256")
+        for key in ("tag", "asset"):
+            if not isinstance(entry[key], str) or not re.fullmatch(
+                r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", entry[key]
+            ):
+                raise ConfigError(f"{setting}.{key} requires a literal release name")
+        if not isinstance(entry["sha256"], str) or not re.fullmatch(
+            "[0-9a-f]{64}", entry["sha256"]
+        ):
+            raise ConfigError(f"{setting}.sha256 requires 64 lowercase hexadecimal digits")
+        if entry["asset"] in assets:
+            raise ConfigError(f"{setting} has duplicate asset name {entry['asset']}")
+        assets.add(entry["asset"])
 
 
 def _model_from(
@@ -455,6 +489,7 @@ def _from_raw(raw: dict) -> Config:
             raise ConfigError(f"repos.{name}.priority must be an integer from -10 to 10")
         if "verify" in overrides and not isinstance(overrides["verify"], str):
             raise ConfigError(f"repos.{name}.verify must be a string")
+        cfg.release_inputs_for(name)
         if "hold_major" in overrides:
             _strings(overrides["hold_major"], f"repos.{name}.hold_major")
     return cfg

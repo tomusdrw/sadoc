@@ -12,10 +12,8 @@ import threading
 from contextlib import ExitStack, closing
 from pathlib import Path
 
+from .recipe_protocol import MAX_REQUEST, PROTOCOL
 from .recipe_runtime import RecipeRuntime
-
-PROTOCOL = 1
-MAX_REQUEST = 256 * 1024
 
 
 def read_message(stream, limit):

@@ -8,16 +8,20 @@ import shlex
 import shutil
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from sadoc import config, pnpm_ci, release_inputs
+from sadoc.gh import Gh, GhError
+from sadoc.github_app import GitHubApp, GitHubAppError
+from sadoc.gitops import Git
 from sadoc.pipeline import _execute_recipe, _fixed_playwright_image, _recipe_command, _report_value
 from sadoc.piworker import PiError, PiModel, PiSession
 from sadoc.sanitize import strip_terminal_sequences
 
 
-def read_recipe(db, repo):
+def read_recipe(db, repo, git=None):
     with closing(sqlite3.connect(db.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(repo_setup)")}
@@ -30,13 +34,14 @@ def read_recipe(db, repo):
         raise ValueError(f"{repo} has no validated local recipe")
     setup = _report_value(row["setup_command"] or "", shell=True)
     verify = _report_value(row["verify_command"] or "", shell=True)
+    pnpm_ci.validate(git, setup, verify)
     if not verify or _fixed_playwright_image(setup, verify):
         raise ValueError(f"{repo} has no usable local VERIFY command")
     return setup, verify, _report_value(row["ci_only"] or "")
 
 
-def replay(db, repo, checkout):
-    setup, verify, ci_only = read_recipe(db, repo)
+def replay(db, repo, checkout, cfg=None):
+    setup, verify, ci_only = read_recipe(db, repo, Git(checkout))
     print(f"Replaying {repo} in {checkout}", flush=True)
     if ci_only:
         print(
@@ -45,9 +50,20 @@ def replay(db, repo, checkout):
         )
     # RPC bash uses the same Pi extension as updates. No model traffic is needed.
     model = PiModel("replay", "http://127.0.0.1:1", "replay")
+    inputs = nullcontext(None)
+    if cfg and cfg.release_inputs_for(repo):
+        app = (
+            GitHubApp(cfg.github_app_id, cfg.owner, require_protected_key=True)
+            if cfg.github_app_id
+            else None
+        )
+        inputs = release_inputs.stage(cfg, Gh(app=app), repo)
     with (
+        inputs as inputs_dir,
         TemporaryDirectory(prefix="sadoc-replay-agent-") as agent_dir,
-        PiSession(checkout, model, agent_dir, allow_containers=True) as session,
+        PiSession(
+            checkout, model, agent_dir, allow_containers=True, release_inputs_dir=inputs_dir
+        ) as session,
     ):
         isolated, detail = _execute_recipe(
             session,
@@ -74,6 +90,9 @@ def main():
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("repo", metavar="OWNER/REPO")
     parser.add_argument("checkout", type=Path)
+    parser.add_argument(
+        "--config", type=Path, help="operator TOML declaring private release inputs"
+    )
     args = parser.parse_args()
     if (
         os.geteuid() == 0
@@ -109,8 +128,25 @@ def main():
         )
         if any(db.is_relative_to(path) for path in visible):
             raise ValueError("mount the SQLite snapshot outside directories shared with Pi")
-        return replay(db, args.repo, checkout)
-    except (OSError, sqlite3.Error, PiError, ValueError, IndexError) as exc:
+        cfg = None
+        if args.config:
+            operator_config = args.config.resolve(strict=True)
+            if any(operator_config.is_relative_to(path) for path in visible):
+                raise ValueError(
+                    "mount the operator configuration outside directories shared with Pi"
+                )
+            cfg = config.load(operator_config)
+        return replay(db, args.repo, checkout, cfg)
+    except (
+        OSError,
+        sqlite3.Error,
+        PiError,
+        ValueError,
+        IndexError,
+        config.ConfigError,
+        GhError,
+        GitHubAppError,
+    ) as exc:
         print(f"Replay failed: {exc}", file=sys.stderr)
         return 1
 
