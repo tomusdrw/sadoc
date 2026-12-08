@@ -144,3 +144,22 @@ def test_sweep_pages_past_closed_rows_and_handles_old_details(tmp_path, monkeypa
     assert worker.sweep_malware() == 0
     assert seen == [("o/a", 1), ("o/a", 2), ("o/b", 1)]
     state.close()
+
+
+def test_release_markers_at_elapsed_time_boundaries():
+    from datetime import UTC, datetime, timedelta
+
+    from sadoc.pipeline import _release_cell
+
+    now = datetime(2026, 3, 10, 0, 30, tzinfo=UTC)
+    for hours, marker in [
+        (23.99, " 🚨 **Critical: under 1 day**"),
+        (24, " 🟠 **Under 3 days**"),
+        (71.99, " 🟠 **Under 3 days**"),
+        (72, " 🟡 Under 7 days"),
+        (167.99, " 🟡 Under 7 days"),
+        (168, ""),
+    ]:
+        published = now - timedelta(hours=hours)
+        assert _release_cell(published, now) == published.date().isoformat() + marker
+    assert _release_cell(None, now) == "Unknown"

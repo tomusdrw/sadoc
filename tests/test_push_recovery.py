@@ -9,6 +9,7 @@ branch it is not allowed to overwrite.
 
 import json
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -102,7 +103,9 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(git, "push", Mock())
     monkeypatch.setattr(git, "has_remote_branch", Mock(return_value=False))
     state = State(tmp_path / "state.db")
-    monkeypatch.setattr("sadoc.registry.release_date", lambda *args: "2026-03-01")
+    monkeypatch.setattr(
+        "sadoc.registry.release_time", lambda *args: datetime(2026, 3, 1, tzinfo=UTC)
+    )
     gh = Mock()
     gh.api.return_value = []
     gh.default_branch.return_value = "main"

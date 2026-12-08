@@ -117,11 +117,11 @@ def npm_latest(name: str) -> str | None:
     if not dist:
         return None
     try:
-        date = _utc_date(data["time"][dist])
+        published = _utc_timestamp(data["time"][dist])
     except (KeyError, TypeError, ValueError, OverflowError):
         pass
     else:
-        _cache_put("release-date", _date_key("npm", name, dist), date)
+        _cache_put("release-time", _date_key("npm", name, dist), published.isoformat())
     _cache_put("npm", name, dist)
     return dist
 
@@ -486,19 +486,22 @@ def _date_key(ecosystem: str, name: str, version: str) -> str:
     return hashlib.sha256(json.dumps([ecosystem, name, version]).encode()).hexdigest()
 
 
-def _utc_date(timestamp: str) -> str:
+def _utc_timestamp(timestamp: str) -> datetime:
     dt = datetime.fromisoformat(timestamp)
     if dt.tzinfo is None:
         raise ValueError("publication timestamp has no timezone")
-    return dt.astimezone(UTC).date().isoformat()
+    return dt.astimezone(UTC)
 
 
-def release_date(ecosystem: str, name: str, version: str) -> str | None:
-    """Publication date of this exact registry version, in UTC."""
+def release_time(ecosystem: str, name: str, version: str) -> datetime | None:
+    """Publication time of this exact registry version, in UTC."""
     ecosystem, name = registry_target(ecosystem, name)
     key = _date_key(ecosystem, name, version)
-    if cached := _cache_get("release-date", key):
-        return cached
+    if cached := _cache_get("release-time", key):
+        try:
+            return _utc_timestamp(cached)
+        except (TypeError, ValueError, OverflowError):
+            pass
     package = quote(name, safe="")
     tag = quote(version, safe="")
     try:
@@ -525,8 +528,14 @@ def release_date(ecosystem: str, name: str, version: str) -> str | None:
             dates = [data["publishedAt"]]
         else:
             dates = [data["published_at"]]
-        date = min(_utc_date(d) for d in dates)
-        _cache_put("release-date", key, date)
-        return date
+        published = min(_utc_timestamp(d) for d in dates)
+        _cache_put("release-time", key, published.isoformat())
+        return published
     except (OSError, HTTPException, RegistryError, KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def release_date(ecosystem: str, name: str, version: str) -> str | None:
+    """Publication date of this exact registry version, in UTC."""
+    published = release_time(ecosystem, name, version)
+    return published.date().isoformat() if published else None

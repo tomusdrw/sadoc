@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -61,6 +61,22 @@ PR_TITLES = {
 }
 
 PR_LABELS = {TIER_A: ["dependencies"], TIER_B: ["dependencies"], TIER_C: ["dependencies"]}
+
+
+def _release_cell(published: datetime | None, now: datetime) -> str:
+    if published is None:
+        return "Unknown"
+    date = published.date().isoformat()
+    days = (now - published).days
+    if days < 0:
+        return date
+    if days < 1:
+        return f"{date} 🚨 **Critical: under 1 day**"
+    if days < 3:
+        return f"{date} 🟠 **Under 3 days**"
+    if days < 7:
+        return f"{date} 🟡 Under 7 days"
+    return date
 
 
 @dataclass
@@ -1113,8 +1129,9 @@ class Worker:
         lines = [intro, ""]
         lines.append("| Package | From | To | Released (UTC) |")
         lines.append("|---|---|---|---|")
+        now = datetime.now(UTC)
         for u in updates:
-            date = registry.release_date(u.ecosystem, u.name, u.latest) or "Unknown"
+            date = _release_cell(registry.release_time(u.ecosystem, u.name, u.latest), now)
             lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} |")
         lines.append("")
         if note:
@@ -3447,8 +3464,6 @@ def _age_hours(created_at: str) -> float:
     if not created_at:
         return 0.0
     try:
-        from datetime import datetime
-
         stamp = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
         return max(0.0, (datetime.now(UTC) - stamp).total_seconds() / 3600)
     except (ValueError, TypeError):
