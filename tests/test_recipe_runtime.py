@@ -324,3 +324,52 @@ def test_cleanup_still_removes_network_when_container_removal_errors(runner, mon
     with pytest.raises(OSError):
         rt.close()
     assert calls[-1][:2] == ["network", "rm"]
+
+
+def test_nested_pg17_and_browser_share_only_the_session_database(runner):
+    rt, root, calls = runner
+    package = root / "apps" / "web app"
+    package.mkdir(parents=True)
+    create = ["network", "create", "--disable-dns", NETWORK]
+    assert rt.run(create, package, 1)["stdout"].strip() == NETWORK
+    pg17 = [
+        "run",
+        "--userns=keep-id",
+        "--user",
+        "0:0",
+        *PG[1:-1],
+        "docker.io/library/postgres:17-alpine",
+    ]
+    assert rt.run(pg17, package, 1)["stdout"].strip() == DATABASE
+    assert calls[-1][-1] == "docker.io/library/postgres:17-alpine"
+    private_db = calls[-1][calls[-1].index("--name") + 1]
+    command = [
+        "sadoc-playwright",
+        BASE,
+        "container:" + DATABASE,
+        "TEST_DATABASE_URL=postgres://tester:fixture@localhost:5432/tests",
+        "smoke",
+        "npm",
+        "test",
+    ]
+    assert rt.run(command, package, 1)["code"] == 0
+    argv = calls[-1]
+    assert argv[argv.index("--network") + 1] == "container:" + private_db
+    assert argv[argv.index("--volume") + 1] == f"{root}:/src:ro"
+    assert argv.count("--volume") == 1
+    assert "apps/web app" in argv and argv[-2:] == ["npm", "test"]
+    count = len(calls)
+    for index, value in [
+        (1, "other/image:1"),
+        (2, "host"),
+        (2, "container:other"),
+        (3, "LD_PRELOAD=/tmp/lib"),
+    ]:
+        invalid = command.copy()
+        invalid[index] = value
+        assert rt.run(invalid, package, 1)["code"] != 0
+    assert rt.run(command, root / ".." / root.name, 1)["code"] != 0
+    link = root / "linked"
+    link.symlink_to(root.parent, target_is_directory=True)
+    assert rt.run(command, link, 1)["code"] != 0
+    assert len(calls) == count

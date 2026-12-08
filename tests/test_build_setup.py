@@ -205,7 +205,9 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
     monkeypatch.setattr("sadoc.registry._fetch", fetch)
     session.report = (
         "STATUS: baseline_failed\nSETUP: printf 'trace' > artifact\nVERIFY: bash smoke.sh\n"
-        "NOTES: The smoke test could not import the codec."
+        "NOTES: The smoke test could not import the codec.\n"
+        + "CHECKS: "
+        + _baseline_checks(("bash smoke.sh", 1, "ERR_PACKAGE_PATH_NOT_EXPORTED"))
     )
     if outcome == "publish":
         discover = session.prompt
@@ -225,7 +227,7 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
             response = run(self, command, **kwargs)
             if command == replay and response["data"]["exitCode"] == 0:
                 if outcome == "replay_rewrites_lock":
-                    if self.commands.count(replay) == 2:
+                    if self.commands.count(replay) == 1:
                         lock_path.write_text(lock_path.read_text() + "\n")
                     else:
                         # The second replay can undo what the first one changed.
@@ -261,7 +263,7 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
     if outcome in ("publish", "replay_regenerates_output"):
         assert result.status == "pr_opened"
         assert result.changes == ["package-lock.json"]
-        assert session.commands.count(replay) == 3
+        assert session.commands.count(replay) == 2
         repaired = json.loads(lock_path.read_text())["packages"]
         assert repaired[""] == manifest
         assert repaired[f"node_modules/{package}"]["version"] == "0.5.11"
@@ -274,7 +276,7 @@ def test_pipeline_repairs_npm_exports_with_original_fixture_and_checks(
         worker.gh.open_pr.assert_not_called()
         if outcome == "replay_rewrites_lock":
             assert "modified the manifest or lockfile" in result.detail
-            assert session.commands.count(replay) == 2
+            assert session.commands.count(replay) == 1
 
 
 @pytest.mark.parametrize("outcome", ["ready", "blocked", "replay_failed", "no_podman", "baseline"])
@@ -314,7 +316,7 @@ def test_playwright_visual_discovery_recovery(project, outcome):
     result = worker.ensure_build_setup("alice", "repo", "main", git)
     assert not (git.path / "artifact").exists()
     if outcome in ("no_podman", "baseline"):
-        assert result["status"] == ("baseline_failed" if outcome == "baseline" else "blocked")
+        assert result["status"] == "blocked"
         assert len(session.prompts) == 1
         assert session.commands == []
         return
@@ -645,7 +647,7 @@ def test_failed_repairs_stop_and_are_memoized_with_all_errors(project):
     ("replacement", "status", "reason"),
     [
         ("STATUS: blocked\nVERIFY: NONE\nNOTES: missing tool", "blocked", "missing tool"),
-        ("STATUS: baseline_failed\nNOTES: source broken", "baseline_failed", "source broken"),
+        ("STATUS: baseline_failed\nNOTES: source broken", "blocked", "source broken"),
         ("STATUS: ready\nNOTES: no command", "invalid_report", "VERIFY"),
         ('STATUS: ready\nVERIFY: true\nINPUTS: ["../bad"]', "invalid_report", "INPUTS"),
         (PiError("repair timed out"), "agent_failed", "repair timed out"),
@@ -874,7 +876,7 @@ def test_cache_does_not_cross_owners_or_trust_legacy_entries(project):
         ),
         (
             "STATUS: baseline_failed\nVERIFY: make test\nNOTES: existing test fails",
-            "baseline_failed",
+            "blocked",
             "existing test fails",
         ),
     ],
@@ -943,9 +945,12 @@ def test_discovery_recovers_a_reported_tool_mismatch(project, outcome):
         "STATUS: tool_mismatch\nVERIFY: NONE\n"
         "NOTES: The local schema checker is 3.0; the workflow's build image uses 2.4."
     )
+    check = "echo 'unsupported schema'; exit 1"
     baseline = (
-        "STATUS: baseline_failed\nVERIFY: schema-check\n"
-        "CI_ACTION: publisher/schema-check@v2\nNOTES: The exact CI tool cannot read the schema."
+        f"STATUS: baseline_failed\nVERIFY: {check}\n"
+        "CI_ACTION: publisher/schema-check@v2\nNOTES: The exact CI tool cannot read the schema.\n"
+        + "CHECKS: "
+        + _baseline_checks((check, 1, "unsupported schema"))
     )
 
     def prompt(self, text, **kwargs):
@@ -979,11 +984,12 @@ def test_discovery_recovers_a_reported_tool_mismatch(project, outcome):
     )
     if outcome == "baseline_failed":
         assert setup["ci_action"] == "publisher/schema-check@v2"
-        assert setup["verify_command"] == "schema-check"
+        assert setup["verify_command"] == check
     if outcome == "ready":
         assert len(session.commands) == 3  # syntax check, clean replay, repeat replay
     else:
-        assert session.commands == []
+        if outcome != "baseline_failed":
+            assert session.commands == []
         assert worker.verify_command("alice/repo") is None
     assert not (git.path / "artifact").exists()
 
@@ -1008,7 +1014,6 @@ def test_pipeline_stops_before_bump_on_failed_setup(project):
         "budget_exhausted",
         "dry_run",
         "already_open",
-        "baseline_passes",
         "repair_fails",
         "no_recipe",
     ],
@@ -1017,8 +1022,6 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
     worker, git, session = project
     script = git.path / "prepare.sh"
     script.write_text("echo 'Workspace contracts not found' >&2\nexit 1\n")
-    if outcome == "baseline_passes":
-        script.write_text("echo protocols\n")
     git.commit("Add build script")
     base = git.commit_sha()
     verify = "NONE" if outcome == "no_recipe" else "bash prepare.sh && test -f artifact"
@@ -1050,7 +1053,9 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
                 text=(
                     "STATUS: baseline_failed\nSETUP: touch artifact\n"
                     f"VERIFY: {verify}\n"
-                    "NOTES: Workspace contracts not found"
+                    "NOTES: Workspace contracts not found\n"
+                    + "CHECKS: "
+                    + _baseline_checks((verify, 1, "Workspace contracts not found"))
                 ),
                 settled=True,
             )
@@ -1120,7 +1125,7 @@ def test_pipeline_repairs_baseline_on_a_separate_branch(project, monkeypatch, ou
         assert result.status == ("skipped" if outcome in ("dry_run", "already_open") else "failed")
     if outcome in ("publish", "branch_collision", "dry_run", "repair_fails"):
         command = _recipe_command("touch artifact", verify)
-        assert session.commands.count(command) == (2 if outcome == "repair_fails" else 3)
+        assert session.commands.count(command) == (1 if outcome == "repair_fails" else 2)
     else:
         assert len(session.prompts) == 1
 
@@ -1155,7 +1160,9 @@ def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, ou
         "STATUS: baseline_failed\n"
         f"VERIFY:\n```bash\n{verify}\n```\n"
         f"CI_ACTION: {pin}\n"
-        "NOTES: The pinned action cannot read the current advisory database"
+        "NOTES: The pinned action cannot read the current advisory database\n"
+        + "CHECKS: "
+        + _baseline_checks((verify, 1, "" if fallback else "unsupported advisory format"))
     )
     discover = session.prompt
 
@@ -1184,14 +1191,14 @@ def test_baseline_repair_upgrades_the_failing_ci_action(project, monkeypatch, ou
     command = _recipe_command("", verify)
     if outcome == "publish" or fallback:
         assert result.status == "pr_opened"
-        assert session.commands.count(command) == 3
+        assert session.commands.count(command) == 2  # both post-repair replays
         push.assert_called_once()
         assert worker.state.open_prs("alice/repo")[0]["tier"] == "baseline-repair"
         if fallback:
             assert workflow.read_text() == f"steps:\n  - uses: {action}@v1\n"
     else:
         assert result.status == "failed"
-        assert session.commands.count(command) == (2 if outcome == "still_fails" else 1)
+        assert session.commands.count(command) == (1 if outcome == "still_fails" else 0)
         assert git.commit_sha() == base
         push.assert_not_called()
         worker.gh.open_pr.assert_not_called()
@@ -1805,3 +1812,234 @@ INPUTS: []
     assert worker.state.setup("alice/repo")["status"] == "ok"
     assert "v22.22.3" in worker.verify_command("alice/repo")
     assert worker.state.setup("alice/repo")["verify_command"] == "test -s package.json"
+
+
+def _baseline_checks(*checks):
+    return json.dumps(
+        [
+            {
+                "command": command,
+                "exit": code,
+                "diagnostic": diagnostic,
+                "version_command": "printf '%s\\n' checker-1.0",
+                "version": "checker-1.0",
+            }
+            for command, code, diagnostic in checks
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "reason"),
+    [
+        ("omitted", "blocked", "omitted"),
+        ("wrong_failure", "blocked", "diagnostic"),
+        ("wrong_tool", "blocked", "toolchain"),
+        ("setup_failed", "blocked", "setup"),
+        ("missing", "blocked", "CHECKS"),
+        ("repeat_failed", "blocked", "repeat"),
+        ("green", "ok", "twice"),
+        ("reproduced", "baseline_failed", "lint-drift"),
+    ],
+)
+def test_baseline_discrepancy_keeps_required_check_evidence(project, case, status, reason):
+    worker, git, session = project
+    lint = "bash lint.sh"
+    later = "echo tests passed"
+    contents = {
+        "wrong_failure": "echo unrelated; exit 101",
+        "reproduced": "echo lint-drift; exit 101",
+        "repeat_failed": "if test -f artifact; then exit 2; fi; touch artifact",
+    }.get(case, "true")
+    (git.path / "lint.sh").write_text(contents)
+    git.commit("add lint check")
+    checks = _baseline_checks((lint, 101, "lint-drift"), (later, 0, ""))
+    if case == "wrong_tool":
+        checks = checks.replace('"version": "checker-1.0"', '"version": "checker-2.0"')
+    session.report = (
+        "STATUS: baseline_failed\n"
+        + ("SETUP: exit 101\n" if case == "setup_failed" else "")
+        + "VERIFY:\n```bash\n"
+        + ("" if case == "omitted" else lint + "\n")
+        + later
+        + "\n```\nNOTES: lint-drift on the unchanged branch\n"
+        + ("" if case == "missing" else "CHECKS: " + checks)
+    )
+    setup = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert setup["status"] == status
+    assert reason.lower() in setup["notes"].lower()
+    saved = worker.state.setup("alice/repo")
+    if case not in {"missing", "omitted"}:
+        for item in (lint, later, "checker-1.0", "101", "lint-drift"):
+            assert item in saved["baseline_evidence"]
+    assert bool(worker.verify_command("alice/repo")) == (case == "green")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "export PNPM_CONFIG_STRICT_DEP_BUILDS=false",
+        "pnpm install --frozen-lockfile --config.strict-dep-builds=false",
+    ],
+)
+def test_ci_strict_build_override_invalidates_new_and_cached_recipe(project, override):
+    worker, git, session = project
+    worker.ensure_build_setup("alice", "repo", "main", git)
+    with worker.state.tx() as c:
+        c.execute("UPDATE repo_setup SET setup_command=?", (override,))
+    assert worker.verify_command("alice/repo") is None
+    session.report = f"STATUS: ready\nSETUP: {override}\nVERIFY: true"
+    # Simulate the following run loading the recipe and attempting discovery.
+    worker._setup_attempts.clear()
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] != "ok"
+    assert "strict" in result["notes"].lower()
+
+
+def test_discovery_validates_recipe_with_staged_release_inputs(project):
+    import hashlib
+
+    from sadoc.config import parse
+
+    worker, git, session = project
+    data = b"fixture bytes"
+    owner_repo = "alice/repo"
+    cfg = parse(
+        f'[[repos."{owner_repo}".release_inputs]]\n'
+        'tag = "v1"\nasset = "fixture.tar.gz"\n'
+        f'sha256 = "{hashlib.sha256(data).hexdigest()}"\n'
+    )
+    worker.cfg = cfg
+    mounted = []
+
+    def download(*args, **kwargs):
+        from pathlib import Path
+
+        Path(args[args.index("--output") + 1]).write_bytes(data)
+
+    worker.gh.run.side_effect = download
+
+    def init(self, cwd, release_inputs_dir, **kwargs):
+        self.cwd = cwd
+        self.inputs = release_inputs_dir
+        mounted.append(release_inputs_dir)
+
+    session.__init__ = init
+    session.report = (
+        'STATUS: ready\nSETUP: cat "$SADOC_RELEASE_INPUTS/fixture.tar.gz" > artifact\n'
+        "VERIFY: grep -qx 'fixture bytes' artifact"
+    )
+    original = session.bash
+
+    def bash(self, command, **kwargs):
+        assert self.inputs.is_dir()
+        return original(
+            self,
+            f"export SADOC_RELEASE_INPUTS={shlex.quote(str(self.inputs))}\n" + command,
+            **kwargs,
+        )
+
+    session.bash = bash
+    first = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert first["status"] == "ok", first["notes"]
+    assert "fixture.tar.gz" in session.prompts[0]
+    assert not mounted[0].exists()
+    assert not (git.path / "artifact").exists()
+    cached = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert cached["fingerprint"] == first["fingerprint"]
+    worker.gh.run.assert_called_once()
+    cfg.repos[owner_repo]["release_inputs"][0]["tag"] = "v2"
+    refreshed = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert refreshed["status"] == "ok"
+    assert refreshed["fingerprint"] != first["fingerprint"]
+    assert worker.gh.run.call_count == 2
+
+
+def test_release_input_fetch_failure_records_a_stable_actionable_incident(project):
+    from sadoc.config import parse
+    from sadoc.gh import GhError
+
+    worker, git, session = project
+    worker.cfg = parse(
+        '[[repos."alice/repo".release_inputs]]\n'
+        'tag = "v1"\nasset = "fixture.tar.gz"\n'
+        f'sha256 = "{"0" * 64}"\n'
+    )
+    worker.gh.run.side_effect = GhError("secret signed URL")
+    worker.gh.pr_list.return_value = []
+    worker.notify = Mock()
+    first = worker.process_repo("alice", "repo", "A", [])
+    second = worker.process_repo("alice", "repo", "B", [])
+    assert first.status == second.status == "failed"
+    assert first.detail == "could not download release input alice/repo@v1/fixture.tar.gz"
+    calls = [call.args[0] for call in worker.notify.call_args_list]
+    assert len(calls) == 2
+    assert {alert.incident_scope for alert in calls} == {"release inputs"}
+    assert calls[0].dedupe_key == calls[1].dedupe_key
+    assert not session.prompts
+
+
+@pytest.mark.parametrize("second_plain", [False, True])
+def test_ci_build_policy_checks_the_jobs_running_pnpm(project, second_plain):
+    worker, git, session = project
+    workflow = git.path / ".github/workflows/test.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n  test:\n    env:\n      PNPM_CONFIG_STRICT_DEP_BUILDS: 'false'\n"
+        "    steps:\n      - run: pnpm install --frozen-lockfile\n"
+        + (
+            "  strict:\n    steps:\n      - run: pnpm install --frozen-lockfile\n"
+            if second_plain
+            else ""
+        )
+    )
+    git.commit("configure the CI pnpm policy")
+    session.report = (
+        "STATUS: ready\nSETUP: export PNPM_CONFIG_STRICT_DEP_BUILDS=false\nVERIFY: true"
+    )
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert (result["status"] == "ok") == (not second_plain)
+    assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0] == (not second_plain)
+
+
+def test_pnpm_diagnostic_is_not_a_recipe_override(project):
+    worker, git, session = project
+    (git.path / "lint.sh").write_text(
+        "echo 'do not set PNPM_CONFIG_STRICT_DEP_BUILDS=false'; exit 2"
+    )
+    git.commit("add policy check")
+    command = "bash lint.sh"
+    session.report = "STATUS: baseline_failed\nVERIFY: bash lint.sh\nCHECKS: " + _baseline_checks(
+        (command, 2, "do not set PNPM_CONFIG_STRICT_DEP_BUILDS=false")
+    )
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] == "baseline_failed"
+
+
+def test_toolchain_preflight_uses_ci_policy_after_recipe_export(project):
+    worker, git, session = project
+    workflow = git.path / ".github/workflows/test.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("jobs:\n  test:\n    steps:\n      - run: pnpm install --frozen-lockfile\n")
+    pnpm = git.path / "pnpm"
+    pnpm.write_text(
+        "#!/bin/sh\n"
+        "test \"$*\" = 'install --frozen-lockfile' || exit 99\n"
+        'test "${PNPM_CONFIG_STRICT_DEP_BUILDS:-true}" = false && exit 0\n'
+        "echo ERR_PNPM_IGNORED_BUILDS >&2\nexit 1\n"
+    )
+    pnpm.chmod(0o755)
+    git.commit("declare plain frozen install in CI")
+    # SETUP obtains its environment from a script. The independent preflight
+    # must exercise CI's install even without a literal false in the recipe.
+    worker.state.record_setup(
+        "alice/repo",
+        "true",
+        setup_command='export PATH="$PWD:$PATH"; export PNPM_CONFIG_STRICT_DEP_BUILDS=$(printf false)',
+    )
+    plan = {"scope": ".", "tool": "pnpm", "pins": [], "lockfiles": ["pnpm-lock.yaml"]}
+    ok, output = worker.run_verify(
+        git, "alice/repo", session(cwd=git.path), [Mock(toolchain_plan=plan)]
+    )
+    assert not ok
+    assert "ERR_PNPM_IGNORED_BUILDS" in output

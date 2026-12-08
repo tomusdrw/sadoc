@@ -188,3 +188,54 @@ def test_image_only_cannot_silently_skip_a_test_command(browser_repo):
     result = run("--image-only", "--", "true")
     assert result.returncode != 0
     assert not (repo / "runtime.json").exists()
+
+
+def test_runner_preflights_only_required_browsers_and_supports_postgres_js(browser_repo):
+    repo, _, run = browser_repo
+    (repo / "node_modules/pg").rename(repo / "unused-pg")
+    postgres = repo / "node_modules/postgres"
+    postgres.mkdir()
+    (postgres / "index.js").write_text("""
+module.exports = (url, opts) => {
+    if (url !== 'postgres://local/test' || !opts.connect_timeout) throw Error('bad postgres options');
+    const sql = async ([query]) => {
+        if (query !== 'SELECT 1') throw Error('expected authenticated query');
+        require('fs').appendFileSync('events', 'db:query\\n');
+    };
+    sql.end = async () => require('fs').appendFileSync('events', 'db:closed\\n');
+    return sql;
+};
+""")
+    (repo / "fail-browser").touch()
+    proc = run("--browser", "chromium", "--postgres-env", "TEST_DATABASE_URL", "--", "true")
+    assert proc.returncode == 0, proc.stderr
+    events = (repo / "events").read_text()
+    assert "chromium:closed" in events and "firefox:" not in events and "webkit:" not in events
+    assert "db:query\ndb:closed" in events
+
+
+def test_native_database_uses_matching_user_and_network_namespaces(browser_repo):
+    repo, _, run = browser_repo
+    proc = run("--database", "owned-db", "--browser", "chromium", "--", "true")
+    assert proc.returncode == 0, proc.stderr
+    argv = json.loads((repo / "runtime.json").read_text())
+    assert argv[argv.index("--network") + 1] == "container:owned-db"
+    assert "--userns=container:owned-db" in argv
+    assert "--userns=keep-id" not in argv
+
+
+def test_postgres_preflight_keeps_query_and_cleanup_errors(browser_repo):
+    repo, _, run = browser_repo
+    (repo / "node_modules/pg").rename(repo / "unused-pg")
+    postgres = repo / "node_modules/postgres"
+    postgres.mkdir()
+    (postgres / "index.js").write_text("""
+module.exports = () => {
+    const sql = async () => { throw Error('query failed'); };
+    sql.end = async () => { throw Error('cleanup failed'); };
+    return sql;
+};
+""")
+    proc = run("--postgres-env", "TEST_DATABASE_URL", "--", "true")
+    assert proc.returncode != 0
+    assert "Error: query failed" in proc.stderr and "Error: cleanup failed" in proc.stderr

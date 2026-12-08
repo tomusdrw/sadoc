@@ -128,6 +128,12 @@ CREATE TABLE IF NOT EXISTS pr_details (
     PRIMARY KEY (repo, number)
 );
 
+CREATE TABLE IF NOT EXISTS failure_incidents (
+    key TEXT PRIMARY KEY, repo TEXT NOT NULL, scope TEXT NOT NULL,
+    first_seen REAL NOT NULL, last_seen REAL NOT NULL, occurrences INTEGER NOT NULL,
+    delivery_claim REAL, delivered INTEGER NOT NULL DEFAULT 0, resolved_at REAL
+);
+
 CREATE TABLE IF NOT EXISTS notifications (
     dedupe_key TEXT PRIMARY KEY,
     ts REAL,
@@ -163,6 +169,7 @@ class State:
             "verify_output": "TEXT DEFAULT ''",
             "build_inputs": "TEXT DEFAULT ''",
             "diagnostics": "TEXT DEFAULT ''",
+            "baseline_evidence": "TEXT DEFAULT ''",
         },
     }
 
@@ -405,20 +412,22 @@ class State:
         verify_output: str = "",
         build_inputs: str = "",
         diagnostics: str = "",
+        baseline_evidence: str = "",
     ) -> None:
         """Remember how to build a repository, so it only has to be worked out once."""
         now = time.time()
         with self.tx() as c:
             c.execute(
                 "INSERT INTO repo_setup (repo,verify_command,prerequisites,notes,status,"
-                "created_at,updated_at,setup_command,fingerprint,ci_only,verify_output,build_inputs,diagnostics) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "created_at,updated_at,setup_command,fingerprint,ci_only,verify_output,build_inputs,diagnostics,baseline_evidence) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(repo) DO UPDATE SET verify_command=excluded.verify_command,"
                 "prerequisites=excluded.prerequisites, notes=excluded.notes,"
                 "status=excluded.status, updated_at=excluded.updated_at, "
                 "setup_command=excluded.setup_command, fingerprint=excluded.fingerprint, "
                 "ci_only=excluded.ci_only, verify_output=excluded.verify_output, "
-                "build_inputs=excluded.build_inputs, diagnostics=excluded.diagnostics",
+                "build_inputs=excluded.build_inputs, diagnostics=excluded.diagnostics, "
+                "baseline_evidence=excluded.baseline_evidence",
                 (
                     repo,
                     verify_command,
@@ -433,6 +442,7 @@ class State:
                     verify_output[-20000:],
                     build_inputs,
                     diagnostics,
+                    baseline_evidence,
                 ),
             )
 
@@ -466,6 +476,42 @@ class State:
         return self.conn.execute("SELECT * FROM pr_details WHERE ref_id=?", (ref_id,)).fetchone()
 
     # ------------------------------------------------------- notifications
+    def observe_incident(self, key, repo, scope):
+        """Count every occurrence and claim delivery once across concurrent workers."""
+        now = time.time()
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO failure_incidents
+                   (key,repo,scope,first_seen,last_seen,occurrences) VALUES (?,?,?,?,?,1)
+                   ON CONFLICT(key) DO UPDATE SET last_seen=excluded.last_seen,
+                   occurrences=occurrences+1, resolved_at=NULL,
+                   delivered=CASE WHEN resolved_at IS NULL THEN delivered ELSE 0 END""",
+                (key, repo, scope, now, now),
+            )
+            # A crashed worker's claim expires before the next nightly run.
+            claimed = c.execute(
+                """UPDATE failure_incidents SET delivery_claim=? WHERE key=? AND delivered=0
+                   AND (delivery_claim IS NULL OR delivery_claim < ?)""",
+                (now, key, now - 900),
+            ).rowcount
+            return now if claimed else None
+
+    def finish_incident_delivery(self, key, claim, sent):
+        with self.tx() as c:
+            c.execute(
+                """UPDATE failure_incidents SET delivery_claim=NULL, delivered=?
+                   WHERE key=? AND delivery_claim=?""",
+                (int(sent), key, claim),
+            )
+
+    def resolve_incidents(self, repo, scope):
+        with self.tx() as c:
+            c.execute(
+                "UPDATE failure_incidents SET resolved_at=?, delivery_claim=NULL "
+                "WHERE repo=? AND scope=? AND resolved_at IS NULL",
+                (time.time(), repo, scope),
+            )
+
     def notification_sent(self, dedupe_key: str) -> bool:
         row = self.conn.execute(
             "SELECT 1 FROM notifications WHERE dedupe_key=?", (dedupe_key,)

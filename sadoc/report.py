@@ -76,7 +76,7 @@ def build(state: State, note: str = "") -> str:
     failures = list(
         state.conn.execute(
             "SELECT repo, stage, status, detail FROM attempts "
-            "WHERE status IN ('failed','skipped') AND started_at > ? "
+            "WHERE status IN ('failed','skipped','deferred') AND started_at > ? "
             "ORDER BY id DESC LIMIT 20",
             (since,),
         )

@@ -52,11 +52,8 @@ identical failed command more than twice is blocked. Do not evade this with shel
 formatting changes: retry only after identifying and correcting the cause.
 Before long suites, run cheap prerequisite smoke checks: tool versions, an
 authenticated database query, and an actual launch/close of every required browser
-engine. Install the browser revisions pinned by the project's Playwright package
-into PLAYWRIGHT_BROWSERS_PATH (already set to the persistent cache). Missing browser
-executables need installation; missing system libraries need a compatible container
-image. Prove this before spending minutes on tests that cannot run. Keep browser
-package and container-image versions aligned; do not weaken browser sandboxing.
+engine. The matching Playwright image supplies the browser revisions and system
+libraries for container checks. Keep browser sandboxing enabled.
 Inspect the last output after a timeout. Split long suites using the project's
 supported test sharding, with an isolated database per shard. Never leave a timed
 out test running or start a replacement against its database. If you cannot prove
@@ -65,90 +62,112 @@ last useful output, and prerequisite or runtime limit that prevented completion.
 
 ## Playwright browser checks
 
-For Playwright suites, use the executable container helper provided at
-`$SADOC_PLAYWRIGHT_RUNNER`. From the package directory, first install dependencies
-with the project's lockfile-enforcing install command, then run:
+Run the helper from the tested package directory after the locked dependency
+install. Derive required engines from the project's Playwright configuration
+and CI. Repeat `--browser` for each required engine; omitting it probes all three.
 
 ```bash
-node "$SADOC_PLAYWRIGHT_RUNNER" -- npm test
+node "$SADOC_PLAYWRIGHT_RUNNER" --browser chromium -- npm test
 ```
 
-Replace the command after `--` with this project's actual checks and package
-manager. Run the already-installed test script directly with `npm test` (or
-`npm run <script>`); Playwright images provide Node/npm but do not guarantee
-Corepack is installed. Do not use `corepack pnpm` inside the container. The helper
-derives the image tag from the installed `playwright` or
-`@playwright/test` package. It runs the suite inside that exact version's official
-Ubuntu image, as the current non-root user, with the workspace and tool cache
-mounted. It launches, renders a page in, and closes Chromium, Firefox and WebKit
-before starting the suite. Failed preflight prevents the suite from running.
-The helper enables Chromium sandboxing for preflight; the suite keeps its own
-browser launch configuration.
-Inside the container, PLAYWRIGHT_BROWSERS_PATH is `/ms-playwright`, not the host
-cache path. Check that the image's Node version satisfies the project's toolchain
-requirements; if not, report the incompatibility instead of substituting versions.
+Use the project's actual script after `--`. The helper resolves the installed
+`playwright` or `@playwright/test` version on every run, starts the matching
+official Ubuntu image, and launches, renders and closes each selected engine
+before the suite. Chromium preflight enables its sandbox. The container uses
+`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`. A preflight failure stops the suite.
+Use the helper during discovery and replay. Never save a literal Playwright image.
 
-Use this helper for exploration AND the saved recipe. If its container layout
-cannot support the project's database/network setup, the saved recipe may run
-its own policy-compliant Podman command, but must resolve the image from the
-installed package on EVERY replay, after the locked install:
+On the deployed host runtime the checkout, including the locked install and
+generated artifacts, is mounted read-only and copied into the container. Tests
+run from the corresponding package in that disposable copy. The tool cache and
+the shell's environment are unavailable there. If scripts need a pinned Bun or
+Node executable, stage the verified binary from SETUP into an ignored
+directory in the package before running the helper. For example, from a Bun
+package where the correct `bun --version` has already been checked:
 
 ```bash
-image=$(node "$SADOC_PLAYWRIGHT_RUNNER" --image-only) || exit
-# Use "$image" in the separately validated Podman command.
+mkdir -p node_modules/.sadoc-browser-bin
+install -m 755 "$(command -v bun)" node_modules/.sadoc-browser-bin/bun
+node "$SADOC_PLAYWRIGHT_RUNNER" --browser chromium --database "$database" \
+  --postgres-env DATABASE_URL -- bash -ec '
+    export PATH="$PWD/node_modules/.sadoc-browser-bin:$PATH"
+    bun --version
+    CI=true exec bun run test:e2e
+  '
 ```
 
-Run the resolver from the package directory whose tests will run. `--image-only`
-only resolves the image; it does not run browser/database preflight or tests.
-The custom recipe must still demonstrate those prerequisites and all applicable
-checks, preserve browser sandboxing, and set PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-inside the container. Never save a literal versioned Playwright image, including
-one that happened to work during discovery; such recipes are rejected.
-Do not copy libraries out of an older cached browser image, patch browser
-binaries, or try host-library overrides. If the matching image cannot run,
-report its exact error as blocked.
-Do not disable browser sandboxing or change the container security policy.
+Use the same approach for a pinned Node executable. For pnpm, stage its
+complete verified package distribution inside the checkout and call its
+`bin/pnpm.cjs` with that Node, or use an already-installed project script that
+has no dependency on the package-manager CLI. A symlink to the shell's external
+cache will be broken inside the browser container. Check interpreter versions in
+the container and keep engine-strict enabled for npm installs. Put any needed CI
+environment values in the test command. Keep staging files out of commits.
+
+For a pinned Python backend needed by a visual suite, stage the verified uv
+executable in the checkout. If the suite must install Python or locked backend
+dependencies inside the matching image, create a private network using the
+lifecycle below and pass `--network "$network"` to the runner. Run the uv
+install, environment creation, dependency sync and original tests together in
+the disposable copy. The default host browser network has loopback only.
+
+`--image-only` prints the installed package's matching image for an existing,
+separately supported visual recipe. It does not prove a browser launch. The
+deployed helper accepts the standard runner and the existing validated visual
+build; it cannot run arbitrary custom Podman commands. Report the exact
+unsupported prerequisite if neither route can reproduce a needed environment.
 
 ## PostgreSQL-backed tests
 
-When tests need PostgreSQL, start a fresh container with the version from CI and
-the project's test credentials. Register a cleanup trap before creating the
-container and private network. Containers that connect to PostgreSQL must join
-that network. If rootless container DNS is unavailable, create the network with
-`podman network create --disable-dns "$network"` and use the database container's
-IP from `podman inspect`. That rootless bridge IP is reachable from peers on the
-network, but may be unreachable from the sandbox shell. Run a client that uses
-the bridge IP inside a container attached to the private network, including for
-non-browser tests. Use the internal database port (usually 5432) for that URL.
-For tests that run directly in a network-enabled sandbox shell, publish the
-database port on loopback only with `-p 127.0.0.1::5432`. Use `podman port` to
-discover the assigned host port and connect to that port on `127.0.0.1`.
-
-Bound database startup and readiness checks. Poll `pg_isready -h 127.0.0.1`
-through `podman exec` with a fixed number of attempts and a short timeout for
-each command. This checks server startup. Then run an authenticated `SELECT 1`
-from the test process's network using its test URL. Set a short connection
-timeout on each probe (for example, `PGCONNECT_TIMEOUT=3` with `psql`) and an
-outer command timeout so a single stalled probe cannot exhaust the discovery
-budget. If startup fails, capture the database container's logs and stop before
-running the tests.
-
-For a Playwright suite, the helper can perform the authenticated query:
+The deployed helper accepts the following PostgreSQL lifecycle. Use unique
+recipe names, the exact version from CI (supported images are
+`docker.io/library/postgres:16-alpine` and `docker.io/library/postgres:17-alpine`),
+and the project's disposable test credentials. Preserve the argument order.
+Register cleanup before creation. Keep these variables in the same shell.
 
 ```bash
-# network and database name the disposable resources created by SETUP.
-# The URL uses its real test credentials, database name, and internal port.
-address=$(podman inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$database")
-test -n "$address"
-export TEST_DATABASE_URL="postgres://TEST_USER:TEST_PASSWORD@$address:5432/TEST_DB"
-node "$SADOC_PLAYWRIGHT_RUNNER" --network "$network" \
-  --postgres-env TEST_DATABASE_URL -- npm test
+set -e -o pipefail
+suffix=$(cat /proc/sys/kernel/random/uuid)
+network="test-net-$suffix"
+database="test-db-$suffix"
+trap 'podman rm -f "$database" >/dev/null; podman network rm "$network" >/dev/null' EXIT
+podman network create --disable-dns "$network"
+podman run --userns=keep-id --user 0:0 -d --rm --name "$database" --network "$network" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=tester -e POSTGRES_PASSWORD=fixture -e POSTGRES_DB=tests \
+  -e PGDATA=/var/lib/postgresql/sadoc-data docker.io/library/postgres:16-alpine
+ready=
+for attempt in {1..30}; do
+  if podman exec "$database" pg_isready -h 127.0.0.1 -U tester -d tests; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [ -z "$ready" ]; then podman logs "$database"; exit 1; fi
 ```
 
-The helper uses the project's `pg` package from the same container and URL as
-the tests. Each shard needs isolated database state. Put service startup,
-readiness checks, and cleanup in the saved recipe. Use `set -e -o pipefail` so
-piping test output to tail/tee cannot hide errors.
+For tests in the network-enabled recipe shell, obtain their loopback endpoint
+using `endpoint=$(podman port "$database" 5432/tcp)`, export the test URL with
+`@$endpoint/`, and prove an authenticated `SELECT 1` from the test process
+before running the suite. Bound client connection and query timeouts. Each
+independent check or shard gets a fresh database.
+
+When the browser suite hardcodes localhost:5432, join the database's isolated
+network namespace. The URL inside the browser container uses localhost and the
+internal port 5432. The helper accepts the recipe's database alias and uses its
+session-owned container. No fixed port is published on the host.
+
+```bash
+export TEST_DATABASE_URL="postgres://tester:fixture@localhost:5432/tests"
+node "$SADOC_PLAYWRIGHT_RUNNER" --database "$database" \
+  --postgres-env TEST_DATABASE_URL --browser chromium -- npm test
+```
+
+The authenticated query runs with the project's `pg` or `postgres` (postgres.js)
+client before the suite. Use the actual project environment variable, database
+and command. Shell tests use the published endpoint, browser tests sharing the
+database's namespace use its internal port. No `inspect`, manual pull, general
+container listing or custom port publishing is required.
 
 ## Prove the recipe
 
@@ -221,6 +240,12 @@ source cannot supply a compatible executable, report the unmet prerequisite.
 For npm, print `node --version` immediately before `npm ci --engine-strict` in
 the package directory, including when the install runs inside a container.
 Keep engine checks enabled during discovery and replay.
+For pnpm, use the project's CI install command with its tracked build approvals.
+Preserve the exit code and diagnostic from the plain frozen install. An
+ERR_PNPM_IGNORED_BUILDS failure needs the project to address its policy for the
+named build scripts. Keep that failure visible even when browser or database
+checks also fail. Only reproduce PNPM_CONFIG_STRICT_DEP_BUILDS=false or its CLI equivalent if
+CI explicitly uses it for the install. Keep tracked approvals unchanged.
 For Python, when using uv, use `uv python install <pinned-version>` and create
 the test environment with `uv venv --clear --python <pinned-version>`. Export
 that environment's bin directory on PATH so the version check and tests use it.
@@ -238,61 +263,21 @@ The cache is yours to use, but it is also where the recipe's setup belongs: if
 the recipe installs a tool into `/tmp`, the recipe will have to install it again
 every time it is replayed.
 
-**Prefer a container for anything that needs a service.** A database, a message
-broker, a browser with system libraries - anything that would mean installing
-software onto the machine or compiling a service from source - belongs in a
-container image, not in the cache.
+Check SADOC_ALLOW_CONTAINERS before using SADOC_CONTAINER_RUNTIME. On the
+deployed host helper, use the PostgreSQL and browser operations documented
+above. Containers, test databases and browser work directories are disposable.
+Arbitrary image builds, host mounts, custom seccomp profiles, and general
+container administration are outside that contract. An "unsupported operation or
+unowned resource" error is a refusal of the specific operation.
 
-The runtime is the one named by `SADOC_CONTAINER_RUNTIME` (normally `podman`).
-It runs rootless, so it needs no privileges, and it has a normal user
-namespace, so an image that runs as its own user - a database, nearly all of
-them - works as it should. Image layers live under `$SADOC_TOOL_CACHE/containers`, so later runs reuse the
-downloads. Containers themselves and their mutable test data are disposable.
-Build the image once and run the checks inside fresh containers.
-
-A container must stay inside the workspace: no `--privileged`, no host
-network, no host pid/ipc/uts namespace, no extra capabilities, no host
-device, and no mounting anything from the host outside the workspace. Those are
-blocked. Bind the repository and the cache into the container, and nothing else.
-
-The runtime is reached through a helper. The deployed host-recipes helper only
-supports the documented service and browser operations. An "unsupported
-operation or unowned resource" error means the helper refused that command.
-Use the tool installer above for extracting executables from public OCI images.
-
-Use the exact service versions specified by CI or project documentation. Use
-fully qualified image names (for example docker.io/library/postgres:17-alpine),
-not short names that require an interactive registry choice. An image pull error
-is not permission to substitute a different version.
-
-Database state must be fresh for each independent check run and replay. Use a
-unique container name, --rm, and a fresh disposable data directory or volume.
-Use a random UUID for names; $$ is not unique across sandbox commands because the
-PID namespace is recreated. Do not bind any cached database directory into a
-service container. For PostgreSQL, set PGDATA=/var/lib/postgresql/sadoc-data in
-the container writable layer (no data bind mount), outside the image's declared
-volume, and match CI's POSTGRES_USER,
-POSTGRES_PASSWORD and POSTGRES_DB. Changing these variables on an existing data
-directory does not recreate users/databases. Never reuse another repo's database
-or run independent test shards against the same mutable database. Register an
-EXIT/INT/TERM cleanup trap before starting services. The orchestrator also removes
-session-owned containers on shutdown, but each recipe must clean up after itself.
-
-Check readiness with a bounded loop and a real authenticated connection to the
-expected database, not just an open TCP port. On failure inspect service logs once
-and report the unmet prerequisite. If the runtime is unavailable, report blocked;
-do not spend the discovery budget compiling a database or installing host libraries.
-
-Either way, the recipe has to be self-contained and repeatable: it creates what
-it needs, runs the checks, and cleans up after itself.
-
-Use installed or project-pinned toolchains. You have no root, sudo or systemd
-on the machine, and no Docker: the Docker socket is root-equivalent and is
-never used. Check SADOC_ALLOW_CONTAINERS before using SADOC_CONTAINER_RUNTIME; the runtime is
-only available when containers are enabled. Images may run as a non-root user. Writable locations are the
-repository, the package-manager cache and the container runtime's own storage;
-scratch HOME is temporary. If a necessary system library or local service
-cannot be provided within these constraints, explain it under PREREQUISITES.
+When a tracked, mandatory CI job specifically exercises a container-engine
+integration by building project images and applying its own runtime security
+profile, record the workflow path, job, step and test command in CI_ONLY. For
+example, a renderer integration suite may exercise the image and its seccomp
+profile together. Run the other PostgreSQL, unit and Playwright checks locally.
+Confirm that the tracked CI
+job actually runs the full omitted integration test. If it does not, report the
+unsupported operation as a local prerequisite under PREREQUISITES.
 
 Identify the tracked files and directories that define this recipe: configuration,
 build/setup/check scripts (including helpers they import), and build instructions.
@@ -322,10 +307,12 @@ STATUS: ready | blocked | baseline_failed | tool_mismatch | fixture_missing
 SETUP: <reproducible setup shell commands, or NONE>
 VERIFY: <local build/test shell commands, or NONE>
 PREREQUISITES: <unmet local requirements, or NONE>
+BLOCKER_IDS: <space-separated stable identifiers for the primary unmet requirements, or NONE>
 CI_ONLY: <checks that require CI/production access and why, or NONE>
 INPUTS: <JSON array of additional tracked recipe files/directories, or []>
 NOTES: <what was verified, or the specific failure and what is needed>
 CI_ACTION: <exact owner/action@version from one tracked workflow, or NONE>
+CHECKS: <for baseline_failed, JSON evidence for every required local check as described below>
 
 Prefer fenced bash blocks for SETUP and VERIFY, especially for heredocs whose
 contents could look like report fields. For example:
@@ -360,8 +347,22 @@ be supplied. Sadoc retries discovery once on a clean checkout to locate or
 generate a valid fixture.
 
 For baseline_failed, preserve the complete SETUP and VERIFY recipe, including
-the failing command and all applicable checks that would follow it. Sadoc can
-replay those same commands before and after a proposed project fix.
+the failing command and all applicable checks that would follow it. Build the
+CHECKS inventory from the project's required CI and release checks. Include a
+separate object for each lint, test, build and smoke gate. Copy each exact
+command block into VERIFY in inventory order, separated by a newline. Each block
+inherits SETUP and runs in its own subshell. Include any directory change that
+the individual check needs. For each check record its discovery exit code
+(null if it did not run), a distinctive literal diagnostic from its output
+(empty for success or a silent failure), the actual tool version command and an
+exact output line identifying the observed version. Use the same executable,
+directory and environment for the version command and the check. For example:
+
+CHECKS: [{"command":"cargo clippy -- -D warnings","exit":101,"diagnostic":"clippy::useless_borrows_in_formatting","version_command":"cargo clippy --version","version":"<exact version line observed>"},{"command":"cargo test","exit":0,"diagnostic":"","version_command":"cargo --version","version":"<exact version line observed>"}]
+
+If the evidence cannot establish the command, toolchain or failure, report
+blocked. Sadoc compares each entry to complete independent replays before
+accepting the recipe or attempting a project repair.
 
 Set CI_ACTION only when the exact installed tool from that action was run and
 the tool itself cannot process a current input, such as a new format in an
@@ -386,6 +387,11 @@ or that generated files still match the committed copies - for example
 generated bundles are up to date. Those pass on an untouched checkout and fail the
 moment a dependency legitimately changes what is generated. Put the steps that
 produce those files in SETUP, and leave it at that.
+
+Use the same BLOCKER_IDS on repeated failures. Include the operation and required
+version or configuration, for example `postgres:17-alpine`,
+`playwright:v1.65.1-noble`, or `release:<tag>/<asset>`. Omit session names,
+temporary paths, dependent test failures, and credentials.
 
 PREREQUISITES is only for requirements that could **not** be met inside the
 sandbox - a missing system library, a service you cannot start. If the tools the

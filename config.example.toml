@@ -200,3 +200,15 @@ comment_signoff = "\n\n— Sadoc"
 #
 # [repos."other-repo"]
 # verify = "cargo test --workspace"
+#
+# A build may need private inputs from this repository's GitHub releases.
+# Declare the exact tag, literal filename and SHA-256 from the trusted release.
+# Sadoc downloads them with the orchestrator's GitHub identity, verifies them,
+# and exposes the archive read-only as "$SADOC_RELEASE_INPUTS/<asset>" in
+# discovery and replay. SETUP can pass that path to the project's extractor.
+# Staging lasts for one operation, outside the checkout and shared tool cache.
+#
+# [[repos."my-owner/my-repo".release_inputs]]
+# tag = "build-inputs-v2"
+# asset = "build-inputs.tar.gz"
+# sha256 = "<64 lowercase hexadecimal digits>"

@@ -1105,10 +1105,17 @@ class StateReader:
     def notifications_list(self, *, limit: int = 100) -> dict[str, Any]:
         limit = max(1, min(limit, 300))
         with self._connect() as conn:
+            incidents = self._fetchone(
+                conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='failure_incidents'"
+            )
+            # Read-only dashboards can open a database from an older worker.
+            extra = ", i.occurrences, i.last_seen" if incidents else ""
+            join = "LEFT JOIN failure_incidents i ON i.key=n.dedupe_key" if incidents else ""
+            order = "coalesce(i.last_seen, n.ts)" if incidents else "n.ts"
             rows = self._fetchall(
                 conn,
-                "SELECT dedupe_key, ts, repo, pr_number, kind, subject, ok "
-                "FROM notifications ORDER BY ts DESC, dedupe_key ASC LIMIT ?",
+                f"SELECT n.dedupe_key,n.ts,n.repo,n.pr_number,n.kind,n.subject,n.ok{extra} "
+                f"FROM notifications n {join} ORDER BY {order} DESC,n.dedupe_key LIMIT ?",
                 (limit,),
             )
         return {"items": [dict(r) for r in rows]}

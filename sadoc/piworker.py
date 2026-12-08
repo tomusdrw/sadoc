@@ -151,6 +151,7 @@ class PiSession:
         *,
         session_suffix: str = "",
         restrict_checkout: bool = False,
+        release_inputs_dir: Path | None = None,
     ):
         self.cwd = str(cwd)
         self.model = model
@@ -162,7 +163,8 @@ class PiSession:
         self._events: queue.Queue = queue.Queue()
         self._reader: threading.Thread | None = None
         self._stderr: list[str] = []
-        self._restrict_checkout = restrict_checkout
+        self._release_inputs_dir = release_inputs_dir
+        self._restrict_checkout = restrict_checkout or release_inputs_dir is not None
         self._allow_network = allow_network
         self._scrub_env = scrub_env
         self._extra_args = extra_args or []
@@ -268,7 +270,12 @@ class PiSession:
         if KEY_FD_ENV in os.environ:
             for key in ("LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PID"):
                 env.pop(key, None)
-        if self._scrub_env or KEY_DIR.exists() or KEY_FD_ENV in os.environ:
+        if (
+            self._scrub_env
+            or self._release_inputs_dir
+            or KEY_DIR.exists()
+            or KEY_FD_ENV in os.environ
+        ):
             for key in list(env):
                 if key in SECRET_PATTERNS or key.endswith("_API_KEY") or key in self._extra_secrets:
                     env.pop(key, None)
@@ -280,6 +287,9 @@ class PiSession:
         env["SADOC_DISCOVERY"] = "1" if self._discovery else "0"
         if self._restrict_checkout:
             env["SADOC_RESTRICT_CHECKOUT"] = "1"
+        env.pop("SADOC_RELEASE_INPUTS", None)
+        if self._release_inputs_dir:
+            env["SADOC_RELEASE_INPUTS"] = str(self._release_inputs_dir)
         if self._restrict_checkout or KEY_DIR.exists() or KEY_FD_ENV in os.environ:
             env["SADOC_APP_SANDBOX"] = "1"
         env["SADOC_REAL_HOME"] = str(Path.home())

@@ -608,3 +608,28 @@ def test_restart_skips_claimed_preview_but_allows_real_run(tmp_path):
         worker.cfg.dry_run = False
         daemon._sync_queue(10, cycle)
         assert any(job["kind"] == "custom" for job in daemon.queue.status(10))
+
+
+def test_deferred_advisory_keeps_group_and_next_eligible_time(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        worker.detect_repo.return_value = [
+            Update("o/a", "package.json", "npm", "bar", "", "", "1", "2", "major", None)
+        ]
+        worker.build_groups.side_effect = group_updates
+        worker.overlapping_pr.return_value = None
+        worker.process_repo.return_value = JobResult(
+            "o/a", "B", status="deferred", retry_at=900, detail="HTTP 502 for bar@2"
+        )
+        group = group_updates(worker.detect_repo.return_value)[0]
+        queue = Queue(state.conn)
+        queue.sync(["o/a"], [], 0)
+        scan = queue.claim(0, None, True)
+        queue.scanned(scan, service._pending_groups([group]), 86400, 1, "test")
+        now = service.time.time() + 1
+        job = queue.claim(now, None, True)
+        assert job["kind"] == "update"
+        assert service.Service(worker, queue).execute(job) == "deferred"
+        row = state.conn.execute("SELECT * FROM service_jobs WHERE key=?", (job["key"],)).fetchone()
+        assert row["due"] == 900 and row["claimed"] is None
+        assert row["reason"] == "HTTP 502 for bar@2"

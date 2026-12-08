@@ -156,6 +156,7 @@
       running: ["running", "info"],
       failed: ["failed", "danger"],
       skipped: ["skipped", "muted"],
+      deferred: ["deferred", "warn"],
       "dry-run": ["dry-run", "ochre"],
     };
     const [label, tone] = map[status] || [status || "unknown", "muted"];
@@ -636,7 +637,7 @@
     }
 
     const lastHtml = last
-      ? `<span>Last: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${last.status === "ok" ? stamp("ok", "ok") : stamp("failed", "danger")} <span class="mono">${esc(fmtDuration(last.duration_seconds))} · ${esc(fmtRelative(last.finished_at))}</span></span>`
+      ? `<span>Last: <strong>${esc(last.kind)}</strong> ${repoButton(last.repo)} ${stamp(last.status, { ok: "ok", deferred: "warn", failed: "danger" }[last.status] || "muted")} <span class="mono">${esc(fmtDuration(last.duration_seconds))} · ${esc(fmtRelative(last.finished_at))}</span></span>`
       : `<span class="mono">${svc.last_refresh_at ? `Last scope sync ${esc(fmtRelative(svc.last_refresh_at))}` : "Awaiting first scope sync"}</span>`;
 
     const bodyHtml = svc.last_error
@@ -956,7 +957,7 @@
               <td>${n.ok ? stamp("sent", "ok") : stamp("failed", "danger")}</td>
               <td>${stamp(n.kind || "alert", "muted")}</td>
               <td>${n.repo ? repoButton(n.repo) : "—"}${n.pr_number ? ` <span class="mono">#${esc(n.pr_number)}</span>` : ""}</td>
-              <td>${esc(n.subject || "")}</td>
+              <td>${esc(n.subject || "")}${n.occurrences > 1 ? `<div class="cell-sub">${esc(n.occurrences)} occurrences · last seen ${esc(fmtDateTime(n.last_seen))}</div>` : ""}</td>
             </tr>
           `).join("")}
         </tbody>
