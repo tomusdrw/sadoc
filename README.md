@@ -553,6 +553,12 @@ access are saved in the local SQLite database under `owner/repository`. Nothing
 is added to the target repository. Production checks are recorded separately;
 the discovery agent must not deploy or run tests against live production.
 
+If a build needs a private release asset, add a `release_inputs` entry under
+its owner-qualified repository in the operator TOML. Pin the release tag, asset
+filename and SHA-256. Discovery and replay can pass
+`$SADOC_RELEASE_INPUTS/<asset>` to the project's extractor. Changing a pin
+triggers rediscovery. See the [configuration example](config.example.toml).
+
 Validated recipes are reused across unrelated application-source and test changes.
 Rediscovery happens when build inputs change: manifests, lockfiles, toolchain and
 CI configuration, build instructions, conventional script/config directories,

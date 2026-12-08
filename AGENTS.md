@@ -108,6 +108,10 @@ pipeline end to end.
 - Discovery cleanup removes ignored files, nested clones, and submodule working
   trees. It is only for Sadoc's disposable clone, never a user's working copy.
   See `docs/design.md` §11 for recipe caching and replay invariants.
+- The worker and host recipe helper deploy separately. Wire constants live in
+  `sadoc/recipe_protocol.py`. For an incompatible change, update the protocol,
+  check the matching and mismatched handshakes in `tests/test_recipe_transport.py`,
+  and document the host rollout in `docs/nori.md`.
 - The bubblewrap argument order in `extensions/sandbox.ts` is load-bearing.
 - `semver.classify` treats a minor bump on a `0.x` version as breaking.
 - The container rules live in `sadoc/policy.py`, not in the extension. The

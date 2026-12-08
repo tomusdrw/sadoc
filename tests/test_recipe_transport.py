@@ -80,6 +80,18 @@ def test_registration_rejects_another_checkout_root(tmp_path, monkeypatch):
         recipe_transport.HostRecipes(tmp_path, "abcdef123456")
 
 
+def test_protocol_mismatch_reports_rollout_step_before_registration(tmp_path, monkeypatch):
+    monkeypatch.setattr(recipe_host, "PROTOCOL", recipe_transport.PROTOCOL - 1)
+    monkeypatch.setattr(recipe_host, "register", lambda *args: pytest.fail("registered worker"))
+    with (
+        broker(tmp_path, monkeypatch) as workspace,
+        pytest.raises(
+            OSError, match=rf"protocol {recipe_transport.PROTOCOL}.*install-host-recipes"
+        ),
+    ):
+        recipe_transport.HostRecipes(workspace, "abcdef123456")
+
+
 def test_host_cleanup_on_worker_disconnect(tmp_path, monkeypatch):
     closed = threading.Event()
 

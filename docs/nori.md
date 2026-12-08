@@ -121,8 +121,11 @@ The installer reuses a dedicated non-login worker account and its existing
 subordinate IDs, or provisions one for a fresh host. It enables linger,
 installs a root-owned revision of the Python modules and enables
 `sadoc-host-recipes.socket` and `sadoc-host-sign.socket`. Both sockets use
-mode 0600 and belong to the orchestration account. Rerun the installer when
-upgrading the host protocol. The shared work and cache roots belong to the
+mode 0600 and belong to the orchestration account. For a protocol upgrade, drain active recipe jobs, rerun
+the installer from the incoming worker revision, then roll out that worker
+image. The worker checks the protocol before registering a checkout. A
+mismatch at this step indicates that the host helper and worker need matching
+revisions. The shared work and cache roots belong to the
 orchestration user. The managed checkout directory grants the recipe worker
 read/traverse access through inherited ACLs.
 

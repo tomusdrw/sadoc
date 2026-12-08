@@ -9,9 +9,14 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from .recipe_protocol import MAX_REQUEST, PROTOCOL
+
 SOCKET = "/run/sadoc-host/recipes.sock"
-PROTOCOL = 2
 MAX_REPLY = 16 * 1024 * 1024
+_PROTOCOL_ERROR = (
+    f"Worker requires host recipe protocol {PROTOCOL}. "
+    "Run deploy/install-host-recipes from the matching worker revision."
+)
 
 
 class HostRecipes:
@@ -33,7 +38,7 @@ class HostRecipes:
                 }
             )
             if peer.get("protocol") != PROTOCOL:
-                raise OSError("incompatible host recipe protocol; update the host helpers")
+                raise OSError(_PROTOCOL_ERROR)
             self.proxy.bind(self.path)
             self.proxy.listen(8)
             threading.Thread(target=self._serve, daemon=True).start()
@@ -55,7 +60,10 @@ class HostRecipes:
                 raise OSError("incomplete host reply")
             result = json.loads(line)
             if not result.pop("ok", False):
-                raise OSError(result.get("error", "host recipe request failed"))
+                error = result.get("error", "host recipe request failed")
+                if request["op"] == "open" and error == "incompatible host recipe protocol":
+                    raise OSError(_PROTOCOL_ERROR)
+                raise OSError(error)
             return result
 
     def _serve(self):
@@ -68,8 +76,8 @@ class HostRecipes:
                 try:
                     client.settimeout(1815)
                     with client.makefile("rb") as stream:
-                        data = stream.readline(256 * 1024 + 1)
-                    if len(data) > 256 * 1024 or not data.endswith(b"\n"):
+                        data = stream.readline(MAX_REQUEST + 1)
+                    if len(data) > MAX_REQUEST or not data.endswith(b"\n"):
                         raise ValueError("invalid recipe command")
                     req = json.loads(data)
                     argv = req["argv"]
