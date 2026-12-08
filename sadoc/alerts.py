@@ -25,7 +25,6 @@ REMINDER_REVIEW = "reminder_review"
 REMINDER_MERGE = "reminder_merge"
 BLOCKED = "blocked"
 AUTO_MERGED = "auto_merged"
-MERGED = "merged"
 RELEASE_DUE = "release_due"
 BRANCH_FIXED = "branch_fixed"
 UNSUPPORTED_ECOSYSTEM = "unsupported_ecosystem"
@@ -42,7 +41,6 @@ _TONES = {
     BLOCKED: (et.DANGER, et.DANGER_SOFT),
     FAILURE: (et.DANGER, et.DANGER_SOFT),
     AUTO_MERGED: (et.OK, et.OK_SOFT),
-    MERGED: (et.OK, et.OK_SOFT),
     READY_TO_MERGE: (et.OK, et.OK_SOFT),
     NIGHTLY_SUMMARY: (et.ACCENT, et.ACCENT_SOFT),
 }
@@ -444,31 +442,6 @@ def auto_merged(
         repo=repo,
         pr_number=number,
         dedupe_key=f"{AUTO_MERGED}:{repo}#{number}",
-        heading="Another season on the road",
-        persona=p,
-        attention=False,
-    )
-
-
-def merged_by_human(
-    repo: str, number: int, url: str, tier: str, persona: Persona | None = None
-) -> Alert:
-    p = persona or Persona()
-    blocks = _rows(
-        ("Repository", repo),
-        ("Pull request", f"#{number}"),
-        ("Link", url),
-    )
-    blocks.append(
-        Block(kind="note", tone="ok", value="You merged this one yourself. Good to know.")
-    )
-    return Alert(
-        MERGED,
-        p.subject(f"{repo} was merged"),
-        blocks,
-        repo=repo,
-        pr_number=number,
-        dedupe_key=f"{MERGED}:{repo}#{number}",
         heading="Another season on the road",
         persona=p,
         attention=False,

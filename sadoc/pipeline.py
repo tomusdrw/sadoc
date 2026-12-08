@@ -3167,11 +3167,6 @@ class Worker:
             self.state.record_pr(repo, number, state=new_state, updated_at=time.time())
             self.state.log(f"PR is {pr_state.lower()}", repo=repo)
             if new_state == "merged" and not row_get(repo_row, "auto_merged"):
-                self.notify(
-                    alerts.merged_by_human(
-                        repo, number, view.get("url") or "", tier, persona=self.persona
-                    )
-                )
                 # The version may have moved on, which means a release is owed.
                 self.nudge_release(owner, name)
             return f"PR is {pr_state.lower()}"
