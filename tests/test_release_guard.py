@@ -146,6 +146,25 @@ def test_sweep_pages_past_closed_rows_and_handles_old_details(tmp_path, monkeypa
     state.close()
 
 
+def test_release_markers_at_elapsed_time_boundaries():
+    from datetime import UTC, datetime, timedelta
+
+    from sadoc.pipeline import _release_age_marker
+
+    now = datetime(2026, 3, 10, 0, 30, tzinfo=UTC)
+    for hours, marker in [
+        (23.99, "🚨 **<24h**"),
+        (24, "🟠 **<3d**"),
+        (71.99, "🟠 **<3d**"),
+        (72, "🟡 <7d"),
+        (167.99, "🟡 <7d"),
+        (168, ""),
+    ]:
+        published = now - timedelta(hours=hours)
+        assert _release_age_marker(published, now) == marker
+    assert _release_age_marker(None, now) == ""
+
+
 def test_transient_malware_lookup_recovers(monkeypatch):
     from sadoc.gh import GhError
 

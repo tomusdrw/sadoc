@@ -2,6 +2,7 @@
 
 import json
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.error import URLError
@@ -52,7 +53,9 @@ def project(tmp_path, monkeypatch):
     git.commit("initial")
     monkeypatch.setattr(git, "push", Mock())
     state = State(tmp_path / "state.db")
-    monkeypatch.setattr("sadoc.registry.release_date", lambda *args: "2026-03-01")
+    monkeypatch.setattr(
+        "sadoc.registry.release_time", lambda *args: datetime(2026, 3, 1, tzinfo=UTC)
+    )
     gh = Mock()
     gh.api.return_value = []
     gh.default_branch.return_value = "main"
@@ -153,6 +156,7 @@ def test_breaking_updates_are_assessed_before_bump_and_published(project, tier, 
     }
     body = project.gh.open_pr.call_args.args[3]
     assert ASSESSMENT.strip() in body
+    assert "| Package | From | To | Released (UTC) | Release age |" in body
     assert f"| `widget` | {current} | {latest} | 2026-03-01 |" in body
     assert "before changes" in body.lower()
     assert ASSESSMENT.strip() in project.state.pr_details("o/r", 7)["agent_notes"]

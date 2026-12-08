@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -64,6 +64,21 @@ PR_TITLES = {
 }
 
 PR_LABELS = {TIER_A: ["dependencies"], TIER_B: ["dependencies"], TIER_C: ["dependencies"]}
+
+
+def _release_age_marker(published: datetime | None, now: datetime) -> str:
+    if published is None:
+        return ""
+    days = (now - published).days
+    if days < 0:
+        return ""
+    if days < 1:
+        return "🚨 **<24h**"
+    if days < 3:
+        return "🟠 **<3d**"
+    if days < 7:
+        return "🟡 <7d"
+    return ""
 
 
 @dataclass
@@ -1207,11 +1222,15 @@ class Worker:
             else "Updates outdated dependencies in this repository."
         )
         lines = [intro, ""]
-        lines.append("| Package | From | To | Released (UTC) |")
-        lines.append("|---|---|---|---|")
+        lines.append("| Package | From | To | Released (UTC) | Release age |")
+        lines.append("|---|---|---|---|---|")
         for u in updates:
-            date = registry.release_date(u.ecosystem, u.name, u.latest) or "Unknown"
-            lines.append(f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} |")
+            published = registry.release_time(u.ecosystem, u.name, u.latest)
+            date = published.date().isoformat() if published else "Unknown"
+            marker = _release_age_marker(published, datetime.now(UTC))
+            lines.append(
+                f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} | {marker} |"
+            )
         lines.append("")
         if note:
             clean_note, _ = sanitize.split_internal_details(note.strip())
@@ -3611,8 +3630,6 @@ def _age_hours(created_at: str) -> float:
     if not created_at:
         return 0.0
     try:
-        from datetime import datetime
-
         stamp = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
         return max(0.0, (datetime.now(UTC) - stamp).total_seconds() / 3600)
     except (ValueError, TypeError):
