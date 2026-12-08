@@ -1,4 +1,4 @@
-FROM docker.io/library/node:24-bookworm-slim
+FROM docker.io/library/node:26-bookworm-slim
 
 ARG PI_VERSION=1.7.0
 ARG GH_VERSION=2.106.0
