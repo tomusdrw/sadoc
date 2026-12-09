@@ -199,8 +199,26 @@
       );
     }
 
-    // X axis labels
-    const xTickIdxs = pickXTicks(points, n <= 14 ? 7 : 6);
+    // X axis labels — cap tick density to plot width and prevent edge collisions.
+    const maxXTicks = Math.max(2, Math.min(n <= 14 ? 7 : 6, Math.floor(plotW / 68) + 1));
+    const rawXTicks = pickXTicks(points, maxXTicks);
+    const xTickIdxs = [];
+    const minGapPx = 54;
+    for (let k = 0; k < rawXTicks.length; k++) {
+      const idx = rawXTicks[k];
+      const x = xAt(idx);
+      const isLast = k === rawXTicks.length - 1;
+      if (xTickIdxs.length) {
+        const prevX = xAt(xTickIdxs[xTickIdxs.length - 1]);
+        if (x - prevX < minGapPx) {
+          if (isLast && xTickIdxs.length > 1) {
+            xTickIdxs[xTickIdxs.length - 1] = idx;
+          }
+          continue;
+        }
+      }
+      xTickIdxs.push(idx);
+    }
     for (const idx of xTickIdxs) {
       const x = xAt(idx).toFixed(1);
       const anchor = idx === 0 ? "start" : idx === n - 1 ? "end" : "middle";

@@ -2331,6 +2331,7 @@ a:focus-visible {
   position: relative;
   width: 100%;
   min-height: 170px;
+  margin-top: auto;
 }
 
 .chart-svg {

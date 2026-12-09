@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
@@ -83,6 +84,36 @@ _MAX_AUTH_BODY = 4096
 _AUTH_RATE_WINDOW = 60.0
 _AUTH_RATE_LIMIT = 5
 _AUTH_RATE_MAX_CLIENTS = 1024
+_METRICS_PR_LIMIT = 10000
+
+
+def _count_open_at_cutoffs(prs: list[tuple[float, float, str]], cutoffs: list[float]) -> list[int]:
+    """Count PRs open at each sorted cutoff timestamp in O(P log B + B) time."""
+    m = len(cutoffs)
+    if not m or not prs:
+        return [0] * m
+    diff = [0] * (m + 1)
+    for created, updated, st in prs:
+        if created <= 0:
+            continue
+        start_i = bisect_left(cutoffs, created)
+        if start_i >= m:
+            continue
+        if st == "open":
+            diff[start_i] += 1
+        else:
+            end_i = bisect_left(cutoffs, updated)
+            if end_i <= start_i:
+                continue
+            diff[start_i] += 1
+            if end_i < m:
+                diff[end_i] -= 1
+    counts = [0] * m
+    running = 0
+    for i in range(m):
+        running += diff[i]
+        counts[i] = running
+    return counts
 
 
 def _parse_trusted_proxies(
@@ -1283,8 +1314,13 @@ class StateReader:
                     for field in snap_fields:
                         bucket[field] = int(row.get(field) or 0)
 
+            pr_window_start = min(act_start, snap_start_ts)
             pr_rows = self._fetchall(
-                conn, "SELECT state, created_at, updated_at FROM dashboard_prs"
+                conn,
+                "SELECT state, created_at, updated_at FROM dashboard_prs "
+                "WHERE state = 'open' OR created_at >= ? OR coalesce(updated_at, created_at) >= ? "
+                "ORDER BY created_at ASC, repo ASC, number ASC LIMIT ?",
+                (pr_window_start, pr_window_start, _METRICS_PR_LIMIT),
             )
             parsed_prs: list[tuple[float, float, str]] = []
             for row in pr_rows:
@@ -1301,21 +1337,23 @@ class StateReader:
                     if 0 <= idx < len(activity_buckets):
                         activity_buckets[idx][f"prs_{st}"] += 1
 
-            def _estimate_open_prs(cutoff: float) -> int:
-                return sum(
-                    1
-                    for created, updated, st in parsed_prs
-                    if 0 < created <= cutoff and (st == "open" or updated > cutoff)
-                )
-
-            for b in activity_buckets:
-                b["prs_open_est"] = _estimate_open_prs(min(now, b["end_ts"]))
+            act_open_counts = _count_open_at_cutoffs(
+                parsed_prs, [min(now, b["end_ts"]) for b in activity_buckets]
+            )
+            for b, count in zip(activity_buckets, act_open_counts, strict=True):
+                b["prs_open_est"] = count
 
             # Backfill prs_open on snapshot buckets where no snapshot existed yet using prs table.
-            for b in snap_buckets:
-                b["prs_open_est"] = (
-                    b["prs_open"] if b["has_data"] else _estimate_open_prs(min(now, b["end_ts"]))
+            missing_snap_idxs = [i for i, b in enumerate(snap_buckets) if not b["has_data"]]
+            if missing_snap_idxs:
+                missing_counts = _count_open_at_cutoffs(
+                    parsed_prs, [min(now, snap_buckets[i]["end_ts"]) for i in missing_snap_idxs]
                 )
+                for idx, count in zip(missing_snap_idxs, missing_counts, strict=True):
+                    snap_buckets[idx]["prs_open_est"] = count
+            for b in snap_buckets:
+                if b["has_data"]:
+                    b["prs_open_est"] = b["prs_open"]
 
             attempt_rows = self._fetchall(
                 conn,

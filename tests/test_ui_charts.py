@@ -20,7 +20,7 @@ from sadoc.config import Config, Service
 from sadoc.jobqueue import Queue
 from sadoc.run_catalog import RunCatalog
 from sadoc.state import State
-from sadoc.ui import ActivityHub, UIServer
+from sadoc.ui import ActivityHub, StateReader, UIServer, _count_open_at_cutoffs
 
 WEB = Path(__file__).resolve().parents[1] / "sadoc/web"
 CHARTS_JS = WEB / "charts.js"
@@ -511,3 +511,224 @@ process.stdout.write(JSON.stringify(out));
     assert res["dedupTicks"] == [0, 3]
     assert res["ticksZero"]["ticks"][0] == 0
     assert res["ticksBig"]["max"] >= 37
+
+
+def test_count_open_at_cutoffs_matches_bruteforce_and_preserves_old_open_prs(tmp_path):
+    cutoffs = [100.0, 200.0, 300.0, 400.0, 500.0]
+    prs = [
+        (50.0, 60.0, "open"),  # opened before window, still open
+        (100.0, 300.0, "merged"),  # created exactly at cutoff[0], merged at cutoff[2]
+        (150.0, 250.0, "closed"),  # opened and closed inside window
+        (250.0, 200.0, "merged"),  # skewed updated <= created
+        (0.0, 500.0, "open"),  # invalid created_at == 0
+        (50.0, 80.0, "merged"),  # closed before window
+        (600.0, 700.0, "open"),  # created after window
+    ]
+    expected = [
+        sum(1 for created, updated, st in prs if 0 < created <= c and (st == "open" or updated > c))
+        for c in cutoffs
+    ]
+    assert _count_open_at_cutoffs(prs, cutoffs) == expected
+
+    # Verify StateReader.metrics_history SQL filter keeps old still-open PRs and
+    # PRs merged inside the window, while skipping old already-merged PRs.
+    now = time.time()
+    db_path = tmp_path / "prs.db"
+    state = State(db_path)
+    state.record_pr(
+        "acme/web",
+        1,
+        state="open",
+        created_at=now - 60 * 86400,
+        updated_at=now - 50 * 86400,
+    )
+    state.record_pr(
+        "acme/web",
+        2,
+        state="merged",
+        created_at=now - 60 * 86400,
+        updated_at=now - 40 * 86400,
+    )
+    state.record_pr(
+        "acme/web",
+        3,
+        state="merged",
+        created_at=now - 30 * 86400,
+        updated_at=now - 3 * 86400,
+    )
+    state.close()
+
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    data = StateReader(db_path, cfg, ActivityHub()).metrics_history(days=14)
+    # Day 0 (14d ago): PR #1 (still open) + PR #3 (merged 3d ago) => 2 open; PR #2 excluded.
+    assert data["activity"][0]["prs_open_est"] == 2
+    # Final day (today): PR #1 still open, PR #3 already merged => 1 open.
+    assert data["activity"][-1]["prs_open_est"] == 1
+    assert sum(b["prs_merged"] for b in data["activity"]) == 1
+
+
+def test_app_range_change_reverts_and_logs_on_fetch_failure():
+    if not shutil.which("node"):
+        pytest.skip("Node is needed to test app.js range-change error handling")
+
+    runner = """
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const webDir = process.argv[1];
+const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+const configJs = fs.readFileSync(path.join(webDir, "config.js"), "utf8");
+const appJs = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+
+function makeClassList(initial = "") {
+  const set = new Set(initial.split(/\\s+/).filter(Boolean));
+  return {
+    add: (...c) => c.forEach((x) => set.add(x)),
+    remove: (...c) => c.forEach((x) => set.delete(x)),
+    toggle: (c, force) => {
+      const on = force === undefined ? !set.has(c) : Boolean(force);
+      if (on) set.add(c); else set.delete(c);
+      return on;
+    },
+    contains: (c) => set.has(c),
+  };
+}
+function makeEl(tag, attrs = {}) {
+  const listeners = {};
+  return {
+    tagName: tag.toUpperCase(),
+    id: attrs.id || "",
+    className: attrs.class || "",
+    classList: makeClassList(attrs.class || ""),
+    dataset: {},
+    style: {},
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    disabled: false,
+    addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+}
+const elementsById = new Map();
+for (const m of html.matchAll(/<([a-z0-9]+)([^>]*)>/gi)) {
+  const attrs = {};
+  for (const am of m[2].matchAll(/([a-z0-9-]+)="([^"]*)"/gi)) attrs[am[1]] = am[2];
+  if (attrs.id) elementsById.set(attrs.id, makeEl(m[1], attrs));
+}
+const document = {
+  hidden: false,
+  activeElement: null,
+  documentElement: makeEl("html", { "data-theme": "parchment" }),
+  body: makeEl("body"),
+  createElement: (tag) => makeEl(tag),
+  getElementById: (id) => elementsById.get(id) || null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const stored = new Map();
+const errors = [];
+const fetchedMetricsUrls = [];
+let capturedOpts = null;
+let renderCount = 0;
+
+let unhandled = null;
+process.on("unhandledRejection", (err) => { unhandled = err; });
+
+const sandbox = {
+  console: { ...console, error: (...args) => errors.push(args) },
+  URLSearchParams,
+  AbortController,
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 0,
+  clearInterval: () => {},
+  Date,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Set,
+  JSON,
+  encodeURIComponent,
+  localStorage: {
+    getItem: (k) => (stored.has(k) ? stored.get(k) : null),
+    setItem: (k, v) => stored.set(k, String(v)),
+  },
+  EventSource: class { addEventListener() {} close() {} },
+  SadocCharts: {
+    renderBand: (_slot, _view, _metrics, opts) => {
+      renderCount += 1;
+      capturedOpts = opts;
+    },
+  },
+  fetch: async (url) => {
+    if (url.startsWith("/api/metrics")) {
+      fetchedMetricsUrls.push(url);
+      if (url.includes("days=30")) {
+        return { ok: false, status: 503, json: async () => ({ error: "db busy" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ days: 14, snapshots: [], activity: [] }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        service: { phase: "idle", started_at: 1, uptime_seconds: 1, models: { base: { model: "m" } } },
+        budget: { day: "2026-12-09", used: 0, limit: 5, remaining: 5 },
+        counts: { attempts_24h: {} },
+        open_prs: [],
+        next_jobs: [],
+        recent_attempts: [],
+      }),
+    };
+  },
+  document,
+};
+sandbox.window = sandbox;
+
+(async () => {
+  vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
+  vm.runInNewContext(appJs, sandbox, { filename: "app.js" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(capturedOpts && typeof capturedOpts.onRangeChange === "function");
+  const rendersBefore = renderCount;
+
+  // Trigger a range change to 30d that fails with HTTP 503.
+  capturedOpts.onRangeChange(30);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(unhandled, null, "unhandled promise rejection occurred");
+  assert.equal(stored.get("sadoc-chart-days"), undefined, "failed range should not be persisted");
+  assert.ok(renderCount > rendersBefore, "charts should re-render on revert");
+  assert.ok(errors.length >= 1, "failure should be logged via console.error");
+  assert.equal(errors[0][1].days, 30);
+  assert.match(elementsById.get("last-sync").textContent, /db busy/);
+
+  // Clicking 30d again retries (proving state.chartDays reverted back to 14).
+  const callsBefore = fetchedMetricsUrls.length;
+  capturedOpts.onRangeChange(30);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(fetchedMetricsUrls.length, callsBefore + 1);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        ["node", "-e", runner, str(WEB)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
