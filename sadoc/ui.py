@@ -21,7 +21,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import persona as persona_mod
 from . import planner, sanitize
 from .config import Config
+from .state import METRICS_SNAPSHOT_FIELDS, METRICS_SNAPSHOT_INTERVAL, read_metrics_snapshot
 from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError, RunEditor
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
@@ -44,6 +45,7 @@ _STATIC_FILES: dict[str, tuple[Path, str]] = {
     "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
     "/assets/runs.js": (_WEB_DIR / "runs.js", "application/javascript; charset=utf-8"),
     "/assets/config.js": (_WEB_DIR / "config.js", "application/javascript; charset=utf-8"),
+    "/assets/charts.js": (_WEB_DIR / "charts.js", "application/javascript; charset=utf-8"),
     "/assets/markdown.js": (_WEB_DIR / "markdown.js", "application/javascript; charset=utf-8"),
     "/assets/logo.png": (_PACKAGE_DIR / "logo.png", "image/png"),
 }
@@ -1120,6 +1122,346 @@ class StateReader:
             )
         return {"items": [dict(r) for r in rows]}
 
+    def _live_snapshot(self, conn: sqlite3.Connection | None, now: float) -> dict[str, int | float]:
+        return read_metrics_snapshot(conn, now)
+
+    def metrics_history(self, *, days: int = 14) -> dict[str, Any]:
+        days = max(1, min(int(days), 365))
+        now = time.time()
+        tz = self.cfg.service.timezone
+        local_now = datetime.fromtimestamp(now, tz)
+        today = local_now.date()
+
+        snap_fields = METRICS_SNAPSHOT_FIELDS
+
+        # Build snapshot time buckets: hourly for 24h, 6h for <=7d, 12h for <=14d, daily for >14d.
+        if days <= 14:
+            step_sec = 3600 if days == 1 else (6 * 3600 if days <= 7 else 12 * 3600)
+            n_slots = days * (86400 // step_sec)
+            end_slot = int(now // step_sec) * step_sec
+            start_slot = end_slot - (n_slots - 1) * step_sec
+            snap_buckets: list[dict[str, Any]] = []
+            for idx in range(n_slots):
+                slot_ts = float(start_slot + idx * step_sec)
+                dt = datetime.fromtimestamp(slot_ts, tz)
+                short_lbl = dt.strftime("%H:%M") if days == 1 else dt.strftime("%b %d")
+                full_lbl = dt.strftime("%b %d, %H:%M")
+                snap_buckets.append(
+                    {
+                        "ts": slot_ts,
+                        "end_ts": slot_ts + step_sec,
+                        "label": short_lbl,
+                        "full_label": full_lbl,
+                        "has_data": False,
+                        "queue_peak": None,
+                        **dict.fromkeys(snap_fields),
+                    }
+                )
+            snap_start_ts = float(start_slot)
+
+            def snap_index(ts: float) -> int:
+                return int((ts - snap_start_ts) // step_sec)
+        else:
+            snap_day_dates = [today - timedelta(days=days - 1 - i) for i in range(days)]
+            snap_day_idx = {d.isoformat(): i for i, d in enumerate(snap_day_dates)}
+            snap_buckets = []
+            for d in snap_day_dates:
+                start_dt = datetime(d.year, d.month, d.day, tzinfo=tz)
+                next_d = d + timedelta(days=1)
+                end_dt = datetime(next_d.year, next_d.month, next_d.day, tzinfo=tz)
+                snap_buckets.append(
+                    {
+                        "ts": start_dt.timestamp(),
+                        "end_ts": end_dt.timestamp(),
+                        "label": start_dt.strftime("%b %d"),
+                        "full_label": d.isoformat(),
+                        "has_data": False,
+                        "queue_peak": None,
+                        **dict.fromkeys(snap_fields),
+                    }
+                )
+            snap_start_ts = snap_buckets[0]["ts"]
+
+            def snap_index(ts: float) -> int:
+                return snap_day_idx.get(datetime.fromtimestamp(ts, tz).date().isoformat(), -1)
+
+        # Build activity buckets: 24 hourly buckets for 1d, daily buckets for >1d.
+        if days == 1:
+            act_step = 3600
+            act_end = int(now // act_step) * act_step
+            act_start = float(act_end - 23 * act_step)
+            activity_buckets: list[dict[str, Any]] = []
+            for idx in range(24):
+                slot_ts = act_start + idx * act_step
+                dt = datetime.fromtimestamp(slot_ts, tz)
+                activity_buckets.append(
+                    {
+                        "ts": slot_ts,
+                        "end_ts": slot_ts + act_step,
+                        "key": dt.strftime("%Y-%m-%d %H"),
+                        "label": dt.strftime("%H:%M"),
+                        "full_label": dt.strftime("%b %d, %H:%M"),
+                    }
+                )
+
+            def act_index(ts: float) -> int:
+                return int((ts - act_start) // act_step)
+        else:
+            act_dates = [today - timedelta(days=days - 1 - i) for i in range(days)]
+            act_day_idx = {d.isoformat(): i for i, d in enumerate(act_dates)}
+            activity_buckets = []
+            for d in act_dates:
+                start_dt = datetime(d.year, d.month, d.day, tzinfo=tz)
+                next_d = d + timedelta(days=1)
+                end_dt = datetime(next_d.year, next_d.month, next_d.day, tzinfo=tz)
+                activity_buckets.append(
+                    {
+                        "ts": start_dt.timestamp(),
+                        "end_ts": end_dt.timestamp(),
+                        "key": d.isoformat(),
+                        "label": start_dt.strftime("%b %d"),
+                        "full_label": d.isoformat(),
+                    }
+                )
+            act_start = activity_buckets[0]["ts"]
+
+            def act_index(ts: float) -> int:
+                return act_day_idx.get(datetime.fromtimestamp(ts, tz).date().isoformat(), -1)
+
+        act_zero = {
+            "prs_opened": 0,
+            "prs_merged": 0,
+            "prs_closed": 0,
+            "prs_open_est": 0,
+            "attempts_pr_opened": 0,
+            "attempts_failed": 0,
+            "attempts_deferred": 0,
+            "attempts_skipped": 0,
+            "attempts_other": 0,
+            "runs_tier_a": 0,
+            "runs_tier_b": 0,
+            "runs_tier_c": 0,
+            "runs_other": 0,
+            "runs_custom": 0,
+            "custom_ok": 0,
+            "custom_failed": 0,
+            "events_info": 0,
+            "events_warning": 0,
+            "events_error": 0,
+            "notifications_ok": 0,
+            "notifications_failed": 0,
+        }
+        for b in activity_buckets:
+            b.update(act_zero)
+
+        budget_span = max(days, 7)
+        budget_dates = [today - timedelta(days=budget_span - 1 - i) for i in range(budget_span)]
+        budget_map: dict[str, int] = {d.isoformat(): 0 for d in budget_dates}
+
+        with self._connect() as conn:
+            live = self._live_snapshot(conn, now)
+            stored_snaps = self._fetchall(
+                conn,
+                "SELECT * FROM metrics_snapshots WHERE ts >= ? ORDER BY ts ASC",
+                (snap_start_ts,),
+            )
+            snapshot_count = len(stored_snaps)
+
+            all_snaps = [dict(row) for row in stored_snaps]
+            if not all_snaps or abs(now - _safe_float(all_snaps[-1].get("ts"))) >= 30:
+                all_snaps.append(live)
+
+            for row in all_snaps:
+                ts = _safe_float(row.get("ts"))
+                idx = snap_index(ts)
+                if 0 <= idx < len(snap_buckets):
+                    bucket = snap_buckets[idx]
+                    bucket["has_data"] = True
+                    q_tot = int(row.get("queue_total") or 0)
+                    prev_peak = bucket["queue_peak"]
+                    bucket["queue_peak"] = q_tot if prev_peak is None else max(prev_peak, q_tot)
+                    for field in snap_fields:
+                        bucket[field] = int(row.get(field) or 0)
+
+            pr_rows = self._fetchall(
+                conn, "SELECT state, created_at, updated_at FROM dashboard_prs"
+            )
+            parsed_prs: list[tuple[float, float, str]] = []
+            for row in pr_rows:
+                created = _safe_float(row["created_at"])
+                updated = _safe_float(row["updated_at"]) or created
+                st = str(row["state"] or "")
+                parsed_prs.append((created, updated, st))
+                if created >= act_start:
+                    idx = act_index(created)
+                    if 0 <= idx < len(activity_buckets):
+                        activity_buckets[idx]["prs_opened"] += 1
+                if st in ("merged", "closed") and updated >= act_start:
+                    idx = act_index(updated)
+                    if 0 <= idx < len(activity_buckets):
+                        activity_buckets[idx][f"prs_{st}"] += 1
+
+            def _estimate_open_prs(cutoff: float) -> int:
+                return sum(
+                    1
+                    for created, updated, st in parsed_prs
+                    if 0 < created <= cutoff and (st == "open" or updated > cutoff)
+                )
+
+            for b in activity_buckets:
+                b["prs_open_est"] = _estimate_open_prs(min(now, b["end_ts"]))
+
+            # Backfill prs_open on snapshot buckets where no snapshot existed yet using prs table.
+            for b in snap_buckets:
+                b["prs_open_est"] = (
+                    b["prs_open"] if b["has_data"] else _estimate_open_prs(min(now, b["end_ts"]))
+                )
+
+            attempt_rows = self._fetchall(
+                conn,
+                "SELECT stage, status, started_at FROM attempts WHERE started_at >= ?",
+                (act_start,),
+            )
+            for row in attempt_rows:
+                idx = act_index(_safe_float(row["started_at"]))
+                if not (0 <= idx < len(activity_buckets)):
+                    continue
+                b = activity_buckets[idx]
+                st = str(row["status"] or "").lower()
+                if st == "pr_opened":
+                    b["attempts_pr_opened"] += 1
+                elif st == "failed":
+                    b["attempts_failed"] += 1
+                elif st == "deferred":
+                    b["attempts_deferred"] += 1
+                elif st == "skipped":
+                    b["attempts_skipped"] += 1
+                else:
+                    b["attempts_other"] += 1
+
+                stage = str(row["stage"] or "").lower()
+                if stage == "tier_a":
+                    b["runs_tier_a"] += 1
+                elif stage == "tier_b":
+                    b["runs_tier_b"] += 1
+                elif stage == "tier_c":
+                    b["runs_tier_c"] += 1
+                else:
+                    b["runs_other"] += 1
+
+            custom_tables = (
+                ("custom_executions", "custom_previews")
+                if self.cfg.dry_run
+                else ("custom_executions",)
+            )
+            for table in custom_tables:
+                custom_rows = self._fetchall(
+                    conn,
+                    f"SELECT started, result FROM {table} WHERE started >= ?",
+                    (act_start,),
+                )
+                for row in custom_rows:
+                    idx = act_index(_safe_float(row["started"]))
+                    if not (0 <= idx < len(activity_buckets)):
+                        continue
+                    b = activity_buckets[idx]
+                    b["runs_custom"] += 1
+                    res = _parse_json(row["result"], {})
+                    st = str(res.get("status", "") if isinstance(res, dict) else "").lower()
+                    if st == "failed":
+                        b["custom_failed"] += 1
+                    else:
+                        b["custom_ok"] += 1
+
+            event_rows = self._fetchall(
+                conn, "SELECT ts, level FROM events WHERE ts >= ?", (act_start,)
+            )
+            for row in event_rows:
+                idx = act_index(_safe_float(row["ts"]))
+                if not (0 <= idx < len(activity_buckets)):
+                    continue
+                lvl = str(row["level"] or "info").lower()
+                if lvl in ("error", "critical"):
+                    activity_buckets[idx]["events_error"] += 1
+                elif lvl in ("warn", "warning"):
+                    activity_buckets[idx]["events_warning"] += 1
+                else:
+                    activity_buckets[idx]["events_info"] += 1
+
+            notif_rows = self._fetchall(
+                conn, "SELECT ts, ok FROM notifications WHERE ts >= ?", (act_start,)
+            )
+            for row in notif_rows:
+                idx = act_index(_safe_float(row["ts"]))
+                if not (0 <= idx < len(activity_buckets)):
+                    continue
+                if row["ok"]:
+                    activity_buckets[idx]["notifications_ok"] += 1
+                else:
+                    activity_buckets[idx]["notifications_failed"] += 1
+
+            budget_rows = self._fetchall(
+                conn,
+                "SELECT day, submissions FROM service_budget WHERE day >= ?",
+                (budget_dates[0].isoformat(),),
+            )
+            for row in budget_rows:
+                day_key = str(row["day"] or "")
+                if day_key in budget_map:
+                    budget_map[day_key] = int(row["submissions"] or 0)
+
+            cost_rows = self._fetchall(
+                conn,
+                "SELECT repo, kind, seconds FROM service_costs "
+                "ORDER BY seconds DESC, repo ASC, kind ASC LIMIT 10",
+            )
+
+        budget_days = [
+            {
+                "day": d.isoformat(),
+                "label": datetime(d.year, d.month, d.day, tzinfo=tz).strftime("%b %d"),
+                "used": budget_map[d.isoformat()],
+            }
+            for d in budget_dates
+        ]
+
+        populated_snaps = [b for b in snap_buckets if b["has_data"]]
+        q_totals = [int(b["queue_total"]) for b in populated_snaps]
+        q_peaks = [int(b["queue_peak"]) for b in populated_snaps if b["queue_peak"] is not None]
+        queue_stats = {
+            "current": int(live["queue_total"]),
+            "peak": max(q_peaks) if q_peaks else int(live["queue_total"]),
+            "avg": round(sum(q_totals) / len(q_totals), 1) if q_totals else 0.0,
+            "delta": (q_totals[-1] - q_totals[0]) if len(q_totals) >= 2 else None,
+            "samples": snapshot_count,
+        }
+
+        for b in snap_buckets:
+            b.pop("end_ts", None)
+        for b in activity_buckets:
+            b.pop("end_ts", None)
+
+        return {
+            "now": now,
+            "days": days,
+            "timezone": str(tz),
+            "snapshot_interval_seconds": METRICS_SNAPSHOT_INTERVAL,
+            "snapshot_count": snapshot_count,
+            "budget_limit": int(self.cfg.max_prs_per_night),
+            "queue_stats": queue_stats,
+            "snapshots": snap_buckets,
+            "activity": activity_buckets,
+            "budget_days": budget_days,
+            "costs": [
+                {
+                    "repo": str(r["repo"]),
+                    "kind": str(r["kind"]),
+                    "seconds": round(_safe_float(r["seconds"]), 1),
+                }
+                for r in cost_rows
+            ],
+        }
+
 
 class _SadocHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -1420,6 +1762,13 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/api/overview":
             self._send_json(reader.overview(), head_only=head_only)
+            return
+
+        if path == "/api/metrics":
+            self._send_json(
+                reader.metrics_history(days=self._int_param(query, "days", 14)),
+                head_only=head_only,
+            )
             return
 
         if path == "/api/queue":

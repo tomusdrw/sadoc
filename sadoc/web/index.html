@@ -149,6 +149,8 @@
           </article>
         </div>
 
+        <div class="charts-slot" id="charts-overview"></div>
+
         <div class="broadsheet">
           <div class="broadsheet-main">
             <section class="ledger-section">
@@ -193,6 +195,7 @@
 
       <!-- 02: QUEUE -->
       <section class="view" id="view-queue" aria-label="Work Queue">
+        <div class="charts-slot" id="charts-queue"></div>
         <div class="filter-bar">
           <div class="filter-tabs" id="queue-status-chips">
             <button class="filter-tab active" data-qstatus="all" type="button">All <span class="mono" data-count="total">0</span></button>
@@ -220,6 +223,7 @@
 
       <!-- 03: PULL REQUESTS -->
       <section class="view" id="view-prs" aria-label="Pull Requests">
+        <div class="charts-slot" id="charts-prs"></div>
         <div class="filter-bar">
           <div class="filter-tabs" id="pr-state-chips">
             <button class="filter-tab active" data-prstate="open" type="button">Open <span class="mono" data-count="open">0</span></button>
@@ -236,6 +240,7 @@
 
       <!-- 04: REPOSITORIES -->
       <section class="view" id="view-repos" aria-label="Repositories">
+        <div class="charts-slot" id="charts-repos"></div>
         <div class="filter-bar">
           <div class="filter-tabs" id="repo-scope-chips">
             <button class="filter-tab active" data-rscope="in" type="button">In Scope <span class="mono" data-count="in">0</span></button>
@@ -257,6 +262,7 @@
 
       <!-- 05: CHRONICLE (ACTIVITY & LOGS) -->
       <section class="view" id="view-logs" aria-label="Chronicle and Logs">
+        <div class="charts-slot" id="charts-logs"></div>
         <div class="filter-bar">
           <div class="filter-tabs" id="activity-tabs">
             <button class="filter-tab active" data-atab="console" type="button">Live Wire</button>
@@ -302,6 +308,7 @@
         </div>
       </section>
       <section class="view" id="view-config" aria-label="Configuration">
+        <div class="charts-slot" id="charts-config"></div>
         <div class="config-layout">
           <form id="config-editor" class="config-panel">
             <div class="config-panel-head">
@@ -337,6 +344,7 @@
         </div>
       </section>
       <section class="view" id="view-runs" aria-label="Runs">
+        <div class="charts-slot" id="charts-runs"></div>
         <div class="run-catalog" id="run-catalog"></div>
       </section>
     </main>
@@ -381,6 +389,7 @@
   </div>
 
   <script src="/assets/markdown.js" defer></script>
+  <script src="/assets/charts.js" defer></script>
   <script src="/assets/runs.js" defer></script>
   <script src="/assets/config.js" defer></script>
   <script src="/assets/app.js" defer></script>

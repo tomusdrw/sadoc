@@ -130,5 +130,12 @@ pipeline end to end.
   dependencies. It renders model-written notes, so it escapes all source text
   first and emits only its own tags; `tests/test_ui_markdown.py` holds that
   contract. Emails have a separate Python renderer, `email_template._markdown`.
+- `sadoc/web/charts.js` is a hand-written SVG chart module for the same
+  no-dependencies / `script-src 'self'` reason. Live queue/repo/dep tables only
+  hold current state, so `service.py` records periodic `metrics_snapshots` rows
+  via `state.read_metrics_snapshot` (shared with `ui.py`'s `/api/metrics`),
+  while timestamped tables (`prs`, `attempts`, `events`, `notifications`,
+  `service_budget`, `custom_executions`) are aggregated directly.
+  `tests/test_ui_charts.py` holds this contract.
 
 `docs/design.md` explains each of these.
