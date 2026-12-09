@@ -1,9 +1,30 @@
 (() => {
   "use strict";
 
+  function loadChartDays() {
+    const raw = Number(localStorage.getItem("sadoc-chart-days"));
+    return [1, 7, 14, 30, 90].includes(raw) ? raw : 14;
+  }
+
+  function loadCollapsedCharts() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem("sadoc-charts-collapsed") || "[]");
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  const METRICS_POLL_TTL_MS = 30000;
+
   const state = {
     view: "overview",
     overview: null,
+    metrics: null,
+    metricsFetchedAt: 0,
+    chartDays: loadChartDays(),
+    collapsedCharts: loadCollapsedCharts(),
+    pendingChartsRender: false,
     queue: null,
     prs: null,
     repos: null,
@@ -215,6 +236,7 @@
   // ---- API ----
   const reqSeq = {
     overview: 0,
+    metrics: 0,
     queue: 0,
     prs: 0,
     repos: 0,
@@ -284,7 +306,7 @@
     if (state.drawer?.type === "pr") {
       return refreshDrawerStatus(state.drawer);
     }
-    if (!["overview", "prs"].includes(state.view)) return refreshActiveView();
+    if (!["overview", "prs"].includes(state.view)) return refreshActiveView({ forceMetrics: true });
     button.disabled = true;
     button.textContent = "Checking GitHub…";
     let notice;
@@ -296,7 +318,7 @@
       button.disabled = false;
       button.textContent = "Refresh";
     }
-    await refreshActiveView();
+    await refreshActiveView({ forceMetrics: true });
     if (notice) $("last-sync").textContent = notice;
   }
 
@@ -310,8 +332,82 @@
     renderOverview(data);
   }
 
-  async function refreshActiveView() {
+  function renderActiveCharts({ force = false } = {}) {
+    if (!window.SadocCharts || !state.metrics) return;
+    const slot = $(`charts-${state.view}`);
+    if (!slot) return;
+    if (!force && slot.querySelector(".chart-stage:hover")) {
+      state.pendingChartsRender = true;
+      return;
+    }
+    state.pendingChartsRender = false;
+    window.SadocCharts.renderBand(slot, state.view, state.metrics, {
+      collapsed: state.collapsedCharts.has(state.view),
+      onRangeChange: (nextDays) => {
+        if (nextDays === state.chartDays) return;
+        const prevDays = state.chartDays;
+        state.chartDays = nextDays;
+        refreshMetrics({ force: true, days: nextDays })
+          .then((applied) => {
+            if (applied) {
+              localStorage.setItem("sadoc-chart-days", String(nextDays));
+            }
+          })
+          .catch((err) => {
+            const msg = err && err.message ? err.message : String(err);
+            console.error("Chart range change refresh failed", {
+              days: nextDays,
+              message: msg,
+            });
+            if (state.chartDays === nextDays) {
+              state.chartDays = prevDays;
+              renderActiveCharts({ force: true });
+              if (msg !== "Authentication required") {
+                const syncEl = $("last-sync");
+                if (syncEl) syncEl.textContent = `Charts error: ${msg}`;
+              }
+            }
+          });
+      },
+      onToggleCollapse: (view) => {
+        if (state.collapsedCharts.has(view)) state.collapsedCharts.delete(view);
+        else state.collapsedCharts.add(view);
+        localStorage.setItem("sadoc-charts-collapsed", JSON.stringify([...state.collapsedCharts]));
+        renderActiveCharts({ force: true });
+      },
+      onHoverEnd: () => {
+        if (state.pendingChartsRender) renderActiveCharts({ force: true });
+      },
+    });
+  }
+
+  async function refreshMetrics({ force = false, days = state.chartDays } = {}) {
+    if (
+      !force &&
+      state.metrics &&
+      state.metrics.days === days &&
+      Date.now() - state.metricsFetchedAt < METRICS_POLL_TTL_MS
+    ) {
+      return false;
+    }
+    const token = ++reqSeq.metrics;
+    const params = new URLSearchParams({ days: String(days) });
+    const data = await apiJson(`/api/metrics?${params}`);
+    if (token !== reqSeq.metrics) return false;
+    state.metrics = data;
+    state.metricsFetchedAt = Date.now();
+    renderActiveCharts({ force });
+    return true;
+  }
+
+  async function refreshActiveView({ forceMetrics = false } = {}) {
     try {
+      const metricsTask = refreshMetrics({ force: forceMetrics }).catch((err) => {
+        console.error("Background metrics refresh failed", {
+          days: state.chartDays,
+          message: err && err.message ? err.message : String(err),
+        });
+      });
       await refreshOverview();
       if (state.view === "queue") await refreshQueue();
       else if (state.view === "prs") await refreshPrs();
@@ -322,6 +418,7 @@
         runsView ??= window.SadocRuns.init($("run-catalog"), null, apiJson, esc, () => state.view === "runs");
         await runsView.refresh();
       }
+      await metricsTask;
       if (state.lastSyncAt) {
         $("last-sync").textContent = `Synced ${fmtClock(state.lastSyncAt)}`;
       }
@@ -1337,7 +1434,7 @@
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      refreshActiveView();
+      refreshActiveView({ forceMetrics: true });
     }, ms);
   }
 
@@ -1371,6 +1468,7 @@
     const titleEl = $("view-title");
     if (titleEl) titleEl.textContent = VIEW_TITLES[view] || view;
     if (view === "logs" && subtab) setActivityTab(subtab);
+    renderActiveCharts({ force: true });
     refreshActiveView();
   }
 
@@ -1537,6 +1635,10 @@
     const debouncedPrs = debounce(refreshPrs, 200);
     const debouncedRepos = debounce(refreshRepos, 200);
     const debouncedActivity = debounce(refreshActivitySubtab, 200);
+    const debouncedChartsResize = debounce(() => renderActiveCharts({ force: true }), 150);
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("resize", debouncedChartsResize);
+    }
 
     // Queue filters
     $("queue-status-chips").addEventListener("click", (ev) => {

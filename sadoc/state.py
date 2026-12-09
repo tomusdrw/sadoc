@@ -19,6 +19,110 @@ from .config import HOME
 
 DEFAULT_DB = HOME / "state.db"
 
+METRICS_SNAPSHOT_INTERVAL = 15 * 60
+METRICS_SNAPSHOT_FIELDS = (
+    "queue_total",
+    "queue_running",
+    "queue_ready",
+    "queue_overdue",
+    "queue_scheduled",
+    "queue_retrying",
+    "queue_blocked",
+    "queue_update",
+    "queue_monitor",
+    "queue_custom",
+    "queue_scan",
+    "prs_open",
+    "prs_merged",
+    "prs_closed",
+    "repos_in_scope",
+    "repos_excluded",
+    "outdated_total",
+    "outdated_major",
+    "outdated_minor",
+    "outdated_patch",
+)
+
+
+def read_metrics_snapshot(conn: sqlite3.Connection | None, now: float) -> dict[str, int | float]:
+    """Read a live point-in-time snapshot from SQLite, tolerating missing tables."""
+
+    def _one(sql: str, params=()):
+        if conn is None:
+            return None
+        try:
+            return conn.execute(sql, params).fetchone()
+        except sqlite3.OperationalError:
+            return None
+
+    q = _one(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN claimed IS NOT NULL THEN 1 ELSE 0 END) AS running, "
+        "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) LIKE '%overlapping%' THEN 1 ELSE 0 END) AS blocked, "
+        "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts > 0 AND due > :now THEN 1 ELSE 0 END) AS retrying, "
+        "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now AND (:now - due) >= 60 THEN 1 ELSE 0 END) AS overdue, "
+        "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND due <= :now THEN 1 ELSE 0 END) AS ready, "
+        "SUM(CASE WHEN claimed IS NULL AND lower(coalesce(reason,'')) NOT LIKE '%overlapping%' AND attempts = 0 AND due > :now THEN 1 ELSE 0 END) AS scheduled, "
+        "SUM(CASE WHEN kind='update' THEN 1 ELSE 0 END) AS update_n, "
+        "SUM(CASE WHEN kind='monitor' THEN 1 ELSE 0 END) AS monitor_n, "
+        "SUM(CASE WHEN kind='custom' THEN 1 ELSE 0 END) AS custom_n, "
+        "SUM(CASE WHEN kind='scan' THEN 1 ELSE 0 END) AS scan_n "
+        "FROM service_jobs",
+        {"now": now},
+    )
+    p = _one(
+        "SELECT "
+        "SUM(CASE WHEN state='open' THEN 1 ELSE 0 END) AS open_n, "
+        "SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) AS merged_n, "
+        "SUM(CASE WHEN state='closed' THEN 1 ELSE 0 END) AS closed_n "
+        "FROM dashboard_prs"
+    )
+    if p is None:
+        p = _one(
+            "SELECT "
+            "SUM(CASE WHEN state='open' THEN 1 ELSE 0 END) AS open_n, "
+            "SUM(CASE WHEN state='merged' THEN 1 ELSE 0 END) AS merged_n, "
+            "SUM(CASE WHEN state='closed' THEN 1 ELSE 0 END) AS closed_n "
+            "FROM prs"
+        )
+    r = _one(
+        "SELECT "
+        "SUM(CASE WHEN in_scope=1 THEN 1 ELSE 0 END) AS in_scope, "
+        "SUM(CASE WHEN in_scope=0 THEN 1 ELSE 0 END) AS excluded "
+        "FROM repos"
+    )
+    d = _one(
+        "SELECT COUNT(*) AS total, "
+        "SUM(CASE WHEN bump_kind='major' THEN 1 ELSE 0 END) AS major, "
+        "SUM(CASE WHEN bump_kind='minor' THEN 1 ELSE 0 END) AS minor, "
+        "SUM(CASE WHEN bump_kind='patch' THEN 1 ELSE 0 END) AS patch "
+        "FROM deps WHERE bump_kind IS NOT NULL"
+    )
+    return {
+        "ts": float(now),
+        "queue_total": int((q["total"] or 0) if q else 0),
+        "queue_running": int((q["running"] or 0) if q else 0),
+        "queue_ready": int((q["ready"] or 0) if q else 0),
+        "queue_overdue": int((q["overdue"] or 0) if q else 0),
+        "queue_scheduled": int((q["scheduled"] or 0) if q else 0),
+        "queue_retrying": int((q["retrying"] or 0) if q else 0),
+        "queue_blocked": int((q["blocked"] or 0) if q else 0),
+        "queue_update": int((q["update_n"] or 0) if q else 0),
+        "queue_monitor": int((q["monitor_n"] or 0) if q else 0),
+        "queue_custom": int((q["custom_n"] or 0) if q else 0),
+        "queue_scan": int((q["scan_n"] or 0) if q else 0),
+        "prs_open": int((p["open_n"] or 0) if p else 0),
+        "prs_merged": int((p["merged_n"] or 0) if p else 0),
+        "prs_closed": int((p["closed_n"] or 0) if p else 0),
+        "repos_in_scope": int((r["in_scope"] or 0) if r else 0),
+        "repos_excluded": int((r["excluded"] or 0) if r else 0),
+        "outdated_total": int((d["total"] or 0) if d else 0),
+        "outdated_major": int((d["major"] or 0) if d else 0),
+        "outdated_minor": int((d["minor"] or 0) if d else 0),
+        "outdated_patch": int((d["patch"] or 0) if d else 0),
+    }
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
     owner TEXT NOT NULL,
@@ -143,6 +247,30 @@ CREATE TABLE IF NOT EXISTS notifications (
     subject TEXT,
     sent_id TEXT,
     ok INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS metrics_snapshots (
+    ts REAL PRIMARY KEY,
+    queue_total INTEGER NOT NULL DEFAULT 0,
+    queue_running INTEGER NOT NULL DEFAULT 0,
+    queue_ready INTEGER NOT NULL DEFAULT 0,
+    queue_overdue INTEGER NOT NULL DEFAULT 0,
+    queue_scheduled INTEGER NOT NULL DEFAULT 0,
+    queue_retrying INTEGER NOT NULL DEFAULT 0,
+    queue_blocked INTEGER NOT NULL DEFAULT 0,
+    queue_update INTEGER NOT NULL DEFAULT 0,
+    queue_monitor INTEGER NOT NULL DEFAULT 0,
+    queue_custom INTEGER NOT NULL DEFAULT 0,
+    queue_scan INTEGER NOT NULL DEFAULT 0,
+    prs_open INTEGER NOT NULL DEFAULT 0,
+    prs_merged INTEGER NOT NULL DEFAULT 0,
+    prs_closed INTEGER NOT NULL DEFAULT 0,
+    repos_in_scope INTEGER NOT NULL DEFAULT 0,
+    repos_excluded INTEGER NOT NULL DEFAULT 0,
+    outdated_total INTEGER NOT NULL DEFAULT 0,
+    outdated_major INTEGER NOT NULL DEFAULT 0,
+    outdated_minor INTEGER NOT NULL DEFAULT 0,
+    outdated_patch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_deps_repo ON deps(repo);
@@ -608,6 +736,35 @@ class State:
                 )
             )
         return list(self.conn.execute("SELECT * FROM events ORDER BY ts DESC LIMIT ?", (limit,)))
+
+    # ------------------------------------------------------- metrics
+    def latest_metrics_snapshot_ts(self) -> float:
+        try:
+            row = self.conn.execute("SELECT MAX(ts) AS ts FROM metrics_snapshots").fetchone()
+        except sqlite3.OperationalError:
+            return 0.0
+        return float(row["ts"]) if row and row["ts"] is not None else 0.0
+
+    def record_metrics_snapshot(
+        self, now: float | None = None, *, retention_days: int = 180
+    ) -> dict[str, int | float]:
+        """Capture a point-in-time snapshot of queue, PR, repo, and dependency counts."""
+        ts = float(time.time() if now is None else now)
+        with self.tx() as c:
+            snap = read_metrics_snapshot(c, ts)
+            cols = ("ts", *METRICS_SNAPSHOT_FIELDS)
+            placeholders = ",".join("?" for _ in cols)
+            c.execute(
+                f"INSERT OR REPLACE INTO metrics_snapshots ({','.join(cols)}) "
+                f"VALUES ({placeholders})",
+                [snap[col] for col in cols],
+            )
+            if retention_days > 0:
+                c.execute(
+                    "DELETE FROM metrics_snapshots WHERE ts < ?",
+                    (ts - retention_days * 86400,),
+                )
+        return snap
 
     def close(self) -> None:
         self.conn.close()

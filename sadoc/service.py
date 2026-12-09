@@ -18,13 +18,15 @@ from . import detect, planner, workspaces
 from .jobqueue import MONITOR_INTERVAL, Queue
 from .pipeline import Worker
 from .run_catalog import RunCatalog
-from .state import State
+from .state import METRICS_SNAPSHOT_INTERVAL, State
 from .ui import ActivityHub, UIServer
 
 _PR_SWEEP_PAGE = 500
 # Leave room inside the dashboard's 65s deadline for a final 12s gh lookup and DB write.
 _PR_SWEEP_START_WINDOW = 45
 _PRIORITY = {"A": 30, "B": 40, "C": 90}
+SNAPSHOT_INTERVAL = METRICS_SNAPSHOT_INTERVAL
+SNAPSHOT_MIN_EVENT_GAP = 5 * 60
 
 
 def _group_payload(group):
@@ -57,6 +59,10 @@ class Service:
         self.refresh_at = 0
         self.sync_prs = True
         self.last_reminder_check = time.time()
+        last_snap = (
+            self.state.latest_metrics_snapshot_ts() if isinstance(self.state, State) else 0.0
+        )
+        self._last_snapshot_at = float(last_snap) if isinstance(last_snap, (int, float)) else 0.0
         self.state.conn.execute(
             "CREATE TABLE IF NOT EXISTS service_budget (day TEXT PRIMARY KEY, submissions INTEGER)"
         )
@@ -396,6 +402,17 @@ class Service:
             self._cycle = cycle
             self.sync_prs = False
 
+    def _maybe_snapshot(self, now: float, *, min_interval: float = SNAPSHOT_INTERVAL) -> None:
+        if now - self._last_snapshot_at < min_interval:
+            return
+        if not isinstance(self.state, State):
+            return
+        try:
+            self.state.record_metrics_snapshot(now)
+            self._last_snapshot_at = now
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Could not record metrics snapshot", exc_info=True)
+
     def tick(self):
         now = time.time()
         if self._remind_if_due(now):
@@ -405,9 +422,11 @@ class Service:
         ):
             if self.entries:
                 self._sync_if_needed(now)
+            self._maybe_snapshot(now)
             if self.hub is not None:
                 self.hub.set_phase("sleeping")
             return False
+        refreshed = False
         if now >= self.refresh_at:
             if self.hub is not None:
                 self.hub.set_phase("refreshing")
@@ -415,10 +434,14 @@ class Service:
             self.entries = {e["repo"]: e for e in entries}
             self.refresh_at = time.time() + 900
             self.sync_prs = True
+            refreshed = True
             if self.hub is not None:
                 self.hub.record_refresh(now, self.refresh_at)
         self._sync_if_needed(now)
         now = time.time()
+        self._maybe_snapshot(
+            now, min_interval=SNAPSHOT_MIN_EVENT_GAP if refreshed else SNAPSHOT_INTERVAL
+        )
         remaining = planner.remaining_window(self.cfg, now)
         job = self.queue.claim(
             now,
@@ -449,6 +472,7 @@ class Service:
         else:
             if self.hub is not None:
                 self.hub.job_finished(job, status=status, duration=time.monotonic() - started)
+        self._maybe_snapshot(time.time(), min_interval=SNAPSHOT_MIN_EVENT_GAP)
         return True
 
 
