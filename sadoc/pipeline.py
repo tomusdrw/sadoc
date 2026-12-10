@@ -328,6 +328,8 @@ class Worker:
         self._pool_checkout = None
         self._session_suffix = ""
         self._job_progress: JobProgress | None = None
+        self.pi_event_handler: Callable[[dict], None] | None = None
+        self._pi_stage: str = ""
         self.persona = persona.load(getattr(cfg, "persona", None))
         self.adv_cache = advisories.AdvisoryCache(gh)
         self._setup_attempts: dict[tuple[str, str], dict] = {}
@@ -341,8 +343,23 @@ class Worker:
         self._baseline_repair_attempts.clear()
         self._discovered_repos.clear()
 
+    @contextmanager
+    def _stage(self, name: str) -> Iterator[None]:
+        previous = self._pi_stage
+        self._pi_stage = name
+        try:
+            yield
+        finally:
+            self._pi_stage = previous
+
     def _prompt(
-        self, session: PiSession, message: str, *, note: bool = False, **options
+        self,
+        session: PiSession,
+        message: str,
+        *,
+        note: bool = False,
+        stage: str = "",
+        **options,
     ) -> TurnResult:
         """Apply explicit global overrides to a prompt's existing budgets."""
         limits = self.cfg.timeouts
@@ -352,11 +369,26 @@ class Worker:
             options["timeout"] = limits.prompt_wall_clock
         if limits.prompt_inactivity is not None:
             options["idle_timeout"] = limits.prompt_inactivity
+        effective_stage = stage or ("note" if note else "")
+        if effective_stage:
+            with self._stage(effective_stage):
+                return session.prompt(message, **options)
         return session.prompt(message, **options)
 
     def _pi_session(self, **kwargs) -> PiSession:
         if self._session_suffix:
             kwargs["session_suffix"] = self._session_suffix
+        if self.pi_event_handler is not None and "on_event" not in kwargs:
+            handler = self.pi_event_handler
+
+            def forward(event: dict) -> None:
+                stage = self._pi_stage
+                if stage and "stage" not in event:
+                    handler({**event, "stage": stage})
+                else:
+                    handler(event)
+
+            kwargs["on_event"] = forward
         return PiSession(**kwargs)
 
     def notify(self, alert) -> str:
@@ -412,7 +444,12 @@ class Worker:
                     session.start()
                     self._log_reasoning_effort(spec, alert.repo, "diagnose")
                     result = self._prompt(
-                        session, prompt, report_only=True, timeout=90, idle_timeout=30
+                        session,
+                        prompt,
+                        report_only=True,
+                        timeout=90,
+                        idle_timeout=30,
+                        stage="diagnose",
                     )
                 finally:
                     session.close()
@@ -1016,6 +1053,7 @@ class Worker:
                     prompt,
                     timeout=7200 if attempt == 0 else 3600,
                     idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+                    stage="discover",
                 )
                 while True:
                     try:
@@ -1038,6 +1076,7 @@ class Worker:
                             timeout=600,
                             idle_timeout=300,
                             report_only=True,
+                            stage="discover-report",
                         )
                 for field, key in (
                     ("SETUP", "setup_command"),
@@ -1101,20 +1140,25 @@ class Worker:
                             return result
                         git.clean(include_ignored=True, ref=original_commit)
                         setup = "\n".join(filter(None, (result["setup_command"], preflight)))
-                        for replay_number in (1, 2):
-                            outcome, reason, output = _baseline_replay(session, setup, checks)
-                            history.append(f"Baseline replay {replay_number}: {reason}\n{output}")
-                            evidence["replays"].append(
-                                {"status": outcome, "reason": reason, "output": output}
-                            )
-                            result["baseline_evidence"] = json.dumps(evidence)
-                            if outcome != "ok":
-                                if replay_number == 2:
-                                    outcome = "blocked"
-                                    reason = "Inconsistent repeat replay: " + reason
-                                break
-                        else:
-                            reason = "All required checks passed twice on the unchanged checkout."
+                        with self._stage("verify"):
+                            for replay_number in (1, 2):
+                                outcome, reason, output = _baseline_replay(session, setup, checks)
+                                history.append(
+                                    f"Baseline replay {replay_number}: {reason}\n{output}"
+                                )
+                                evidence["replays"].append(
+                                    {"status": outcome, "reason": reason, "output": output}
+                                )
+                                result["baseline_evidence"] = json.dumps(evidence)
+                                if outcome != "ok":
+                                    if replay_number == 2:
+                                        outcome = "blocked"
+                                        reason = "Inconsistent repeat replay: " + reason
+                                    break
+                            else:
+                                reason = (
+                                    "All required checks passed twice on the unchanged checkout."
+                                )
                         result.update(
                             status=outcome, notes=reason, verify_output="\n\n".join(history)
                         )
@@ -1205,7 +1249,8 @@ class Worker:
                 # This is a disposable clone owned by the orchestrator, never the user's checkout.
                 git.clean(include_ignored=True, ref=original_commit)
                 replay = "\n".join(filter(None, (preflight, command)))
-                ok, output = _validate_recipe(session, result["setup_command"], replay)
+                with self._stage("verify"):
+                    ok, output = _validate_recipe(session, result["setup_command"], replay)
                 history.append(f"Attempt {attempt + 1}:\n{output}")
                 result["verify_output"] = "\n\n".join(history)
                 result["status"] = "ok" if ok else "validation_failed"
@@ -1299,7 +1344,8 @@ class Worker:
             return False, "no validated local verification recipe"
         if session is None:
             return False, "local verification requires a sandboxed pi session"
-        return _execute_recipe(session, cmd)
+        with self._stage("verify"):
+            return _execute_recipe(session, cmd)
 
     def _log_session_failure(self, repo: str, session: PiSession, message: str) -> None:
         try:
@@ -1512,7 +1558,7 @@ class Worker:
 
             model = self.cfg.model_for("fixci")
             spec = PiModel.from_spec(model, prefix="sadoc")
-            session = PiSession(
+            session = self._pi_session(
                 cwd=git.path,
                 model=spec,
                 agent_dir=self.cfg.agent_dir,
@@ -1532,7 +1578,7 @@ class Worker:
                     BRANCH=branch,
                     LOGS=doctor.summarise(diagnosis),
                 )
-                turn = self._prompt(session, prompt, timeout=3600)
+                turn = self._prompt(session, prompt, timeout=3600, stage="doctor")
                 self._safe_log(f"doctor: {turn.text[:300]}", repo=f"{owner}/{repo}")
                 changed = git.changed_files()
                 if not changed:
@@ -1790,6 +1836,7 @@ class Worker:
                     prompt,
                     timeout=DEFAULT_PROMPT_WALL_CLOCK,
                     idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+                    stage="prepare",
                 )
             finally:
                 session.close()
@@ -1885,9 +1932,10 @@ class Worker:
         try:
             git.clean(include_ignored=True, ref=base)
             session.start()
-            status, reason, failure = _baseline_replay(
-                session, setup_command, setup["baseline_checks"]
-            )
+            with self._stage("repair-baseline"):
+                status, reason, failure = _baseline_replay(
+                    session, setup_command, setup["baseline_checks"]
+                )
             if status != "baseline_failed":
                 raise PiError("Baseline repair replay: " + reason + "\n" + failure[-1500:])
             targets = []
@@ -1907,9 +1955,10 @@ class Worker:
                 if reason:
                     raise PiError(reason)
                 self._safe_log("rebuilding the npm lockfile with the selected release", repo=key)
-                ok, output = _execute_recipe(
-                    session, _recipe_command(setup_command, npm_upgrade.command(git.path))
-                )
+                with self._stage("repair-baseline"):
+                    ok, output = _execute_recipe(
+                        session, _recipe_command(setup_command, npm_upgrade.command(git.path))
+                    )
                 if not ok or git.commit_sha() != base or git.current_branch() != branch:
                     raise PiError("npm lockfile regeneration failed: " + output[-1500:])
                 npm_upgrade.keep_lockfile(git, base)
@@ -1943,6 +1992,7 @@ class Worker:
                     + f"Replay output:\n{failure[-6000:]}",
                     timeout=3600,
                     idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+                    stage="repair-baseline",
                 )
                 if not turn.settled:
                     raise PiError("the repair did not produce a usable patch")
@@ -1965,12 +2015,13 @@ class Worker:
                 if npm_repair.inputs_changed(git):
                     raise PiError("the npm repair verification modified the manifest or lockfile")
 
-            ok, output = _validate_recipe(
-                session,
-                setup_command,
-                verify,
-                after_replay=check_npm_inputs if npm_upgrade else None,
-            )
+            with self._stage("repair-baseline"):
+                ok, output = _validate_recipe(
+                    session,
+                    setup_command,
+                    verify,
+                    after_replay=check_npm_inputs if npm_upgrade else None,
+                )
             if not ok or git.commit_sha() != repaired or git.current_branch() != branch:
                 raise PiError("the original recipe failed on the repair: " + output[-1500:])
             if not dry_run:
@@ -2278,6 +2329,7 @@ class Worker:
                             timeout=7200,
                             idle_timeout=DEFAULT_PROMPT_INACTIVITY,
                             read_only=True,
+                            stage="assess",
                         )
                         impact = assessment.text.strip()
                         self.state.resolve_incidents(result.repo, "model server")
@@ -2319,7 +2371,7 @@ class Worker:
                             UPDATES=render_updates(updates),
                             MANIFESTS=", ".join(sorted({u.manifest for u in updates})),
                         )
-                        bump_text = self._prompt(session, bump_prompt).text
+                        bump_text = self._prompt(session, bump_prompt, stage="bump").text
                         self.state.resolve_incidents(result.repo, "model server")
                         self.state.log(f"bump done: {bump_text[:400]}", repo=f"{owner}/{repo}")
                         result.changes = git.changed_files()
@@ -2402,6 +2454,7 @@ class Worker:
                                 migrate_prompt,
                                 timeout=7200,
                                 idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+                                stage="migrate",
                             )
                         except PiPromptTimeout:
                             self._log_session_failure(
@@ -2985,7 +3038,7 @@ class Worker:
             UPDATES=render_update_list(updates),
             ERROR=logs,
         )
-        result = self._prompt(session, prompt)
+        result = self._prompt(session, prompt, stage="fixci")
         self.state.log(f"fixci: {result.text[:400]}", repo=f"{owner}/{repo}")
         if not git.changed_files():
             return "model made no changes"
@@ -3107,7 +3160,7 @@ class Worker:
             UPDATES=render_update_list(updates),
             COMMENTS=self.format_comments(comments),
         )
-        result = self._prompt(session, prompt)
+        result = self._prompt(session, prompt, stage="review")
         self.state.log(f"review: {result.text[:400]}", repo=f"{owner}/{repo}")
         if not git.changed_files():
             return False, "model made no changes"
@@ -3341,7 +3394,7 @@ class Worker:
             git.create_branch(branch, start_point=f"origin/{branch}")
             original_head = git.commit_sha()
             spec = PiModel.from_spec(self.cfg.model_for("migrate"))
-            session = PiSession(
+            session = self._pi_session(
                 cwd=git.path,
                 release_inputs_dir=inputs_dir,
                 model=spec,
@@ -3375,6 +3428,7 @@ class Worker:
                         ),
                         timeout=3600,
                         idle_timeout=DEFAULT_PROMPT_INACTIVITY,
+                        stage="conflicts",
                     )
                     if _parse_report(reply.text).get("RESOLVED", "").lower() != "yes":
                         raise PiError("conflict resolution was not completed")
@@ -3561,7 +3615,7 @@ class Worker:
             updates = [] if tier == "D" else self._updates_for_pr(repo, tier, number=number)
             if branch.startswith("toolchains/") and not any(u.toolchain_plan for u in updates):
                 return "coordinated toolchain plan is missing; rescan required"
-            session = PiSession(
+            session = self._pi_session(
                 cwd=git.path,
                 release_inputs_dir=inputs_dir,
                 model=spec,

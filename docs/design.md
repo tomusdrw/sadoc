@@ -309,6 +309,25 @@ Raw HTML stays visible as text, links must be `http(s)` or `mailto`, and images
 become links, so showing a note never fetches anything. Emails use the same
 approach in Python (`email_template._markdown`).
 
+### Live Wire agent streaming
+
+When a job runs under `sadoc serve`, `PiSession` forwards parsed JSONL RPC
+events (`message_update` thinking/text deltas, `tool_execution_*`, compaction,
+retry, and lifecycle events) plus synthetic prompt stage markers through
+`Worker.pi_event_handler` to `ui.ActivityHub`. Only sanitized display fields
+(model name, repo, stage, token usage, concise tool summaries, and bounded text
+or output tails) are recorded; `api_key`, `base_url`, and full prompt payloads
+never enter the stream.
+
+`LivePiTracker` (`sadoc/live_pi.py`) maintains the active in-memory item ring
+(`PI_MAX_ITEMS`, `PI_MAX_TEXT_CHARS`, `PI_MAX_OUTPUT_CHARS`) with monotonic
+sequence numbers, while `ActivityHub` (`sadoc/ui.py`) coalesces rapid token
+deltas (flushing roughly every 80 ms or at 512 chars) to avoid flooding SSE
+clients. New or lagged clients recover full current state from `/api/live` (and
+the initial `event: pi` snapshot on `/api/stream`), and the browser UI renders
+all live text/tool content HTML-escaped in `Split`, `Pi`, or `Logs` mode with a
+persisted reasoning toggle.
+
 ---
 
 ## 8. Notifications

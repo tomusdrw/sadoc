@@ -101,10 +101,13 @@ To add support for one, the ecosystem needs a manifest parser in
 Use the [Nori deployment guide](docs/nori.md) to run the OCI image. Its default
 command, `sadoc serve`, processes one durable SQLite queue around the clock and
 starts a live web UI (by default on `http://127.0.0.1:8765`) for watching active
-jobs, streaming logs, browsing the work queue, inspecting pull requests (including
-verification output and agent transcripts), and reviewing repositories and build
-recipes. Configure `[service].ui`, `ui_host`, and `ui_port` in `config.toml`, or
-override them with `sadoc serve --host ... --port ...` / `--no-ui`.
+jobs, streaming logs and live `pi` activity in Live Wire (reasoning deltas,
+assistant output, and tool execution tails, with `Split` / `Pi` / `Logs` layout
+switching and a `Reasoning` toggle), browsing the work queue, inspecting pull
+requests (including verification output and agent transcripts), and reviewing
+repositories and build recipes. Configure `[service].ui`, `ui_host`, and `ui_port`
+in `config.toml`, or override them with `sadoc serve --host ... --port ...` /
+`--no-ui`.
 The same command works from a checkout. Run `sadoc status` against the same
 database to see due times in the service time zone, overdue work, cost estimates
 and scheduling reasons. Queue output shows 100 jobs per page in job-key order. Follow the printed

@@ -1457,3 +1457,763 @@ def test_refresh_endpoint_requires_auth_and_action_header(tmp_path):
         assert json.load(error.value) == {"error": "refresh failed"}
     finally:
         server.stop()
+
+
+def test_activity_hub_records_pi_events_coalesces_deltas_and_protects_secrets():
+    hub = ActivityHub()
+    sub = hub.subscribe()
+    assert sub is not None
+    try:
+        hub.job_started(
+            {
+                "key": "update:acme/web:1",
+                "kind": "update",
+                "repo": "acme/web",
+                "priority": 30,
+                "estimate": 120.0,
+                "reason": "routine",
+                "attempts": 0,
+                "payload": '{"touch":["package.json"]}',
+            }
+        )
+        assert not hub.pi_snapshot()["has_data"]
+
+        hub.record_pi_event(
+            {"type": "sadoc_prompt_start", "model": "qwen3-coder", "mode": "edit", "stage": "bump"}
+        )
+        hub.record_pi_event({"type": "turn_start", "stage": "bump"})
+        hub.record_pi_event(
+            {
+                "type": "message_update",
+                "stage": "bump",
+                "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0},
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "message_update",
+                "stage": "bump",
+                "assistantMessageEvent": {
+                    "type": "thinking_delta",
+                    "contentIndex": 0,
+                    "delta": "\x1b[33mInspecting\x1b[0m ",
+                },
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "message_update",
+                "stage": "bump",
+                "assistantMessageEvent": {
+                    "type": "thinking_delta",
+                    "contentIndex": 0,
+                    "delta": "package.json",
+                },
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "message_update",
+                "stage": "bump",
+                "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0},
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_start",
+                "stage": "bump",
+                "toolCallId": "t1",
+                "toolName": "read",
+                "args": {"path": "package.json", "offset": 1, "limit": 50},
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_end",
+                "stage": "bump",
+                "toolCallId": "t1",
+                "toolName": "read",
+                "result": {"content": [{"type": "text", "text": "{}"}]},
+                "isError": False,
+                "duration_s": 0.05,
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_start",
+                "stage": "verify",
+                "toolCallId": "t2",
+                "toolName": "bash",
+                "displayCommand": "npm test",
+                "args": {"command": "bwrap --ro-bind / / bash -c 'npm test'"},
+                "rpc": True,
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_update",
+                "stage": "verify",
+                "toolCallId": "t2",
+                "toolName": "bash",
+                "output": "\x1b[32mPASS 10\x1b[0m",
+            }
+        )
+        assert "verify" in hub.snapshot()["active_job"]["step"]
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_end",
+                "stage": "verify",
+                "toolCallId": "t2",
+                "toolName": "bash",
+                "output": "\x1b[32mPASS 10\x1b[0m",
+                "isError": False,
+                "duration_s": 1.2,
+                "rpc": True,
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "message_update",
+                "stage": "bump",
+                "usage": {"input": 100, "output": 42, "totalTokens": 142},
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 1,
+                    "delta": "Updated package.",
+                },
+            }
+        )
+        hub.record_pi_event(
+            {
+                "type": "sadoc_prompt_end",
+                "stage": "bump",
+                "settled": True,
+                "stop_reason": "stop",
+                "error": None,
+                "duration_s": 2.4,
+                "usage": {"input": 100, "output": 42, "totalTokens": 142},
+            }
+        )
+
+        snap = hub.pi_snapshot()
+        assert snap["has_data"] is True
+        assert snap["active"] is False
+        assert snap["model"] == "qwen3-coder"
+        assert snap["turn"] == 1
+        assert snap["usage"] == {"input": 100, "output": 42, "totalTokens": 142}
+        assert "base_url" not in json.dumps(snap)
+
+        thinking = [it for it in snap["items"] if it["kind"] == "thinking"]
+        assert thinking[0]["text"] == "Inspecting package.json"
+        tools = [it for it in snap["items"] if it["kind"] == "tool"]
+        assert tools[0]["summary"] == "package.json (offset=1 limit=50)"
+        assert tools[1]["summary"] == "npm test"
+        assert tools[1]["output"] == "PASS 10"
+        assert tools[1]["rpc"] is True
+        texts = [it for it in snap["items"] if it["kind"] == "text"]
+        assert texts[0]["text"] == "Updated package."
+
+        hub.job_finished(
+            {"key": "update:acme/web:1", "kind": "update", "repo": "acme/web"},
+            status="ok",
+            duration=3.0,
+        )
+        assert hub.pi_snapshot()["job_status"] == "ok"
+
+        # Starting the next job resets the Pi stream and emits reset.
+        hub.job_started(
+            {
+                "key": "scan:acme/api",
+                "kind": "scan",
+                "repo": "acme/api",
+                "priority": 20,
+                "estimate": 10.0,
+                "reason": "scheduled",
+                "attempts": 0,
+                "payload": "{}",
+            }
+        )
+        assert not hub.pi_snapshot()["has_data"]
+
+        drained = []
+        while not sub.empty():
+            drained.append(sub.get_nowait())
+        pi_events = [payload for name, payload in drained if name == "pi"]
+        assert any(ev["action"] == "reset" for ev in pi_events)
+    finally:
+        hub.unsubscribe(sub)
+        hub.close()
+
+
+def test_live_endpoint_and_sse_late_join_and_auth(tmp_path):
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    hub = ActivityHub()
+    hub.job_started(
+        {
+            "key": "update:acme/web:1",
+            "kind": "update",
+            "repo": "acme/web",
+            "priority": 30,
+            "estimate": 60.0,
+            "reason": "routine",
+            "attempts": 0,
+            "payload": "{}",
+        }
+    )
+    hub.record_pi_event(
+        {"type": "sadoc_prompt_start", "model": "qwen-test", "mode": "edit", "stage": "bump"}
+    )
+    hub.record_pi_event(
+        {
+            "type": "message_update",
+            "stage": "bump",
+            "assistantMessageEvent": {
+                "type": "thinking_delta",
+                "contentIndex": 0,
+                "delta": "Already thinking before client connected",
+            },
+        }
+    )
+    server = UIServer(cfg, tmp_path / "empty.db", hub, auth_token="top-secret")
+    url = server.start()
+    parsed = urlparse(url)
+
+    received: list[tuple[str, dict]] = []
+    ready = threading.Event()
+
+    def reader():
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request("GET", "/api/stream", headers={"Authorization": "Bearer top-secret"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        event_name = ""
+        while True:
+            raw = resp.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8").strip()
+            if line.startswith("event: "):
+                event_name = line[7:]
+            elif line.startswith("data: "):
+                received.append((event_name, json.loads(line[6:])))
+                if any(
+                    name == "pi" and payload.get("action") == "item_start"
+                    for name, payload in received
+                ):
+                    ready.set()
+        conn.close()
+
+    try:
+        with pytest.raises(urllib.error.HTTPError) as unauth:
+            urllib.request.urlopen(f"{url}/api/live", timeout=5)
+        assert unauth.value.code == 401
+
+        req = urllib.request.Request(
+            f"{url}/api/live", headers={"Authorization": "Bearer top-secret"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            live = json.load(resp)
+        assert live["has_data"] is True
+        assert live["items"][0]["kind"] == "status"
+        assert live["items"][1]["text"] == "Already thinking before client connected"
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        time.sleep(0.1)
+        hub.record_pi_event(
+            {
+                "type": "tool_execution_start",
+                "stage": "bump",
+                "toolCallId": "tc-late",
+                "toolName": "edit",
+                "args": {"path": "package.json"},
+            }
+        )
+        assert ready.wait(timeout=3)
+    finally:
+        server.stop()
+    thread.join(timeout=3)
+
+    pi_msgs = [payload for name, payload in received if name == "pi"]
+    assert pi_msgs[0]["action"] == "snapshot"
+    assert pi_msgs[0]["state"]["seq"] == pi_msgs[0]["seq"]
+    assert pi_msgs[0]["state"]["items"][1]["text"] == "Already thinking before client connected"
+    assert any(
+        msg["action"] == "item_start" and msg["item"]["tool"] == "edit" for msg in pi_msgs[1:]
+    )
+    seqs = [msg["seq"] for msg in pi_msgs]
+    assert seqs == sorted(seqs) and len(seqs) == len(set(seqs))
+
+
+def test_service_and_worker_forward_stage_tagged_pi_events(tmp_path, monkeypatch):
+    from sadoc.pipeline import Worker
+    from sadoc.piworker import TurnResult
+
+    seen_kwargs: list[dict] = []
+    recorded: list[dict] = []
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            seen_kwargs.append(kwargs)
+            self.on_event = kwargs.get("on_event")
+
+        def prompt(self, message, **kwargs):
+            assert "stage" not in kwargs
+            if self.on_event:
+                self.on_event({"type": "sadoc_prompt_start", "model": "m", "mode": "edit"})
+            return TurnResult(text="ok", settled=True, stop_reason="stop")
+
+    monkeypatch.setattr("sadoc.pipeline.PiSession", FakeSession)
+    state = State(tmp_path / "state.db")
+    try:
+        worker = Worker(Config(), Mock(), state)
+        worker._pi_session(cwd=tmp_path, model=Mock(), agent_dir=tmp_path)
+        assert "on_event" not in seen_kwargs[-1]
+
+        worker.pi_event_handler = recorded.append
+        s2 = worker._pi_session(cwd=tmp_path, model=Mock(), agent_dir=tmp_path)
+        assert "on_event" in seen_kwargs[-1]
+        worker._prompt(s2, "bump deps", stage="bump")
+        assert recorded == [
+            {"type": "sadoc_prompt_start", "model": "m", "mode": "edit", "stage": "bump"}
+        ]
+
+        # service.serve binds worker.pi_event_handler to hub.record_pi_event and restores it cleanly.
+        cfg = Config(
+            state_db=tmp_path / "serve.db",
+            workdir=tmp_path / "work",
+            service=Service(ui=True, ui_host="127.0.0.1", ui_port=0),
+        )
+        cfg.workdir.mkdir(parents=True, exist_ok=True)
+        handlers = {}
+        started = threading.Event()
+        bound_handler = []
+        worker_holder: list[Worker] = []
+
+        def fake_log(msg, *args, **kwargs):
+            if isinstance(msg, str) and msg.startswith("UI listening on "):
+                started.set()
+
+        monkeypatch.setattr(service.signal, "signal", handlers.__setitem__)
+        monkeypatch.setattr(service.Service, "tick", lambda self: False)
+
+        def run_serve():
+            serve_state = State(cfg.state_db)
+            try:
+                serve_worker = Worker(cfg, Mock(), serve_state, log=fake_log)
+                serve_worker.pi_event_handler = None
+                worker_holder.append(serve_worker)
+                service.serve(serve_worker)
+            finally:
+                serve_state.close()
+
+        t = threading.Thread(target=run_serve, daemon=True)
+        t.start()
+        try:
+            assert started.wait(timeout=5)
+            bound_handler.append(worker_holder[0].pi_event_handler)
+        finally:
+            if service.signal.SIGTERM in handlers:
+                handlers[service.signal.SIGTERM](service.signal.SIGTERM, None)
+            t.join(timeout=5)
+
+        assert bound_handler[0] is not None
+        assert bound_handler[0].__name__ == "record_pi_event"
+        assert worker_holder[0].pi_event_handler is None
+    finally:
+        state.close()
+
+
+def test_ui_frontend_live_wire_pi_streaming():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+
+    web_dir = Path(__file__).resolve().parent.parent / "sadoc" / "web"
+    harness = textwrap.dedent(
+        """
+        const assert = require("node:assert/strict");
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const vm = require("node:vm");
+
+        const webDir = process.argv[1];
+        const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+        const js = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+        const configJs = fs.readFileSync(path.join(webDir, "config.js"), "utf8");
+
+        function makeClassList(initial = "") {
+          const set = new Set(initial.split(/\\s+/).filter(Boolean));
+          return {
+            add: (...c) => c.forEach((x) => set.add(x)),
+            remove: (...c) => c.forEach((x) => set.delete(x)),
+            toggle: (c, force) => {
+              const on = force === undefined ? !set.has(c) : Boolean(force);
+              if (on) set.add(c);
+              else set.delete(c);
+              return on;
+            },
+            contains: (c) => set.has(c),
+          };
+        }
+
+        function makeEl(tag, attrs = {}) {
+          const listeners = {};
+          const attrMap = { ...attrs };
+          const dataset = {};
+          for (const [k, v] of Object.entries(attrs)) {
+            if (k.startsWith("data-")) {
+              const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+              dataset[camel] = v;
+            }
+          }
+          return {
+            tagName: tag.toUpperCase(),
+            id: attrs.id || "",
+            className: attrs.class || "",
+            classList: makeClassList(attrs.class || ""),
+            dataset,
+            style: {},
+            textContent: "",
+            innerHTML: "",
+            value: "",
+            children: [],
+            disabled: false,
+            scrollTop: 0,
+            scrollHeight: 0,
+            focus() {},
+            append(...c) { this.children.push(...c); },
+            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+            dispatch(ev, obj = {}) { return Promise.all((listeners[ev] || []).map((fn) => fn(obj))); },
+            setAttribute(k, v) { attrMap[k] = String(v); },
+            getAttribute(k) { return k in attrMap ? attrMap[k] : null; },
+            removeAttribute(k) { delete attrMap[k]; },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            closest() { return null; },
+          };
+        }
+
+        const elementsById = new Map();
+        const indexTabs = [];
+        const views = [];
+        const wireModeBtns = [];
+        for (const match of html.matchAll(/<([a-z0-9]+)([^>]*)>/gi)) {
+          const tag = match[1];
+          const attrs = {};
+          for (const am of match[2].matchAll(/([a-z0-9-]+)="([^"]*)"/gi)) attrs[am[1]] = am[2];
+          const el = makeEl(tag, attrs);
+          if (attrs.id) elementsById.set(attrs.id, el);
+          if (el.classList.contains("index-tab")) indexTabs.push(el);
+          if (el.classList.contains("view")) views.push(el);
+          if (attrs["data-wiremode"]) wireModeBtns.push(el);
+        }
+
+        const document = {
+          hidden: false,
+          activeElement: null,
+          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          body: makeEl("body"),
+          createElement: (tag) => makeEl(tag),
+          getElementById: (id) => elementsById.get(id) || null,
+          querySelector: () => null,
+          querySelectorAll: (sel) => {
+            if (sel === ".index-tab") return indexTabs;
+            if (sel === ".view") return views;
+            if (sel === "#wire-mode-switch [data-wiremode]") return wireModeBtns;
+            return [];
+          },
+          addEventListener() {},
+        };
+
+        let activeEs = null;
+        class FakeEventSource {
+          constructor(url) {
+            this.url = url;
+            this.listeners = {};
+            activeEs = this;
+          }
+          addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+          emit(ev, data) {
+            (this.listeners[ev] || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+          }
+          close() {}
+        }
+
+        const sandbox = {
+          console,
+          URLSearchParams,
+          AbortController,
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 0,
+          clearInterval: () => {},
+          Date,
+          Math,
+          Number,
+          String,
+          Array,
+          Object,
+          Set,
+          JSON,
+          encodeURIComponent,
+          localStorage: (() => {
+            const store = new Map();
+            return {
+              _store: store,
+              getItem: (k) => (store.has(k) ? store.get(k) : null),
+              setItem: (k, v) => {
+                store.set(String(k), String(v));
+              },
+            };
+          })(),
+          EventSource: FakeEventSource,
+          fetch: async (url) => {
+            if (url === "/api/live") {
+              sandbox._liveFetchCount += 1;
+              return { ok: true, status: 200, json: async () => sandbox._livePayload };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                service: {
+                  phase: sandbox._activeJob ? "working" : "idle",
+                  started_at: 1000,
+                  uptime_seconds: 10,
+                  models: { base: { model: "m" } },
+                },
+                active_job: sandbox._activeJob,
+                budget: { day: "2026-12-10", used: 0, limit: 5, remaining: 5 },
+                counts: { attempts_24h: {} },
+                open_prs: [],
+                next_jobs: [],
+                recent_attempts: [],
+                summary: {},
+                items: [],
+              }),
+            };
+          },
+          document,
+        };
+        sandbox.window = sandbox;
+        sandbox._activeJob = null;
+        sandbox._livePayload = { has_data: false, seq: 0, items: [] };
+        sandbox._liveFetchCount = 0;
+
+        async function run() {
+          vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
+          vm.runInNewContext(js, sandbox, { filename: "app.js" });
+          await new Promise((r) => setTimeout(r, 25));
+
+          assert.ok(activeEs);
+          assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("wire-mode-switch").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("pi-pane").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "logs-only");
+
+          // Jump via data-jump="logs" forces console subtab.
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-jump]" ? { dataset: { jump: "logs" } } : null },
+          });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.equal(elementsById.get("view-title").textContent, "Chronicle");
+          assert.equal(elementsById.get("panel-console").classList.contains("hidden"), false);
+
+          // An active non-Pi job shows #live-task-bar immediately while keeping Pi pane hidden.
+          sandbox._activeJob = { key: "update:o/r:1", kind: "update", repo: "o/r", started_at: 1000, step: "Cloning repo" };
+          activeEs.emit("state", {
+            service: { phase: "working", started_at: 1000, uptime_seconds: 12, models: { base: { model: "m" } } },
+            active_job: sandbox._activeJob,
+            budget: { day: "2026-12-10", used: 0, limit: 5, remaining: 5 },
+            counts: { attempts_24h: {} },
+            open_prs: [],
+            next_jobs: [],
+            recent_attempts: [],
+            summary: {},
+          });
+          assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), false);
+          assert.equal(elementsById.get("wire-mode-switch").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("pi-pane").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "logs-only");
+          assert.match(elementsById.get("pi-status-detail").textContent, /Cloning repo/);
+
+          // Attach lightweight querySelector stub to #pi-stream-output for patchPiDeltaDom testing.
+          const piOut = elementsById.get("pi-stream-output");
+          const patchedBodies = new Map();
+          const makePatchedChild = () => ({
+            textContent: "",
+            innerHTML: "",
+            classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+            setAttribute() {},
+          });
+          piOut.querySelector = (sel) => {
+            const m = String(sel).match(/(\\d+)/);
+            if (!m) return null;
+            const id = m[1];
+            if (!piOut.innerHTML.includes(id)) return null;
+            if (!patchedBodies.has(id)) {
+              const card = makePatchedChild();
+              const body = makePatchedChild();
+              const sub = makePatchedChild();
+              card.querySelector = (subSel) => (String(subSel).includes("meta") ? sub : body);
+              patchedBodies.set(id, { card, body, sub });
+            }
+            return patchedBodies.get(id).card;
+          };
+
+          // Receive pi snapshot with active reasoning (truncated tail) and bash tool containing HTML XSS chars.
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 5,
+            state: {
+              has_data: true,
+              active: true,
+              repo: "o/r",
+              stage: "bump",
+              model: "qwen3-coder",
+              status: "thinking",
+              status_detail: "Reasoning…",
+              turn: 1,
+              started_at: 1000,
+              usage: { input: 500, output: 120, totalTokens: 620 },
+              seq: 5,
+              items: [
+                { id: 1, kind: "thinking", ts: 1001, stage: "bump", text: "Check <script>alert(1)</script>", streaming: true, truncated: true },
+                { id: 2, kind: "tool", ts: 1002, started_at: 1002, stage: "bump", tool: "bash", summary: "npm test", output: "<img onerror=x>", streaming: true },
+              ],
+            },
+          });
+
+          assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), false);
+          assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), false);
+          assert.equal(elementsById.get("wire-mode-switch").classList.contains("hidden"), false);
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "split");
+          assert.match(elementsById.get("pi-status-badge").textContent, /bump · Reasoning/);
+          assert.match(elementsById.get("pi-status-meta").textContent, /qwen3-coder/);
+          assert.match(piOut.innerHTML, />tail</);
+          assert.doesNotMatch(elementsById.get("overview-pi-status").innerHTML, /<script>|<img/);
+          assert.doesNotMatch(piOut.innerHTML, /<script>|<img/);
+          assert.match(piOut.innerHTML, /&lt;script&gt;alert\\(1\\)&lt;\\/script&gt;/);
+          assert.match(piOut.innerHTML, /&lt;img onerror=x&gt;/);
+
+          // Duplicate seq is ignored; newer item_delta patches DOM in-place without refetching /api/live.
+          const fetchesBeforeDelta = sandbox._liveFetchCount;
+          activeEs.emit("pi", { action: "item_delta", seq: 5, item_id: 1, delta: " DUPE" });
+          activeEs.emit("pi", { action: "item_delta", seq: 6, item_id: 1, delta: " NEXT" });
+          assert.equal(sandbox._liveFetchCount, fetchesBeforeDelta);
+          assert.ok(patchedBodies.has("1"));
+          assert.doesNotMatch(patchedBodies.get("1").body.textContent, /DUPE/);
+          assert.match(patchedBodies.get("1").body.textContent, /NEXT/);
+
+          // Per-block collapse/expand via [data-toggle-pi-item] toggles aria-expanded and body visibility.
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-toggle-pi-item]" ? { dataset: { togglePiItem: "1" } } : null },
+          });
+          assert.match(piOut.innerHTML, /data-toggle-pi-item="1"[^>]*aria-expanded="false"/);
+          assert.doesNotMatch(piOut.innerHTML, /NEXT/);
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-toggle-pi-item]" ? { dataset: { togglePiItem: "1" } } : null },
+          });
+          assert.match(piOut.innerHTML, /data-toggle-pi-item="1"[^>]*aria-expanded="true"/);
+          assert.match(piOut.innerHTML, /NEXT/);
+
+          // #activity-search filters visible Pi blocks (200 ms debounce).
+          elementsById.get("activity-search").value = "npm test";
+          await elementsById.get("activity-search").dispatch("input", { target: { value: "npm test" } });
+          await new Promise((r) => setTimeout(r, 250));
+          assert.doesNotMatch(piOut.innerHTML, /pi-item-thinking/);
+          assert.match(piOut.innerHTML, /npm test/);
+          elementsById.get("activity-search").value = "";
+          await elementsById.get("activity-search").dispatch("input", { target: { value: "" } });
+          await new Promise((r) => setTimeout(r, 250));
+
+          // Sequence gap triggers resync via /api/live and adopts the newer snapshot.
+          sandbox._livePayload = {
+            has_data: true,
+            active: true,
+            repo: "o/r",
+            stage: "fix",
+            model: "qwen3-coder",
+            status: "tool",
+            status_detail: "Running bash",
+            turn: 2,
+            started_at: 1000,
+            usage: { input: 700, output: 150, totalTokens: 850 },
+            seq: 9,
+            items: [
+              { id: 1, kind: "thinking", ts: 1001, stage: "bump", text: "Check NEXT RESYNCED", streaming: false },
+              { id: 2, kind: "tool", ts: 1002, started_at: 1002, stage: "fix", tool: "bash", summary: "npm test", output: "ok", streaming: false },
+            ],
+          };
+          const fetchesBeforeGap = sandbox._liveFetchCount;
+          activeEs.emit("pi", { action: "item_delta", seq: 9, item_id: 1, delta: " SKIPPED" });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.ok(sandbox._liveFetchCount > fetchesBeforeGap);
+          assert.match(piOut.innerHTML, /RESYNCED/);
+          assert.doesNotMatch(piOut.innerHTML, /SKIPPED/);
+
+          // Reasoning toggle hides thinking cards, then shows them again, and persists in localStorage.
+          await elementsById.get("log-reasoning-btn").dispatch("click");
+          assert.equal(elementsById.get("log-reasoning-btn").textContent, "Reasoning: Off");
+          assert.equal(sandbox.localStorage.getItem("sadoc-wire-reasoning"), "off");
+          assert.doesNotMatch(piOut.innerHTML, /pi-item-thinking/);
+          await elementsById.get("log-reasoning-btn").dispatch("click");
+          assert.equal(elementsById.get("log-reasoning-btn").textContent, "Reasoning: On");
+          assert.equal(sandbox.localStorage.getItem("sadoc-wire-reasoning"), "on");
+          assert.match(piOut.innerHTML, /pi-item-thinking/);
+
+          // Layout mode switch updates panes and persists in localStorage.
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-wiremode]" ? { dataset: { wiremode: "pi" } } : null },
+          });
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "pi");
+          assert.equal(sandbox.localStorage.getItem("sadoc-wire-mode"), "pi");
+          assert.equal(elementsById.get("pi-pane").classList.contains("hidden"), false);
+          assert.equal(elementsById.get("logs-pane").classList.contains("hidden"), true);
+
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-wiremode]" ? { dataset: { wiremode: "logs" } } : null },
+          });
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "logs");
+          assert.equal(sandbox.localStorage.getItem("sadoc-wire-mode"), "logs");
+          assert.equal(elementsById.get("pi-pane").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("logs-pane").classList.contains("hidden"), false);
+
+          // Reset + cleared active_job hides #live-task-bar and #overview-pi-status cleanly.
+          sandbox._activeJob = null;
+          activeEs.emit("state", {
+            service: { phase: "idle", started_at: 1000, uptime_seconds: 20, models: { base: { model: "m" } } },
+            active_job: null,
+            budget: { day: "2026-12-10", used: 0, limit: 5, remaining: 5 },
+            counts: { attempts_24h: {} },
+            open_prs: [],
+            next_jobs: [],
+            recent_attempts: [],
+            summary: {},
+          });
+          activeEs.emit("pi", { action: "reset", seq: 10, state: { has_data: false, seq: 10, items: [] } });
+          assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("wire-panes").dataset.mode, "logs-only");
+        }
+
+        run().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+    )
+
+    result = subprocess.run(
+        [node, "-e", harness, str(web_dir)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

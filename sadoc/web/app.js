@@ -15,6 +15,15 @@
     }
   }
 
+  function loadWireReasoning() {
+    return localStorage.getItem("sadoc-wire-reasoning") !== "off";
+  }
+
+  function loadWireMode() {
+    const raw = localStorage.getItem("sadoc-wire-mode");
+    return ["split", "pi", "logs"].includes(raw) ? raw : "split";
+  }
+
   const METRICS_POLL_TTL_MS = 30000;
 
   const state = {
@@ -34,6 +43,11 @@
     logs: [],
     lastLogSeq: 0,
     autoscroll: true,
+    pi: null,
+    showReasoning: loadWireReasoning(),
+    wireMode: loadWireMode(),
+    toggledPiItems: new Set(),
+    piResyncing: false,
     filters: {
       queueStatus: "all",
       queueKind: "all",
@@ -332,6 +346,59 @@
     renderOverview(data);
   }
 
+  function normalizePiState(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const items = Array.isArray(src.items) ? src.items : [];
+    const activeTools = Array.isArray(src.active_tools) ? src.active_tools : [];
+    const hasData = src.has_data !== undefined
+      ? Boolean(src.has_data)
+      : Boolean(items.length || src.active || src.model || src.stage || src.turn);
+    return {
+      has_data: hasData,
+      active: Boolean(src.active),
+      job_key: src.job_key || null,
+      repo: src.repo || null,
+      kind: src.kind || null,
+      stage: src.stage || "",
+      model: src.model || "",
+      mode: src.mode || "",
+      status: src.status || "idle",
+      status_detail: src.status_detail || "",
+      turn: Number(src.turn || 0),
+      started_at: src.started_at ?? null,
+      updated_at: src.updated_at ?? null,
+      finished_at: src.finished_at ?? null,
+      elapsed_seconds: src.elapsed_seconds ?? null,
+      job_status: src.job_status || null,
+      usage: src.usage && typeof src.usage === "object" ? src.usage : {},
+      active_tools: activeTools,
+      seq: Number(src.seq || 0),
+      items,
+    };
+  }
+
+  async function refreshLive({ force = false } = {}) {
+    try {
+      const data = normalizePiState(await apiJson("/api/live"));
+      if (force || !state.pi || data.seq >= (state.pi.seq || 0)) {
+        state.pi = data;
+        renderLivePi();
+      }
+    } catch (err) {
+      if (err && err.message !== "Authentication required") {
+        console.warn("Live Pi refresh failed:", err.message || err);
+      }
+    }
+  }
+
+  function resyncLivePi() {
+    if (state.piResyncing) return;
+    state.piResyncing = true;
+    refreshLive({ force: true }).finally(() => {
+      state.piResyncing = false;
+    });
+  }
+
   function renderActiveCharts({ force = false } = {}) {
     if (!window.SadocCharts || !state.metrics) return;
     const slot = $(`charts-${state.view}`);
@@ -545,9 +612,18 @@
       queue: `${c.queue_ready ?? 0} ready · ${c.queue_scheduled ?? 0} scheduled`,
       prs: `${c.prs_open ?? 0} open · ${c.prs_merged ?? 0} merged`,
       repos: `${c.repos_in_scope ?? 0} in scope · ${c.repos_excluded ?? 0} excluded`,
-      logs: `${state.logs.length} buffered lines`,
+      logs: state.pi && state.pi.has_data && isPiActiveStatus(state.pi)
+        ? `Pi: ${piStatusLabel(state.pi.status)} · ${state.logs.length} log lines`
+        : `${state.logs.length} buffered lines`,
     };
     $("topbar-sub").textContent = subMap[state.view] || "";
+  }
+
+  function updateLogsTopbarSub() {
+    if (state.view !== "logs") return;
+    $("topbar-sub").textContent = state.pi && state.pi.has_data && isPiActiveStatus(state.pi)
+      ? `Pi: ${piStatusLabel(state.pi.status)} · ${state.logs.length} log lines`
+      : `${state.logs.length} buffered lines`;
   }
 
   // ---- RENDER OVERVIEW ----
@@ -949,6 +1025,7 @@
   }
 
   function renderOverviewLogs() {
+    renderOverviewPi();
     const el = $("overview-logs");
     const tail = state.logs.slice(-40);
     if (!tail.length) {
@@ -957,6 +1034,275 @@
     }
     el.innerHTML = tail.map(formatLogLine).join("");
     el.scrollTop = el.scrollHeight;
+  }
+
+  function fmtTokens(usage) {
+    if (!usage || typeof usage !== "object") return "";
+    const total = usage.totalTokens || ((usage.input || 0) + (usage.output || 0));
+    if (!total) return "";
+    return total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`;
+  }
+
+  function piStatusLabel(status) {
+    const map = {
+      idle: "Idle",
+      waiting: "Waiting",
+      thinking: "Reasoning",
+      responding: "Responding",
+      tool: "Running tool",
+      compacting: "Compacting",
+      retrying: "Retrying",
+      done: "Done",
+      error: "Error",
+    };
+    return map[status] || status || "Idle";
+  }
+
+  function isPiActiveStatus(pi) {
+    return Boolean(
+      pi && (pi.active || ["waiting", "thinking", "responding", "tool", "compacting", "retrying"].includes(pi.status))
+    );
+  }
+
+  function latestPiPreview(pi) {
+    const items = pi?.items || [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === "tool") {
+        const out = (it.output || "").trim();
+        if (out) {
+          const lines = out.split("\n").slice(-3).join("\n");
+          return `${it.tool || "tool"}: ${it.summary || ""}\n${lines}`;
+        }
+        return `${it.tool || "tool"}: ${it.summary || "running…"}`;
+      }
+      if (it.kind === "thinking" || it.kind === "text") {
+        const txt = (it.text || "").trim();
+        if (txt) {
+          const lines = txt.split("\n").slice(-3).join("\n");
+          return `${it.kind === "thinking" ? "Thinking" : "Assistant"}: ${lines}`;
+        }
+      }
+      if (it.kind === "error" && it.text) {
+        return `Error: ${it.text}`;
+      }
+    }
+    return pi?.status_detail || "";
+  }
+
+  function renderOverviewPi() {
+    const box = $("overview-pi-status");
+    const hint = $("overview-wire-hint");
+    const pi = state.pi;
+    const show = Boolean(pi && pi.has_data && (pi.active || state.overview?.active_job));
+    box.classList.toggle("hidden", !show);
+    if (!show) {
+      hint.textContent = "tail · 40 lines";
+      box.innerHTML = "";
+      return;
+    }
+    const status = pi.status || "idle";
+    const label = piStatusLabel(status);
+    const stageText = pi.stage ? `${pi.stage} · ` : "";
+    const preview = latestPiPreview(pi);
+    const dotState = isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done");
+    hint.textContent = `${stageText}${label}`;
+    box.innerHTML = `
+      <div class="wire-pi-preview-head">
+        <span class="wire-live-dot" data-state="${esc(dotState)}" aria-hidden="true"></span>
+        <span class="wire-pi-preview-stage mono">${esc(pi.stage || "pi")}</span>
+        <span class="wire-pi-preview-state mono">${esc(label)}</span>
+        ${pi.model ? `<span class="wire-pi-preview-model mono truncate">${esc(pi.model)}</span>` : ""}
+      </div>
+      <div class="wire-pi-preview-tail mono">${esc(preview || pi.status_detail || "Active…")}</div>
+    `;
+  }
+
+  function renderLiveTaskBar() {
+    const bar = $("live-task-bar");
+    const panes = $("wire-panes");
+    const piPane = $("pi-pane");
+    const logsPane = $("logs-pane");
+    const logsSubbar = $("logs-pane-subbar");
+    const modeSwitch = $("wire-mode-switch");
+    const pi = state.pi;
+    const hasPi = Boolean(pi && pi.has_data);
+    const activeJob = state.overview?.active_job || null;
+    const showBar = hasPi || Boolean(activeJob);
+
+    bar.classList.toggle("hidden", !showBar);
+    modeSwitch.classList.toggle("hidden", !hasPi);
+    piPane.classList.toggle("hidden", !hasPi);
+
+    if (!hasPi) {
+      panes.dataset.mode = "logs-only";
+      logsPane.classList.remove("hidden");
+      logsSubbar.classList.add("hidden");
+      if (activeJob) {
+        $("pi-status-dot").dataset.state = "waiting";
+        $("pi-status-badge").textContent = activeJob.kind || "working";
+        $("pi-status-detail").textContent = activeJob.step || activeJob.reason || "Running…";
+        $("pi-status-meta").textContent = activeJob.repo || "";
+        const elapsed = activeJob.started_at
+          ? Math.max(0, Date.now() / 1000 - activeJob.started_at)
+          : activeJob.elapsed_seconds;
+        $("pi-elapsed").textContent = elapsed !== null && elapsed !== undefined ? fmtDuration(elapsed) : "";
+      }
+      return;
+    }
+
+    const mode = state.wireMode || "split";
+    panes.dataset.mode = mode;
+    piPane.classList.toggle("hidden", mode === "logs");
+    logsPane.classList.toggle("hidden", mode === "pi");
+    logsSubbar.classList.toggle("hidden", mode !== "split");
+
+    document.querySelectorAll("#wire-mode-switch [data-wiremode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.wiremode === mode);
+    });
+
+    const status = pi.status || "idle";
+    $("pi-status-dot").dataset.state = isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done");
+    const badgeParts = [pi.stage, piStatusLabel(status)].filter(Boolean);
+    $("pi-status-badge").textContent = badgeParts.join(" · ");
+    $("pi-status-detail").textContent = pi.status_detail || "";
+
+    const metaParts = [];
+    if (pi.repo) metaParts.push(pi.repo);
+    if (pi.model) metaParts.push(pi.model);
+    if (pi.turn) metaParts.push(`turn ${pi.turn}`);
+    const tok = fmtTokens(pi.usage);
+    if (tok) metaParts.push(tok);
+    $("pi-status-meta").textContent = metaParts.join(" · ");
+
+    const elapsed = pi.active && pi.started_at
+      ? Math.max(0, Date.now() / 1000 - pi.started_at)
+      : pi.elapsed_seconds;
+    $("pi-elapsed").textContent = elapsed !== null && elapsed !== undefined ? fmtDuration(elapsed) : "";
+
+    const itemCount = (pi.items || []).length;
+    $("pi-pane-sub").textContent = `${itemCount} item${itemCount === 1 ? "" : "s"}`;
+    $("logs-pane-sub").textContent = `${state.logs.length} lines`;
+  }
+
+  function isPiItemExpanded(item, isLatest) {
+    const hasToggle = state.toggledPiItems.has(item.id);
+    let def = true;
+    if (item.kind === "tool") {
+      const lines = item.output ? item.output.split("\n").length : 0;
+      def = Boolean(
+        item.streaming ||
+        item.is_error ||
+        isLatest ||
+        (["bash", "shell", "rpc_bash"].includes((item.tool || "").toLowerCase()) && lines > 0 && lines <= 12)
+      );
+    }
+    return hasToggle ? !def : def;
+  }
+
+  function formatPiItem(it, isLatest) {
+    if (it.kind === "status") {
+      return `
+        <div class="pi-item pi-item-status" data-pi-item="${esc(it.id)}">
+          <span class="pi-status-line">${esc(it.text || "")}</span>
+          <span class="pi-item-ts">${esc(fmtClock(it.ts))}</span>
+        </div>
+      `;
+    }
+    if (it.kind === "error") {
+      return `
+        <div class="pi-item pi-item-error" data-pi-item="${esc(it.id)}">
+          <div class="pi-item-head">
+            <span class="pi-tool-state error">error</span>
+            ${it.stage ? `<span class="pi-stage-tag">${esc(it.stage)}</span>` : ""}
+            <span class="pi-item-ts">${esc(fmtClock(it.ts))}</span>
+          </div>
+          <pre class="pi-item-body">${esc(it.text || "")}</pre>
+        </div>
+      `;
+    }
+    const expanded = isPiItemExpanded(it, isLatest);
+    if (it.kind === "tool") {
+      const tone = it.streaming ? "running" : (it.is_error ? "error" : "ok");
+      const hasOut = Boolean(it.output && it.output.length);
+      const outLines = hasOut ? it.output.split("\n").length : 0;
+      const durText = it.streaming && it.started_at
+        ? `<span class="pi-item-meta" data-tool-started="${esc(it.started_at)}">${esc(fmtDuration(Math.max(0, Date.now() / 1000 - it.started_at)))}</span>`
+        : (it.duration_s !== null && it.duration_s !== undefined
+          ? `<span class="pi-item-meta">${esc(Number(it.duration_s).toFixed(1))}s</span>`
+          : "");
+      const stateBadge = it.streaming
+        ? `<span class="pi-tool-state running">running</span>`
+        : (it.is_error ? `<span class="pi-tool-state error">error</span>` : `<span class="pi-tool-state ok">ok</span>`);
+      return `
+        <div class="pi-item pi-item-tool" data-state="${esc(tone)}" data-pi-item="${esc(it.id)}">
+          <button class="pi-item-head" data-toggle-pi-item="${esc(it.id)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
+            <span class="pi-tool-name">${esc(it.tool || "tool")}</span>
+            ${it.rpc ? `<span class="pi-stage-tag">recipe</span>` : ""}
+            ${it.stage ? `<span class="pi-stage-tag">${esc(it.stage)}</span>` : ""}
+            ${stateBadge}
+            ${durText}
+            ${!expanded && hasOut ? `<span class="pi-item-meta">${outLines} ln</span>` : ""}
+            <span class="pi-item-ts">${esc(fmtClock(it.ts))}</span>
+            <span class="pi-chevron">${expanded ? "▾" : "▸"}</span>
+          </button>
+          ${it.summary ? `<div class="pi-tool-cmd">${esc(it.summary)}</div>` : ""}
+          ${expanded && hasOut ? `<pre class="pi-tool-output">${esc(it.output)}</pre>` : ""}
+        </div>
+      `;
+    }
+    const isThinking = it.kind === "thinking";
+    const lines = it.text ? it.text.split("\n").length : 0;
+    return `
+      <div class="pi-item ${isThinking ? "pi-item-thinking" : "pi-item-text"}${it.streaming ? " is-streaming" : ""}" data-pi-item="${esc(it.id)}">
+        <button class="pi-item-head" data-toggle-pi-item="${esc(it.id)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
+          <span class="pi-item-kind">${isThinking ? "Reasoning" : "Assistant"}</span>
+          ${it.stage ? `<span class="pi-stage-tag">${esc(it.stage)}</span>` : ""}
+          ${it.truncated ? `<span class="pi-item-meta">tail</span>` : ""}
+          ${it.streaming ? `<span class="pi-live-pill">streaming</span>` : `<span class="pi-item-meta">${lines} ln</span>`}
+          <span class="pi-item-ts">${esc(fmtClock(it.ts))}</span>
+          <span class="pi-chevron">${expanded ? "▾" : "▸"}</span>
+        </button>
+        ${expanded ? `<pre class="pi-item-body">${esc(it.text || "")}</pre>` : ""}
+      </div>
+    `;
+  }
+
+  function renderPiStream() {
+    const el = $("pi-stream-output");
+    const pi = state.pi;
+    if (!pi || !pi.has_data) {
+      el.innerHTML = `<div class="empty-state">No active Pi session output yet.</div>`;
+      return;
+    }
+    const q = state.filters.activitySearch.trim().toLowerCase();
+    const items = (pi.items || []).filter((it) => {
+      if (it.kind === "thinking" && !state.showReasoning) return false;
+      if (q) {
+        const hay = `${it.stage || ""} ${it.tool || ""} ${it.summary || ""} ${it.text || ""} ${it.output || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (!items.length) {
+      const msg = !state.showReasoning && (pi.items || []).some((it) => it.kind === "thinking")
+        ? "Reasoning is hidden and no other Pi events match the current filter."
+        : "Waiting for Pi output…";
+      el.innerHTML = `<div class="empty-state">${esc(msg)}</div>`;
+      return;
+    }
+    const latestId = items[items.length - 1].id;
+    el.innerHTML = items.map((it) => formatPiItem(it, it.id === latestId)).join("");
+    if (state.autoscroll) el.scrollTop = el.scrollHeight;
+  }
+
+  function renderLivePi() {
+    renderOverviewPi();
+    if (state.view === "logs" && state.filters.activityTab === "console") {
+      renderLiveTaskBar();
+      renderPiStream();
+      updateLogsTopbarSub();
+    }
   }
 
   function renderConsole() {
@@ -970,10 +1316,12 @@
     });
     if (!filtered.length) {
       el.innerHTML = `<div class="empty-state">No live log lines match the current filter.</div>`;
-      return;
+    } else {
+      el.innerHTML = filtered.map(formatLogLine).join("");
+      if (state.autoscroll) el.scrollTop = el.scrollHeight;
     }
-    el.innerHTML = filtered.map(formatLogLine).join("");
-    if (state.autoscroll) el.scrollTop = el.scrollHeight;
+    renderLiveTaskBar();
+    renderPiStream();
   }
 
   function renderEvents(data) {
@@ -1344,6 +1692,139 @@
     }
   }
 
+  function syncActiveStepFromPi() {
+    const pi = state.pi;
+    if (!pi || !pi.status_detail) return;
+    if (state.overview && state.overview.active_job) {
+      const prefix = pi.stage ? `[${pi.stage}] ` : "";
+      const step = `${prefix}${pi.status_detail.split("\n")[0]}`.slice(0, 200);
+      state.overview.active_job.step = step;
+      const stepEl = document.querySelector(".dispatch-step");
+      if (stepEl) stepEl.textContent = step;
+    }
+  }
+
+  function patchPiDeltaDom(item) {
+    renderOverviewPi();
+    renderLiveTaskBar();
+    if (state.view !== "logs" || state.filters.activityTab !== "console") return;
+    if (state.filters.activitySearch.trim()) {
+      renderPiStream();
+      return;
+    }
+    if (item.kind === "thinking" && !state.showReasoning) return;
+    const container = $("pi-stream-output");
+    const itemEl = container && typeof container.querySelector === "function"
+      ? container.querySelector(`[data-pi-item="${item.id}"]`)
+      : null;
+    if (!itemEl) {
+      renderPiStream();
+      return;
+    }
+    if (item.kind === "tool") {
+      const outEl = itemEl.querySelector(".pi-tool-output");
+      if (!outEl) {
+        renderPiStream();
+        return;
+      }
+      outEl.textContent = item.output || "";
+      outEl.scrollTop = outEl.scrollHeight;
+    } else {
+      const bodyEl = itemEl.querySelector(".pi-item-body");
+      if (!bodyEl) {
+        renderPiStream();
+        return;
+      }
+      bodyEl.textContent = item.text || "";
+    }
+    if (state.autoscroll) container.scrollTop = container.scrollHeight;
+  }
+
+  function applyPiEvent(evData) {
+    if (!evData || typeof evData !== "object") return;
+    const action = evData.action || "";
+    const incomingSeq = Number(evData.seq || 0);
+    if (incomingSeq && state.pi && incomingSeq <= (state.pi.seq || 0)) return;
+
+    if (action === "reset") {
+      state.toggledPiItems.clear();
+      state.pi = normalizePiState(evData.state);
+      if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
+      renderLivePi();
+      syncActiveStepFromPi();
+      return;
+    }
+    if (action === "snapshot") {
+      state.pi = normalizePiState(evData.state);
+      if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
+      renderLivePi();
+      syncActiveStepFromPi();
+      return;
+    }
+
+    if (!state.pi) state.pi = normalizePiState(null);
+    const prevSeq = state.pi.seq || 0;
+    if (incomingSeq && prevSeq && incomingSeq > prevSeq + 1) {
+      resyncLivePi();
+      return;
+    }
+
+    let deltaTarget = null;
+    if (action === "item_delta") {
+      deltaTarget = state.pi.items.find((it) => it.id === evData.item_id) || null;
+      if (!deltaTarget) {
+        resyncLivePi();
+        return;
+      }
+    }
+
+    if (evData.header && typeof evData.header === "object") {
+      Object.assign(state.pi, evData.header);
+    }
+    if (incomingSeq) state.pi.seq = incomingSeq;
+    state.pi.has_data = true;
+
+    if (action === "status") {
+      renderOverviewPi();
+      if (state.view === "logs" && state.filters.activityTab === "console") {
+        renderLiveTaskBar();
+        updateLogsTopbarSub();
+      }
+      syncActiveStepFromPi();
+      return;
+    }
+
+    if (action === "item_start" && evData.item) {
+      const idx = state.pi.items.findIndex((it) => it.id === evData.item.id);
+      if (idx >= 0) state.pi.items[idx] = evData.item;
+      else state.pi.items.push(evData.item);
+      if (state.pi.items.length > 80) state.pi.items.splice(0, state.pi.items.length - 80);
+      renderLivePi();
+      syncActiveStepFromPi();
+      return;
+    }
+
+    if (action === "item_end" && evData.item) {
+      const idx = state.pi.items.findIndex((it) => it.id === evData.item.id);
+      if (idx >= 0) state.pi.items[idx] = evData.item;
+      else state.pi.items.push(evData.item);
+      renderLivePi();
+      syncActiveStepFromPi();
+      return;
+    }
+
+    if (action === "item_delta" && deltaTarget) {
+      if (evData.delta) {
+        const combined = (deltaTarget.text || "") + evData.delta;
+        deltaTarget.text = combined.length > 24000 ? combined.slice(-24000) : combined;
+      }
+      if (evData.truncated) deltaTarget.truncated = true;
+      if (evData.output !== undefined) deltaTarget.output = evData.output;
+      patchPiDeltaDom(deltaTarget);
+      syncActiveStepFromPi();
+    }
+  }
+
   // ---- SSE LIVE STREAM ----
   function recordStreamError(kind, err) {
     const detail = err && err.message ? `${err.name || "Error"}: ${err.message}` : "invalid event payload";
@@ -1383,6 +1864,10 @@
           state.overview.active_job = snap.active_job;
           renderChrome(state.overview);
           renderDispatch(state.overview);
+          renderOverviewPi();
+          if (state.view === "logs" && state.filters.activityTab === "console") {
+            renderLiveTaskBar();
+          }
         }
         scheduleRefresh(350);
       } catch (err) {
@@ -1409,6 +1894,14 @@
         }
       } catch (err) {
         recordStreamError("log", err);
+      }
+    });
+
+    es.addEventListener("pi", (ev) => {
+      try {
+        applyPiEvent(JSON.parse(ev.data));
+      } catch (err) {
+        recordStreamError("pi", err);
       }
     });
 
@@ -1482,6 +1975,7 @@
     });
     $("log-level-filter").classList.toggle("hidden", !["console", "events"].includes(tab));
     $("attempt-status-filter").classList.toggle("hidden", tab !== "attempts");
+    $("log-reasoning-btn").classList.toggle("hidden", tab !== "console");
     $("log-autoscroll-btn").classList.toggle("hidden", tab !== "console");
     $("activity-search").classList.toggle("hidden", tab === "notifications");
     refreshActivitySubtab();
@@ -1532,7 +2026,7 @@
             return;
           }
           hideAuthGate();
-          await refreshActiveView();
+          await Promise.all([refreshActiveView(), refreshLive()]);
           connectSSE();
         } catch (err) {
           if (seq !== authSeq) return;
@@ -1589,7 +2083,25 @@
       if (jump) {
         const dest = jump.dataset.jump;
         if (dest === "attempts") switchView("logs", "attempts");
+        else if (dest === "logs") switchView("logs", "console");
         else switchView(dest);
+        return;
+      }
+
+      const wireBtn = target.closest("[data-wiremode]");
+      if (wireBtn) {
+        state.wireMode = wireBtn.dataset.wiremode || "split";
+        localStorage.setItem("sadoc-wire-mode", state.wireMode);
+        renderLiveTaskBar();
+        return;
+      }
+
+      const piToggle = target.closest("[data-toggle-pi-item]");
+      if (piToggle) {
+        const itemId = Number(piToggle.dataset.togglePiItem);
+        if (state.toggledPiItems.has(itemId)) state.toggledPiItems.delete(itemId);
+        else state.toggledPiItems.add(itemId);
+        renderPiStream();
         return;
       }
 
@@ -1707,6 +2219,12 @@
       state.filters.activitySearch = ev.target.value;
       debouncedActivity();
     });
+    $("log-reasoning-btn").addEventListener("click", () => {
+      state.showReasoning = !state.showReasoning;
+      localStorage.setItem("sadoc-wire-reasoning", state.showReasoning ? "on" : "off");
+      $("log-reasoning-btn").textContent = `Reasoning: ${state.showReasoning ? "On" : "Off"}`;
+      renderPiStream();
+    });
     $("log-autoscroll-btn").addEventListener("click", () => {
       state.autoscroll = !state.autoscroll;
       $("log-autoscroll-btn").textContent = `Auto-scroll: ${state.autoscroll ? "On" : "Off"}`;
@@ -1747,6 +2265,18 @@
       if (started) {
         $("service-uptime").textContent = fmtDuration(Date.now() / 1000 - started);
       }
+      const pi = state.pi;
+      if (pi && pi.active && pi.started_at) {
+        const piEl = $("pi-elapsed");
+        if (piEl) piEl.textContent = fmtDuration(Date.now() / 1000 - pi.started_at);
+      } else if ((!pi || !pi.has_data) && active && active.started_at) {
+        const piEl = $("pi-elapsed");
+        if (piEl) piEl.textContent = fmtDuration(Date.now() / 1000 - active.started_at);
+      }
+      document.querySelectorAll("[data-tool-started]").forEach((el) => {
+        const toolStarted = Number(el.dataset.toolStarted);
+        if (toolStarted) el.textContent = fmtDuration(Date.now() / 1000 - toolStarted);
+      });
     }, 1000);
 
     state.refreshTimer = setInterval(() => {
@@ -1756,8 +2286,9 @@
 
   async function boot() {
     initTheme();
+    $("log-reasoning-btn").textContent = `Reasoning: ${state.showReasoning ? "On" : "Off"}`;
     bindEvents();
-    await refreshActiveView();
+    await Promise.all([refreshActiveView(), refreshLive()]);
     connectSSE();
     startTicker();
   }
