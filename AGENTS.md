@@ -25,6 +25,7 @@ sadoc/          the package
   buildcache.py    build-input fingerprints for discovered recipes
   pipeline.py      the green loop, the CI loop, the review loop, auto-merge
   piworker.py      the pi RPC client
+  live_pi.py       bounded in-memory Pi stream tracker for Live Wire
   gitops.py        git wrapper
   gh.py            gh CLI wrapper (REST + GraphQL)
   notify.py        email backends
@@ -137,5 +138,11 @@ pipeline end to end.
   while timestamped tables (`prs`, `attempts`, `events`, `notifications`,
   `service_budget`, `custom_executions`) are aggregated directly.
   `tests/test_ui_charts.py` holds this contract.
+- `sadoc/live_pi.py` tracks a bounded in-memory tail of live `pi` RPC events
+  (`LivePiTracker`) for Live Wire while excluding `api_key` and `base_url`.
+  `ActivityHub` in `sadoc/ui.py` coalesces high-frequency deltas before
+  emitting `pi` SSE events and serves `/api/live` snapshots for late-join and
+  sequence-gap recovery. `tests/test_live_pi.py` and `tests/test_ui.py` hold
+  this contract.
 
 `docs/design.md` explains each of these.

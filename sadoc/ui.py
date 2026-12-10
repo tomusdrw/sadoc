@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import persona as persona_mod
 from . import planner, sanitize
 from .config import Config
+from .live_pi import PI_MAX_TEXT_CHARS, LivePiTracker
 from .state import METRICS_SNAPSHOT_FIELDS, METRICS_SNAPSHOT_INTERVAL, read_metrics_snapshot
 from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError, RunEditor
 
@@ -85,6 +86,8 @@ _AUTH_RATE_WINDOW = 60.0
 _AUTH_RATE_LIMIT = 5
 _AUTH_RATE_MAX_CLIENTS = 1024
 _METRICS_PR_LIMIT = 10000
+_PI_DELTA_FLUSH_INTERVAL = 0.08
+_PI_DELTA_FLUSH_CHARS = 512
 
 
 def _count_open_at_cutoffs(prs: list[tuple[float, float, str]], cutoffs: list[float]) -> list[int]:
@@ -280,6 +283,130 @@ class ActivityHub:
         self._seq = 0
         self._closed = False
         self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
+        self._pi_seq = 0
+        self._pi_flush_timer: threading.Timer | None = None
+        self._pi_last_delta_flush = 0.0
+        self._pi_pending_deltas: dict[int, dict[str, Any]] = {}
+        self._pi = LivePiTracker()
+
+    def _emit_pi_locked(
+        self,
+        action: str,
+        *,
+        now: float | None = None,
+        **extra: Any,
+    ) -> None:
+        self._pi_seq += 1
+        payload: dict[str, Any] = {
+            "action": action,
+            "seq": self._pi_seq,
+            "header": self._pi.header(now),
+            **extra,
+        }
+        self._broadcast_locked("pi", payload)
+
+    def _emit_pi_snapshot_locked(self, action: str, *, now: float | None = None) -> None:
+        self._pi_seq += 1
+        snap = self._pi.snapshot(self._pi_seq, now)
+        self._broadcast_locked(
+            "pi",
+            {
+                "action": action,
+                "seq": self._pi_seq,
+                "state": snap,
+            },
+        )
+
+    def _flush_pi_deltas_locked(self, now: float | None = None) -> None:
+        if self._pi_flush_timer is not None:
+            self._pi_flush_timer.cancel()
+            self._pi_flush_timer = None
+        if not self._pi_pending_deltas:
+            return
+        pending_items = list(self._pi_pending_deltas.values())
+        self._pi_pending_deltas.clear()
+        self._pi_last_delta_flush = time.monotonic()
+        for entry in pending_items:
+            self._emit_pi_locked("item_delta", now=now, **entry)
+
+    def _maybe_flush_pi_deltas_locked(self, now: float) -> None:
+        if self._closed:
+            return
+        total_pending = sum(
+            len(v.get("delta", "")) + len(v.get("output", ""))
+            for v in self._pi_pending_deltas.values()
+        )
+        elapsed = time.monotonic() - self._pi_last_delta_flush
+        if elapsed >= _PI_DELTA_FLUSH_INTERVAL or total_pending >= _PI_DELTA_FLUSH_CHARS:
+            self._flush_pi_deltas_locked(now)
+        elif self._pi_flush_timer is None:
+            timer: threading.Timer | None = None
+
+            def run_flush() -> None:
+                with self._lock:
+                    if self._pi_flush_timer is not timer:
+                        return
+                    self._pi_flush_timer = None
+                    if not self._closed:
+                        self._flush_pi_deltas_locked()
+
+            timer = threading.Timer(_PI_DELTA_FLUSH_INTERVAL, run_flush)
+            timer.daemon = True
+            self._pi_flush_timer = timer
+            timer.start()
+
+    def pi_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._flush_pi_deltas_locked()
+            return self._pi.snapshot(self._pi_seq)
+
+    def record_pi_event(self, event: Mapping[str, Any]) -> None:
+        if not isinstance(event, Mapping):
+            return
+        etype = str(event.get("type") or "")
+        if not etype:
+            return
+        sub = ""
+        if etype == "message_update" and isinstance(event.get("assistantMessageEvent"), Mapping):
+            sub = str(event["assistantMessageEvent"].get("type") or "")
+        is_pure_delta = etype == "tool_execution_update" or (
+            etype == "message_update" and sub in ("thinking_delta", "text_delta")
+        )
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return
+            if not is_pure_delta:
+                self._flush_pi_deltas_locked(now)
+            actions, step_update = self._pi.apply_event(event, now)
+            if self._pi_pending_deltas:
+                valid_ids = self._pi.valid_item_ids()
+                for item_id in list(self._pi_pending_deltas):
+                    if item_id not in valid_ids:
+                        self._pi_pending_deltas.pop(item_id, None)
+            if step_update and self._active_job is not None:
+                self._active_job["step"] = step_update[:200]
+            for action, fields in actions:
+                if action == "item_delta":
+                    item_id = fields["item_id"]
+                    pending = self._pi_pending_deltas.setdefault(
+                        item_id, {"item_id": item_id, "kind": fields["kind"]}
+                    )
+                    if "delta" in fields:
+                        pending["delta"] = (pending.get("delta", "") + fields["delta"])[
+                            -PI_MAX_TEXT_CHARS:
+                        ]
+                    if fields.get("truncated"):
+                        pending["truncated"] = True
+                    if "output" in fields:
+                        pending["output"] = fields["output"]
+                    self._maybe_flush_pi_deltas_locked(now)
+                else:
+                    self._flush_pi_deltas_locked(now)
+                    if action == "snapshot":
+                        self._emit_pi_snapshot_locked("snapshot", now=now)
+                    else:
+                        self._emit_pi_locked(action, now=now, **fields)
 
     def _broadcast_locked(self, event: str, payload: dict[str, Any]) -> None:
         item = (event, payload)
@@ -352,6 +479,9 @@ class ActivityHub:
         if not isinstance(payload, dict):
             payload = {}
         with self._lock:
+            self._flush_pi_deltas_locked(now)
+            self._pi_pending_deltas.clear()
+            had_pi_data = self._pi.reset(job_key=data["key"], repo=data["repo"], kind=data["kind"])
             self._phase = "working"
             self._last_error = None
             self._active_job = {
@@ -368,6 +498,8 @@ class ActivityHub:
                 "step": f"Starting {data['kind']} for {data['repo']}",
             }
             self._broadcast_locked("state", self._snapshot_locked(now))
+            if had_pi_data:
+                self._emit_pi_snapshot_locked("reset", now=now)
 
     def job_finished(
         self,
@@ -379,6 +511,8 @@ class ActivityHub:
     ) -> None:
         now = time.time()
         with self._lock:
+            self._flush_pi_deltas_locked(now)
+            has_pi_data = self._pi.finish_job(status, now, error=error)
             self._last_job = {
                 "key": job["key"],
                 "kind": job["kind"],
@@ -393,6 +527,8 @@ class ActivityHub:
             if error:
                 self._last_error = error[:500]
             self._broadcast_locked("state", self._snapshot_locked(now))
+            if has_pi_data:
+                self._emit_pi_snapshot_locked("snapshot", now=now)
 
     def record_log(
         self,
@@ -430,7 +566,7 @@ class ActivityHub:
             return items[-limit:]
 
     def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None] | None:
-        sub: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=256)
+        sub: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=512)
         with self._lock:
             if self._closed:
                 sub.put_nowait(None)
@@ -448,6 +584,10 @@ class ActivityHub:
         with self._lock:
             self._closed = True
             self._phase = "stopping"
+            if self._pi_flush_timer is not None:
+                self._pi_flush_timer.cancel()
+                self._pi_flush_timer = None
+            self._pi_pending_deltas.clear()
             for sub in list(self._subscribers):
                 try:
                     sub.put_nowait(None)
@@ -1686,6 +1826,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
             self._write_sse("state", self.server.hub.snapshot())
+            pi_snap = self.server.hub.pi_snapshot()
+            if pi_snap["has_data"]:
+                self._write_sse(
+                    "pi", {"action": "snapshot", "seq": pi_snap["seq"], "state": pi_snap}
+                )
             for entry in self.server.hub.recent_logs(since=since, limit=200):
                 self._write_sse("log", entry, event_id=str(entry["seq"]))
 
@@ -1919,6 +2064,10 @@ class _Handler(BaseHTTPRequestHandler):
                 {"items": self.server.hub.recent_logs(since=since, limit=limit)},
                 head_only=head_only,
             )
+            return
+
+        if path == "/api/live":
+            self._send_json(self.server.hub.pi_snapshot(), head_only=head_only)
             return
 
         self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND, head_only=head_only)

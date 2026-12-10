@@ -183,10 +183,11 @@
               <header class="wire-bar">
                 <div class="wire-title-group">
                   <h2>Live Wire</h2>
-                  <span class="wire-hint mono">tail · 40 lines</span>
+                  <span class="wire-hint mono" id="overview-wire-hint">tail · 40 lines</span>
                 </div>
                 <button class="inline-action inline-action-dark" data-jump="logs" type="button">Expand →</button>
               </header>
+              <div class="wire-pi-preview hidden clickable" id="overview-pi-status" data-jump="logs" role="button" tabindex="0" aria-label="Live Pi agent activity"></div>
               <div class="terminal terminal-rail" id="overview-logs"></div>
             </section>
           </aside>
@@ -287,12 +288,44 @@
               <option value="dry-run">Dry Run</option>
             </select>
             <input class="field-input" id="activity-search" type="search" placeholder="Filter repo or text… (/)">
+            <button class="tool-btn" id="log-reasoning-btn" type="button">Reasoning: On</button>
             <button class="tool-btn" id="log-autoscroll-btn" type="button">Auto-scroll: On</button>
           </div>
         </div>
 
         <div class="wire-frame wire-frame-full" id="panel-console">
-          <div class="terminal terminal-full" id="console-output"></div>
+          <div class="wire-live-head hidden" id="live-task-bar">
+            <div class="wire-live-status">
+              <span class="wire-live-dot" id="pi-status-dot" data-state="idle" aria-hidden="true"></span>
+              <span class="wire-live-badge mono" id="pi-status-badge">Idle</span>
+              <span class="wire-live-detail mono truncate" id="pi-status-detail"></span>
+            </div>
+            <div class="wire-live-right">
+              <span class="wire-live-meta mono" id="pi-status-meta"></span>
+              <span class="wire-live-meta mono" id="pi-elapsed"></span>
+              <div class="wire-mode-switch hidden" id="wire-mode-switch" role="group" aria-label="Live Wire layout">
+                <button class="wire-mode-btn active" data-wiremode="split" type="button">Split</button>
+                <button class="wire-mode-btn" data-wiremode="pi" type="button">Pi Stream</button>
+                <button class="wire-mode-btn" data-wiremode="logs" type="button">Service Log</button>
+              </div>
+            </div>
+          </div>
+          <div class="wire-panes" id="wire-panes" data-mode="logs-only">
+            <section class="wire-pane hidden" id="pi-pane" aria-label="Live Pi agent stream">
+              <header class="wire-pane-subbar">
+                <span class="wire-pane-title">Pi Agent Stream</span>
+                <span class="wire-hint mono" id="pi-pane-sub"></span>
+              </header>
+              <div class="terminal terminal-pi" id="pi-stream-output"></div>
+            </section>
+            <section class="wire-pane" id="logs-pane" aria-label="Service log output">
+              <header class="wire-pane-subbar hidden" id="logs-pane-subbar">
+                <span class="wire-pane-title">Service Log</span>
+                <span class="wire-hint mono" id="logs-pane-sub"></span>
+              </header>
+              <div class="terminal terminal-full" id="console-output"></div>
+            </section>
+          </div>
         </div>
 
         <div class="table-sheet hidden" id="panel-events">

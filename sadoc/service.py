@@ -494,6 +494,7 @@ def serve(worker, *, config_path: Path | None = None):
         hub = ActivityHub() if worker.cfg.service.ui else None
         ui_server: UIServer | None = None
         original_log = worker.log
+        original_pi_handler = getattr(worker, "pi_event_handler", None)
         daemon = Service(worker, queue, hub=hub)
         wake = Event()
 
@@ -533,6 +534,7 @@ def serve(worker, *, config_path: Path | None = None):
                 original_log(msg, *args, **kwargs)
 
             worker.log = tee_log
+            worker.pi_event_handler = hub.record_pi_event
             if worker.cfg.service.ui_host.strip("[]").lower() not in (
                 "127.0.0.1",
                 "localhost",
@@ -579,6 +581,7 @@ def serve(worker, *, config_path: Path | None = None):
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             worker.log = original_log
+            worker.pi_event_handler = original_pi_handler
             if ui_server is not None:
                 ui_server.stop()
     return 0

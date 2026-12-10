@@ -758,3 +758,231 @@ def test_custom_checkout_restriction_without_app_key(tmp_path, monkeypatch):
     )
     env = session._build_env()
     assert env["SADOC_RESTRICT_CHECKOUT"] == env["SADOC_APP_SANDBOX"] == "1"
+
+
+def test_on_event_streams_reasoning_tools_retries_and_clean_commands(tmp_path):
+    events: list[dict] = []
+    session = PiSession(
+        tmp_path, PiModel("test", "http://localhost:1", "test"), tmp_path, on_event=events.append
+    )
+    session._proc = Mock()
+    session._proc.poll.return_value = None
+    for ev in (
+        {"type": "turn_start"},
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "thinking_delta",
+                "contentIndex": 0,
+                "delta": "Checking tests",
+            },
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "thinking_end",
+                "contentIndex": 0,
+                "content": "Checking tests",
+            },
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "toolcall_start",
+                "contentIndex": 1,
+                "id": "tc-1",
+                "toolName": "bash",
+            },
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "toolcall_delta",
+                "contentIndex": 1,
+                "delta": '{"command":"npm test"}',
+            },
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "toolcall_end",
+                "contentIndex": 1,
+                "toolCall": {"id": "tc-1", "name": "bash", "arguments": {"command": "npm test"}},
+            },
+        },
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "tc-1",
+            "toolName": "bash",
+            "args": {"command": "timeout --kill-after=5s 1800s bwrap --ro-bind / / bash -c ..."},
+        },
+        {
+            "type": "tool_execution_update",
+            "toolCallId": "tc-1",
+            "toolName": "bash",
+            "partialResult": {"content": [{"type": "text", "text": "running suite..."}]},
+        },
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "tc-1",
+            "toolName": "bash",
+            "result": {"content": [{"type": "text", "text": "all passed"}]},
+            "isError": False,
+        },
+        {"type": "compaction_start", "reason": "threshold"},
+        {
+            "type": "compaction_end",
+            "reason": "threshold",
+            "result": {"tokensBefore": 1000, "estimatedTokensAfter": 300},
+            "aborted": False,
+            "willRetry": False,
+        },
+        {
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 3,
+            "delayMs": 1000,
+            "errorMessage": "503",
+        },
+        {"type": "auto_retry_end", "success": True, "attempt": 2},
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_start", "contentIndex": 0},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Done."},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Done."}],
+                "usage": {"input": 10, "output": 5, "totalTokens": 15},
+            },
+        },
+        {"type": "agent_settled"},
+    ):
+        session._events.put(ev)
+
+    turn = session.prompt("check")
+    assert turn.text == "Done."
+    assert events[0] == {"type": "sadoc_prompt_start", "model": "test", "mode": "edit"}
+    assert events[-1]["type"] == "sadoc_prompt_end"
+    assert events[-1]["settled"] is True
+    assert events[-1]["stop_reason"] == "stop"
+    assert events[-1]["error"] is None
+    assert events[-1]["usage"] == {"input": 10, "output": 5, "totalTokens": 15}
+    subtypes = [
+        (ev.get("assistantMessageEvent") or {}).get("type")
+        for ev in events
+        if ev.get("type") == "message_update"
+    ]
+    assert "toolcall_delta" not in subtypes
+    assert "thinking_delta" in subtypes
+    assert "text_delta" in subtypes
+    tool_start = next(ev for ev in events if ev.get("type") == "tool_execution_start")
+    assert tool_start["displayCommand"] == "npm test"
+    tool_upd = next(ev for ev in events if ev.get("type") == "tool_execution_update")
+    assert tool_upd["output"] == "running suite..."
+    tool_end = next(ev for ev in events if ev.get("type") == "tool_execution_end")
+    assert tool_end["output"] == "all passed"
+    assert tool_end["isError"] is False
+    assert tool_end["duration_s"] >= 0
+    assert {ev["type"] for ev in events} >= {
+        "compaction_start",
+        "compaction_end",
+        "auto_retry_start",
+        "auto_retry_end",
+    }
+
+
+def test_on_event_emits_prompt_end_on_error_and_ignores_callback_exceptions(tmp_path):
+    def broken_callback(_event):
+        raise RuntimeError("telemetry error")
+
+    session = PiSession(
+        tmp_path, PiModel("test", "http://localhost:1", "test"), tmp_path, on_event=broken_callback
+    )
+    session._proc = Mock()
+    session._proc.poll.return_value = None
+    session._events.put(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "OK"}],
+            },
+        }
+    )
+    session._events.put({"type": "agent_settled"})
+    assert session.prompt("hi").text == "OK"
+
+    recorded: list[dict] = []
+    failing = PiSession(
+        tmp_path, PiModel("test", "http://localhost:1", "test"), tmp_path, on_event=recorded.append
+    )
+    failing._proc = Mock()
+    failing._proc.poll.return_value = None
+    failing._events.put({"type": "agent_settled"})
+    with pytest.raises(PiIncompleteResponse):
+        failing.prompt("hi")
+    assert recorded[-1]["type"] == "sadoc_prompt_end"
+    assert "empty response" in (recorded[-1]["error"] or "")
+
+
+def test_rpc_bash_streams_events_and_handles_timeout(tmp_path):
+    events: list[dict] = []
+    session = PiSession(
+        tmp_path, PiModel("test", "http://localhost:1", "test"), tmp_path, on_event=events.append
+    )
+    session._proc = Mock()
+    session._proc.poll.return_value = None
+    session._events.put({"type": "bash_execution_update", "id": "req-1", "delta": "step 1\n"})
+    session._events.put(
+        {
+            "type": "response",
+            "id": "req-1",
+            "success": True,
+            "data": {"output": "step 1\ndone\n", "exitCode": 0},
+        }
+    )
+    resp = session.bash("make test")
+    assert resp["data"]["exitCode"] == 0
+    assert [ev["type"] for ev in events] == [
+        "tool_execution_start",
+        "tool_execution_update",
+        "tool_execution_end",
+    ]
+    assert events[0]["displayCommand"] == "make test"
+    assert events[0]["rpc"] is True
+    assert events[1]["output"] == "step 1\n"
+    assert events[2]["isError"] is False
+    assert events[2]["output"] == "step 1\ndone\n"
+
+    timeout_events: list[dict] = []
+    timed = PiSession(
+        tmp_path,
+        PiModel("test", "http://localhost:1", "test"),
+        tmp_path,
+        on_event=timeout_events.append,
+    )
+    timed._proc = Mock()
+    timed._proc.poll.return_value = None
+    timed._events.put({"type": "bash_execution_update", "id": "req-1", "delta": "halfway\n"})
+    with pytest.raises(PiError, match="make hang"):
+        timed.bash("make hang", timeout=0.01)
+    assert [ev["type"] for ev in timeout_events] == [
+        "tool_execution_start",
+        "tool_execution_update",
+        "tool_execution_end",
+    ]
+    assert timeout_events[-1]["isError"] is True
+    assert timeout_events[-1]["output"] == "halfway\n"
+    assert json.loads(timed.diagnostics())["active_tools"][0]["command"] == "make hang"

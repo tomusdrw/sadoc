@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
+from contextlib import nullcontext
 
 from . import detect, ecosystems, lockfiles, sanitize, toolchains
 from .piworker import SECRET_PATTERNS, PiModel
@@ -152,7 +153,11 @@ def _verify(worker, run, git, command, result, secret_names):
     elif metadata.exists():
         shutil.rmtree(metadata)
     shutil.copytree(git.git_dir, metadata)
-    with _session(worker, run, git) as verifier:
+    stage_ctx = getattr(worker, "_stage", None)
+    with (
+        stage_ctx("verify") if stage_ctx is not None else nullcontext(),
+        _session(worker, run, git) as verifier,
+    ):
         passed, output = _execute_recipe(verifier, _recipe_command("", command))
         transcript = f"$ {command}\n{output}"
         if sanitize.contains_credentials(transcript, secret_names):
@@ -169,7 +174,7 @@ def _verify(worker, run, git, command, result, secret_names):
             f"Task\n{run['prompt']}\nVerification settings\n{run['verification']}\n"
             f"Verification transcript\n{transcript}"
         )
-        turn = worker._prompt(verifier, message, report_only=True, note=True)
+        turn = worker._prompt(verifier, message, report_only=True, note=True, stage="verify")
         verdict = json.loads(turn.text)
         if isinstance(verdict, dict) and verdict.get("status") == "failed":
             result["verification_status"] = "failed"
@@ -202,7 +207,9 @@ def _perform_task(worker, run, git, publish, secret_names):
         f"Task\n{run['prompt']}\n\nVerification settings\n{run['verification']}"
     )
     with _session(worker, run, git) as session:
-        turn = worker._prompt(session, message, idle_timeout=worker.cfg.timeouts.inactivity)
+        turn = worker._prompt(
+            session, message, idle_timeout=worker.cfg.timeouts.inactivity, stage="custom"
+        )
     if sanitize.contains_credentials(turn.text, secret_names):
         raise ValueError("The task response contains credentials.")
     response = json.loads(turn.text)

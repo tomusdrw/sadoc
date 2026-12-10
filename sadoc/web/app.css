@@ -1272,6 +1272,393 @@ html[data-theme="dark"] .masthead-mark {
   font-size: 10.5px;
 }
 
+/* Live Pi preview & stream panes */
+.wire-pi-preview {
+  padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--wire-rule);
+  color: var(--wire-fg);
+  cursor: pointer;
+}
+
+.wire-pi-preview:hover {
+  background: rgba(201, 164, 86, 0.08);
+}
+
+.wire-pi-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  margin-bottom: 5px;
+  min-width: 0;
+}
+
+.wire-pi-preview-stage {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: rgba(217, 189, 120, 0.16);
+  color: var(--brass-pale);
+  border: 1px solid rgba(217, 189, 120, 0.3);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.wire-pi-preview-state {
+  color: #7ac0e8;
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+.wire-pi-preview-model {
+  color: var(--wire-muted);
+  font-size: 10.5px;
+  margin-left: auto;
+}
+
+.wire-pi-preview-tail {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--wire-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-height: 5.9em;
+}
+
+.wire-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  background: var(--wire-bar);
+  border-bottom: 1px solid var(--wire-rule);
+  color: var(--wire-fg);
+}
+
+.wire-live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.wire-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--wire-muted);
+  flex-shrink: 0;
+}
+
+.wire-live-dot[data-state="thinking"],
+.wire-live-dot[data-state="retrying"],
+.wire-live-dot[data-state="compacting"] {
+  background: var(--brass);
+  animation: wire-pulse 1.6s ease-in-out infinite;
+}
+
+.wire-live-dot[data-state="responding"] {
+  background: #58c98e;
+  animation: wire-pulse 1.4s ease-in-out infinite;
+}
+
+.wire-live-dot[data-state="tool"],
+.wire-live-dot[data-state="waiting"] {
+  background: #7ac0e8;
+  animation: wire-pulse 1.4s ease-in-out infinite;
+}
+
+.wire-live-dot[data-state="done"] {
+  background: #58c98e;
+}
+
+.wire-live-dot[data-state="error"] {
+  background: #ef7c70;
+}
+
+@keyframes wire-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.wire-live-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--brass-pale);
+  flex-shrink: 0;
+}
+
+.wire-live-detail {
+  font-size: 11.5px;
+  color: var(--wire-fg);
+  opacity: 0.9;
+}
+
+.wire-live-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.wire-live-meta {
+  font-size: 11px;
+  color: var(--wire-muted);
+}
+
+.wire-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--wire-rule);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.wire-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--wire-muted);
+  padding: 3px 9px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.wire-mode-btn + .wire-mode-btn {
+  border-left: 1px solid var(--wire-rule);
+}
+
+.wire-mode-btn:hover {
+  color: var(--wire-fg);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.wire-mode-btn.active {
+  background: rgba(217, 189, 120, 0.18);
+  color: var(--brass-pale);
+}
+
+.wire-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wire-panes[data-mode="split"] {
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+}
+
+.wire-pane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wire-panes[data-mode="split"] .wire-pane + .wire-pane {
+  border-left: 1px solid var(--wire-rule);
+}
+
+.wire-pane-subbar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border-bottom: 1px solid var(--wire-rule);
+}
+
+.wire-pane-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--brass-pale);
+}
+
+.terminal-pi {
+  height: calc(100vh - 280px);
+  min-height: 380px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pi-item {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 3px solid var(--wire-muted);
+  border-radius: var(--radius-xs);
+  background: rgba(255, 255, 255, 0.025);
+  padding: 7px 10px;
+}
+
+.pi-item-thinking {
+  border-left-color: var(--brass);
+  background: rgba(217, 189, 120, 0.05);
+}
+
+.pi-item-text {
+  border-left-color: #58c98e;
+  background: rgba(88, 201, 142, 0.045);
+}
+
+.pi-item-tool[data-state="running"] {
+  border-left-color: #7ac0e8;
+  background: rgba(122, 192, 232, 0.05);
+}
+
+.pi-item-tool[data-state="ok"] {
+  border-left-color: #58c98e;
+}
+
+.pi-item-tool[data-state="error"],
+.pi-item-error {
+  border-left-color: #ef7c70;
+  background: rgba(239, 124, 112, 0.07);
+}
+
+.pi-item-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: none;
+  border-top: 1px dashed var(--wire-rule);
+  border-bottom: 1px dashed var(--wire-rule);
+  background: transparent;
+  padding: 4px 4px;
+  color: var(--wire-muted);
+  font-size: 10.5px;
+}
+
+.pi-item-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: left;
+}
+
+button.pi-item-head {
+  cursor: pointer;
+}
+
+button.pi-item-head:hover {
+  opacity: 0.92;
+}
+
+.pi-item-kind {
+  font-weight: 600;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--brass-pale);
+}
+
+.pi-item-text .pi-item-kind {
+  color: #8ee0b4;
+}
+
+.pi-tool-name {
+  font-weight: 600;
+  color: #7ac0e8;
+}
+
+.pi-stage-tag {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--wire-rule);
+  color: var(--brass-pale);
+  font-size: 10px;
+}
+
+.pi-live-pill {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: rgba(217, 189, 120, 0.16);
+  color: var(--brass);
+  font-size: 10px;
+}
+
+.pi-tool-state {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.pi-tool-state.running { color: #7ac0e8; }
+.pi-tool-state.ok { color: #58c98e; }
+.pi-tool-state.error { color: #ef7c70; }
+
+.pi-item-meta,
+.pi-item-ts,
+.pi-chevron {
+  color: var(--wire-muted);
+  font-size: 10.5px;
+}
+
+.pi-item-ts {
+  margin-left: auto;
+}
+
+.pi-tool-cmd {
+  margin-top: 5px;
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  background: rgba(0, 0, 0, 0.24);
+  color: var(--wire-fg);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pi-item-body,
+.pi-tool-output {
+  margin: 6px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.54;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--wire-fg);
+}
+
+.pi-item-thinking .pi-item-body {
+  color: rgba(230, 223, 208, 0.86);
+}
+
+.pi-tool-output {
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  max-height: 240px;
+  overflow-y: auto;
+  color: rgba(230, 223, 208, 0.9);
+}
+
+.pi-item.is-streaming .pi-item-body::after {
+  content: "▍";
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--brass);
+  animation: wire-pulse 1s steps(2, start) infinite;
+}
+
 /* ==========================================================================
    FILTER BAR & INDEX TABS (Queue, PRs, Repos, Chronicle)
    ========================================================================== */
@@ -3120,6 +3507,20 @@ a:focus-visible {
   height: 100%;
   border-radius: 1px;
   opacity: 0.85;
+}
+
+@media (max-width: 1024px) {
+  .wire-panes[data-mode="split"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wire-panes[data-mode="split"] .wire-pane + .wire-pane {
+    border-left: none;
+    border-top: 1px solid var(--wire-rule);
+  }
+  .terminal-pi {
+    min-height: 300px;
+    max-height: 440px;
+  }
 }
 
 @media (max-width: 960px) {
