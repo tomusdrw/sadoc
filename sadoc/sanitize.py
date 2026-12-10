@@ -16,10 +16,20 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 
 _CREDENTIAL = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b"
     r"|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
+)
+_PEM_BLOCK = re.compile(
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\r\n]*PRIVATE KEY-----"
+    r"|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
+)
+_GH_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_BEARER_TOKEN = re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)(?!\[REDACTED\])\S+")
+_API_KEY_ASSIGN = re.compile(
+    r'(?i)("?(?:api[_-]?key|apikey)"?\s*[:=]\s*"?)(?!\[REDACTED\])[^"\s,;}\]]+'
 )
 
 
@@ -31,6 +41,37 @@ def contains_credentials(text: str, secret_names: set[str]) -> bool:
         for key, value in os.environ.items()
         if key in secret_names or key.endswith("_API_KEY")
     )
+
+
+def redact_secrets(
+    text: str,
+    *,
+    secret_names: Iterable[str] = (),
+    extra_values: Iterable[str] = (),
+) -> str:
+    """Redact credentials, bearer/API keys, env secrets, and explicit sensitive values."""
+    if not text:
+        return text
+    out = _PEM_BLOCK.sub("[REDACTED]", text)
+    out = _GH_TOKEN.sub("[REDACTED]", out)
+    out = _BEARER_TOKEN.sub(r"\1[REDACTED]", out)
+    out = _API_KEY_ASSIGN.sub(r"\1[REDACTED]", out)
+
+    names = set(secret_names)
+    literals: set[str] = set()
+    for key, value in os.environ.items():
+        if value and len(value) >= 4 and (key in names or key.endswith("_API_KEY")):
+            literals.add(value)
+    for val in extra_values:
+        if isinstance(val, str) and len(val) >= 4:
+            literals.add(val)
+            stripped = val.rstrip("/")
+            if len(stripped) >= 4:
+                literals.add(stripped)
+    for literal in sorted(literals, key=len, reverse=True):
+        if literal in out:
+            out = out.replace(literal, "[REDACTED]")
+    return out
 
 
 def strip_terminal_sequences(text: str) -> str:

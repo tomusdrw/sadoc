@@ -49,6 +49,10 @@
     toggledPiItems: new Set(),
     piResyncing: false,
     piResyncPending: false,
+    sseReconnecting: false,
+    attemptPiStreams: new Map(),
+    toggledAttemptPiItems: new Set(),
+    drawerExpandedAttemptPi: new Set(),
     filters: {
       queueStatus: "all",
       queueKind: "all",
@@ -354,10 +358,15 @@
     const activeTools = Array.isArray(src.active_tools) ? src.active_tools : [];
     const hasData = src.has_data !== undefined
       ? Boolean(src.has_data)
-      : Boolean(items.length || src.active || src.model || src.stage || src.turn);
+      : Boolean(items.length || src.active || src.model || src.stage || src.turn || src.interrupted);
     return {
       has_data: hasData,
       active: Boolean(src.active),
+      attempt_id: src.attempt_id ?? null,
+      stream_id: src.stream_id ?? null,
+      instance_id: src.instance_id || null,
+      restored: Boolean(src.restored),
+      interrupted: Boolean(src.interrupted),
       job_key: src.job_key || null,
       repo: src.repo || null,
       kind: src.kind || null,
@@ -384,7 +393,10 @@
     try {
       const data = normalizePiState(await apiJson("/api/live"));
       if (token !== reqSeq.live) return;
-      if (!state.pi || data.seq >= (state.pi.seq || 0)) {
+      const instanceChanged = Boolean(
+        data.instance_id && state.pi?.instance_id && data.instance_id !== state.pi.instance_id
+      );
+      if (!state.pi || instanceChanged || data.seq >= (state.pi.seq || 0)) {
         state.pi = data;
         renderLivePi();
       } else if (force) {
@@ -1066,6 +1078,7 @@
       tool: "Running tool",
       compacting: "Compacting",
       retrying: "Retrying",
+      interrupted: "Interrupted",
       done: "Done",
       error: "Error",
     };
@@ -1108,7 +1121,7 @@
     const box = $("overview-pi-status");
     const hint = $("overview-wire-hint");
     const pi = state.pi;
-    const show = Boolean(pi && pi.has_data && (pi.active || state.overview?.active_job));
+    const show = Boolean(pi && pi.has_data && (pi.active || pi.interrupted || state.overview?.active_job));
     box.classList.toggle("hidden", !show);
     if (!show) {
       hint.textContent = "tail · 40 lines";
@@ -1119,7 +1132,9 @@
     const label = piStatusLabel(status);
     const stageText = pi.stage ? `${pi.stage} · ` : "";
     const preview = latestPiPreview(pi);
-    const dotState = isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done");
+    const dotState = (status === "interrupted" || pi.interrupted)
+      ? "interrupted"
+      : (isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done"));
     hint.textContent = `${stageText}${label}`;
     box.innerHTML = `
       <div class="wire-pi-preview-head">
@@ -1176,7 +1191,9 @@
     });
 
     const status = pi.status || "idle";
-    $("pi-status-dot").dataset.state = isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done");
+    $("pi-status-dot").dataset.state = (status === "interrupted" || pi.interrupted)
+      ? "interrupted"
+      : (isPiActiveStatus(pi) ? status : (status === "error" ? "error" : "done"));
     const badgeParts = [pi.stage, piStatusLabel(status)].filter(Boolean);
     $("pi-status-badge").textContent = badgeParts.join(" · ");
     $("pi-status-detail").textContent = pi.status_detail || "";
@@ -1187,6 +1204,7 @@
     if (pi.turn) metaParts.push(`turn ${pi.turn}`);
     const tok = fmtTokens(pi.usage);
     if (tok) metaParts.push(tok);
+    if (pi.restored && !pi.active) metaParts.push("restored");
     $("pi-status-meta").textContent = metaParts.join(" · ");
 
     const elapsed = pi.active && pi.started_at
@@ -1199,8 +1217,13 @@
     $("logs-pane-sub").textContent = `${state.logs.length} lines`;
   }
 
-  function isPiItemExpanded(item, isLatest) {
-    const hasToggle = state.toggledPiItems.has(item.id);
+  function isPiItemExpanded(
+    item,
+    isLatest,
+    { toggledSet = state.toggledPiItems, toggleKeyPrefix = "" } = {}
+  ) {
+    const toggleKey = toggleKeyPrefix ? `${toggleKeyPrefix}:${item.id}` : item.id;
+    const hasToggle = toggledSet.has(toggleKey);
     let def = true;
     if (item.kind === "tool") {
       const lines = item.output ? item.output.split("\n").length : 0;
@@ -1214,7 +1237,13 @@
     return hasToggle ? !def : def;
   }
 
-  function formatPiItem(it, isLatest) {
+  function formatPiItem(it, isLatest, opts = {}) {
+    const {
+      toggledSet = state.toggledPiItems,
+      toggleAttr = "data-toggle-pi-item",
+      toggleKeyPrefix = "",
+    } = opts;
+    const toggleVal = toggleKeyPrefix ? `${toggleKeyPrefix}:${it.id}` : it.id;
     if (it.kind === "status") {
       return `
         <div class="pi-item pi-item-status" data-pi-item="${esc(it.id)}">
@@ -1235,7 +1264,7 @@
         </div>
       `;
     }
-    const expanded = isPiItemExpanded(it, isLatest);
+    const expanded = isPiItemExpanded(it, isLatest, { toggledSet, toggleKeyPrefix });
     if (it.kind === "tool") {
       const tone = it.streaming ? "running" : (it.is_error ? "error" : "ok");
       const hasOut = Boolean(it.output && it.output.length);
@@ -1250,7 +1279,7 @@
         : (it.is_error ? `<span class="pi-tool-state error">error</span>` : `<span class="pi-tool-state ok">ok</span>`);
       return `
         <div class="pi-item pi-item-tool" data-state="${esc(tone)}" data-pi-item="${esc(it.id)}">
-          <button class="pi-item-head" data-toggle-pi-item="${esc(it.id)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
+          <button class="pi-item-head" ${toggleAttr}="${esc(toggleVal)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
             <span class="pi-tool-name">${esc(it.tool || "tool")}</span>
             ${it.rpc ? `<span class="pi-stage-tag">recipe</span>` : ""}
             ${it.stage ? `<span class="pi-stage-tag">${esc(it.stage)}</span>` : ""}
@@ -1269,7 +1298,7 @@
     const lines = it.text ? it.text.split("\n").length : 0;
     return `
       <div class="pi-item ${isThinking ? "pi-item-thinking" : "pi-item-text"}${it.streaming ? " is-streaming" : ""}" data-pi-item="${esc(it.id)}">
-        <button class="pi-item-head" data-toggle-pi-item="${esc(it.id)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
+        <button class="pi-item-head" ${toggleAttr}="${esc(toggleVal)}" type="button" aria-expanded="${expanded ? "true" : "false"}">
           <span class="pi-item-kind">${isThinking ? "Reasoning" : "Assistant"}</span>
           ${it.stage ? `<span class="pi-stage-tag">${esc(it.stage)}</span>` : ""}
           ${it.truncated ? `<span class="pi-item-meta">tail</span>` : ""}
@@ -1365,6 +1394,78 @@
     `;
   }
 
+  async function loadAttemptPiStream(attemptId, { force = false } = {}) {
+    const id = Number(attemptId);
+    if (!id) return;
+    const existing = state.attemptPiStreams.get(id);
+    if (existing?.loading) return;
+    if (existing?.data && !force) return;
+    state.attemptPiStreams.set(id, { loading: true, error: null, data: existing?.data || null });
+    if (state.attemptPiStreams.size > 30) {
+      const oldestKey = state.attemptPiStreams.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== id) state.attemptPiStreams.delete(oldestKey);
+    }
+    try {
+      const raw = await apiJson(`/api/attempts/${encodeURIComponent(id)}/pi`);
+      state.attemptPiStreams.set(id, { loading: false, error: null, data: normalizePiState(raw) });
+    } catch (err) {
+      state.attemptPiStreams.set(id, {
+        loading: false,
+        error: err?.message || "Could not load Pi timeline.",
+        data: null,
+      });
+    }
+    if (state.view === "logs" && state.filters.activityTab === "attempts" && state.attempts) {
+      renderAttempts(state.attempts);
+    }
+    if (state.drawer?.type === "pr") renderPrDrawer();
+    else if (state.drawer?.type === "repo") renderRepoDrawer();
+  }
+
+  function renderPersistedPiTimeline(attemptId, scopeKey) {
+    const entry = state.attemptPiStreams.get(Number(attemptId));
+    if (!entry || entry.loading) {
+      return `<div class="attempt-pi-box"><div class="attempt-pi-empty">Loading Pi timeline…</div></div>`;
+    }
+    if (entry.error) {
+      return `<div class="attempt-pi-box"><div class="attempt-pi-empty">${esc(entry.error)}</div></div>`;
+    }
+    const pi = entry.data;
+    if (!pi || !pi.has_data) {
+      return `<div class="attempt-pi-box"><div class="attempt-pi-empty">No Pi stream items saved for this attempt.</div></div>`;
+    }
+    const items = (pi.items || []).filter((it) => it.kind !== "thinking" || state.showReasoning);
+    const meta = [];
+    if (pi.stage) meta.push(pi.stage);
+    if (pi.status) meta.push(piStatusLabel(pi.status));
+    if (pi.model) meta.push(pi.model);
+    if (pi.turn) meta.push(`turn ${pi.turn}`);
+    const tok = fmtTokens(pi.usage);
+    if (tok) meta.push(tok);
+    if (pi.elapsed_seconds !== null && pi.elapsed_seconds !== undefined) {
+      meta.push(fmtDuration(pi.elapsed_seconds));
+    }
+    const dotState = pi.interrupted ? "interrupted" : (pi.status === "error" ? "error" : "done");
+    const latestId = items.length ? items[items.length - 1].id : null;
+    const body = items.length
+      ? items.map((it) => formatPiItem(it, it.id === latestId, {
+          toggledSet: state.toggledAttemptPiItems,
+          toggleAttr: "data-toggle-attempt-pi-item",
+          toggleKeyPrefix: scopeKey,
+        })).join("")
+      : `<div class="attempt-pi-empty">Reasoning is hidden and no other Pi events were recorded.</div>`;
+    return `
+      <div class="attempt-pi-box" data-attempt-pi="${esc(attemptId)}">
+        <div class="attempt-pi-head">
+          <span class="wire-live-dot" data-state="${esc(dotState)}" aria-hidden="true"></span>
+          <span class="wire-pane-title">Persisted Pi Timeline</span>
+          <span class="wire-live-meta mono">${esc(meta.join(" · "))}</span>
+        </div>
+        <div class="attempt-pi-items">${body}</div>
+      </div>
+    `;
+  }
+
   function renderAttempts(data) {
     const items = data.items || [];
     if (!items.length) {
@@ -1379,18 +1480,24 @@
             const dur = a.ended_at && a.started_at ? fmtDuration(a.ended_at - a.started_at) : "running";
             const expanded = state.expandedAttempts.has(a.id);
             const firstLine = (a.detail || "").split("\n")[0];
+            const piTag = a.has_pi_stream
+              ? ` ${stamp(a.pi_interrupted ? "Pi · interrupted" : `Pi · ${a.pi_items_count || 0}`, a.pi_interrupted ? "warn" : "info")}`
+              : "";
             return `
               <tr class="clickable" data-toggle-attempt="${esc(a.id)}" role="button" tabindex="0">
                 <td>${attemptStamp(a.status)}</td>
                 <td>${a.repo ? repoButton(a.repo) : "—"}</td>
-                <td>${stamp(a.stage || "—", "muted")}</td>
+                <td>${stamp(a.stage || "—", "muted")}${piTag}</td>
                 <td class="mono num">${esc(dur)}</td>
                 <td class="mono" style="white-space:nowrap">${esc(fmtDateTime(a.started_at))}</td>
-                <td class="truncate" style="max-width:340px">${esc(firstLine || "—")}</td>
+                <td class="truncate" style="max-width:340px">${esc(firstLine || (a.has_pi_stream && a.pi_model ? a.pi_model : "—"))}</td>
               </tr>
-              ${expanded && a.detail ? `
+              ${expanded && (a.detail || a.has_pi_stream) ? `
                 <tr class="detail-row">
-                  <td colspan="6"><pre class="code-block">${esc(a.detail)}</pre></td>
+                  <td colspan="6">
+                    ${a.detail ? `<pre class="code-block">${esc(a.detail)}</pre>` : ""}
+                    ${a.has_pi_stream ? renderPersistedPiTimeline(a.id, `att-${a.id}`) : ""}
+                  </td>
                 </tr>
               ` : ""}
             `;
@@ -1559,8 +1666,12 @@
           <h3 class="drawer-section-label">Related Runs (${attempts.length})</h3>
           ${attempts.length ? `<div class="entry-stack">${attempts.map((a) => `
             <div class="entry-item">
-              <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="entry-item-head">
+                <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+                ${a.has_pi_stream ? `<button class="inline-action" data-toggle-drawer-attempt-pi="${esc(a.id)}" type="button">${state.drawerExpandedAttemptPi.has(a.id) ? "Hide Pi timeline" : "Inspect Pi timeline →"}</button>` : ""}
+              </div>
               <div class="mono" style="font-size:12px">${esc(a.detail || "—")}</div>
+              ${a.has_pi_stream && state.drawerExpandedAttemptPi.has(a.id) ? renderPersistedPiTimeline(a.id, `drawer-${a.id}`) : ""}
             </div>
           `).join("")}</div>` : `<div class="empty-state">No related runs recorded.</div>`}
         </div>
@@ -1688,8 +1799,12 @@
           <h3 class="drawer-section-label">Recent Runs (${attempts.length})</h3>
           ${attempts.length ? `<div class="entry-stack">${attempts.map((a) => `
             <div class="entry-item">
-              <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+              <div class="entry-item-head">
+                <div class="cell-row">${attemptStamp(a.status)} <span class="cell-sub mono">${esc(a.stage)} · ${esc(fmtDateTime(a.started_at))}</span></div>
+                ${a.has_pi_stream ? `<button class="inline-action" data-toggle-drawer-attempt-pi="${esc(a.id)}" type="button">${state.drawerExpandedAttemptPi.has(a.id) ? "Hide Pi timeline" : "Inspect Pi timeline →"}</button>` : ""}
+              </div>
               <div class="mono" style="font-size:12px">${esc(a.detail || "—")}</div>
+              ${a.has_pi_stream && state.drawerExpandedAttemptPi.has(a.id) ? renderPersistedPiTimeline(a.id, `drawer-${a.id}`) : ""}
             </div>
           `).join("")}</div>` : `<div class="empty-state">No runs yet.</div>`}
         </div>
@@ -1764,6 +1879,7 @@
     if (action === "reset") {
       reqSeq.live += 1;
       state.piResyncPending = false;
+      state.sseReconnecting = false;
       state.toggledPiItems.clear();
       state.pi = normalizePiState(evData.state);
       if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
@@ -1772,8 +1888,14 @@
       return;
     }
     if (action === "snapshot") {
+      const incomingInstance = evData.state?.instance_id || evData.instance_id || null;
+      const instanceChanged = Boolean(
+        incomingInstance && state.pi?.instance_id && incomingInstance !== state.pi.instance_id
+      );
       reqSeq.live += 1;
       state.piResyncPending = false;
+      state.sseReconnecting = false;
+      if (instanceChanged) state.toggledPiItems.clear();
       state.pi = normalizePiState(evData.state);
       if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
       renderLivePi();
@@ -1895,8 +2017,10 @@
           if (restarted) {
             reqSeq.live += 1;
             state.piResyncPending = false;
+            state.sseReconnecting = false;
             state.lastLogSeq = 0;
             state.toggledPiItems.clear();
+            state.attemptPiStreams.clear();
             state.pi = normalizePiState(null);
           }
           renderChrome(state.overview);
@@ -1944,6 +2068,7 @@
     });
 
     es.onerror = () => {
+      state.sseReconnecting = true;
       conn.dataset.state = "reconnecting";
       $("conn-label").textContent = "Reconnecting…";
     };
@@ -2143,6 +2268,37 @@
         return;
       }
 
+      const attPiToggle = target.closest("[data-toggle-attempt-pi-item]");
+      if (attPiToggle) {
+        const toggleKey = attPiToggle.dataset.toggleAttemptPiItem || "";
+        if (toggleKey) {
+          if (state.toggledAttemptPiItems.has(toggleKey)) state.toggledAttemptPiItems.delete(toggleKey);
+          else state.toggledAttemptPiItems.add(toggleKey);
+          if (state.view === "logs" && state.filters.activityTab === "attempts" && state.attempts) {
+            renderAttempts(state.attempts);
+          }
+          if (state.drawer?.type === "pr") renderPrDrawer();
+          else if (state.drawer?.type === "repo") renderRepoDrawer();
+        }
+        return;
+      }
+
+      const drawerPiBtn = target.closest("[data-toggle-drawer-attempt-pi]");
+      if (drawerPiBtn) {
+        const id = Number(drawerPiBtn.dataset.toggleDrawerAttemptPi);
+        if (id) {
+          if (state.drawerExpandedAttemptPi.has(id)) {
+            state.drawerExpandedAttemptPi.delete(id);
+          } else {
+            state.drawerExpandedAttemptPi.add(id);
+            loadAttemptPiStream(id);
+          }
+          if (state.drawer?.type === "pr") renderPrDrawer();
+          else if (state.drawer?.type === "repo") renderRepoDrawer();
+        }
+        return;
+      }
+
       const dtab = target.closest("[data-dtab]");
       if (dtab && state.drawer) {
         state.drawer.tab = dtab.dataset.dtab;
@@ -2166,8 +2322,15 @@
       const attEl = target.closest("[data-toggle-attempt]");
       if (attEl) {
         const id = Number(attEl.dataset.toggleAttempt);
-        if (state.expandedAttempts.has(id)) state.expandedAttempts.delete(id);
-        else state.expandedAttempts.add(id);
+        if (state.expandedAttempts.has(id)) {
+          state.expandedAttempts.delete(id);
+        } else {
+          state.expandedAttempts.add(id);
+          const attempt = (state.attempts?.items || []).find((row) => row.id === id);
+          if (attempt?.has_pi_stream) {
+            loadAttemptPiStream(id, { force: attempt.status === "running" });
+          }
+        }
         if (state.attempts) renderAttempts(state.attempts);
       }
     }

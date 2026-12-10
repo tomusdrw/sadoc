@@ -7,18 +7,39 @@ incremental actions for ``ActivityHub`` SSE fan-out.
 
 from __future__ import annotations
 
+import json
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from . import sanitize
+from .piworker import SECRET_PATTERNS
 
 PI_MAX_ITEMS = 80
 PI_MAX_TEXT_CHARS = 24_000
 PI_MAX_OUTPUT_CHARS = 4_000
+PI_PERSIST_MAX_BYTES = 160_000
+PI_STREAM_MAX_ROWS = 200
 
-_OMITTED_ARG_KEYS = frozenset({"content", "oldText", "newText", "edits"})
+_OMITTED_ARG_KEYS = frozenset(
+    {
+        "content",
+        "oldtext",
+        "newtext",
+        "edits",
+        "api_key",
+        "apikey",
+        "base_url",
+        "baseurl",
+        "token",
+        "password",
+        "secret",
+        "authorization",
+        "prompt",
+        "message",
+    }
+)
 
 
 def _strip(val: Any) -> str:
@@ -68,7 +89,7 @@ def summarize_tool_call(tool_name: str, args: Any, display_command: str = "") ->
         return " ".join(p for p in (pattern, path) if p)[:240]
     parts: list[str] = []
     for key, value in args.items():
-        if key in _OMITTED_ARG_KEYS:
+        if str(key).lower() in _OMITTED_ARG_KEYS:
             continue
         if isinstance(value, (str, int, float, bool)):
             parts.append(f"{key}={_strip(value).strip()[:80]}")
@@ -118,6 +139,420 @@ def append_bounded(current: str, delta: str, limit: int) -> tuple[str, bool]:
     return combined, False
 
 
+def _clean_persisted_text(
+    val: Any, *, secret_names: set[str], extra_values: tuple[str, ...]
+) -> str:
+    stripped = sanitize.strip_terminal_sequences(str(val or ""))
+    return sanitize.redact_secrets(stripped, secret_names=secret_names, extra_values=extra_values)
+
+
+def _opt_finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _opt_positive_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return None
+
+
+def _nonneg_int(val: Any) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return max(0, int(val))
+    return 0
+
+
+def _normalize_items(
+    raw_items: Any, *, secret_names: set[str], extra_values: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    next_fallback_id = 0
+    for raw_item in raw_items[-PI_MAX_ITEMS:]:
+        if not isinstance(raw_item, Mapping):
+            continue
+        kind = _clean_persisted_text(
+            raw_item.get("kind"), secret_names=secret_names, extra_values=extra_values
+        ).strip()
+        if kind not in ("thinking", "text", "tool", "status", "error"):
+            continue
+        raw_id = _opt_positive_int(raw_item.get("id"))
+        if raw_id is not None:
+            next_fallback_id = max(next_fallback_id, raw_id)
+            item_id = raw_id
+        else:
+            next_fallback_id += 1
+            item_id = next_fallback_id
+        ts = _opt_finite_float(raw_item.get("ts"))
+        turn = _nonneg_int(raw_item.get("turn"))
+        stage = _clean_persisted_text(
+            raw_item.get("stage"), secret_names=secret_names, extra_values=extra_values
+        ).strip()[:80]
+        if kind in ("thinking", "text"):
+            text = _clean_persisted_text(
+                raw_item.get("text"), secret_names=secret_names, extra_values=extra_values
+            )
+            trunc = bool(raw_item.get("truncated"))
+            if len(text) > PI_MAX_TEXT_CHARS:
+                text = text[-PI_MAX_TEXT_CHARS:]
+                trunc = True
+            out.append(
+                {
+                    "id": item_id,
+                    "kind": kind,
+                    "ts": ts,
+                    "turn": turn,
+                    "stage": stage,
+                    "text": text,
+                    "truncated": trunc,
+                    "streaming": bool(raw_item.get("streaming")),
+                }
+            )
+        elif kind == "tool":
+            tool = (
+                _clean_persisted_text(
+                    raw_item.get("tool") or "tool",
+                    secret_names=secret_names,
+                    extra_values=extra_values,
+                ).strip()[:120]
+                or "tool"
+            )
+            summary = _clean_persisted_text(
+                raw_item.get("summary"), secret_names=secret_names, extra_values=extra_values
+            ).strip()[:500]
+            output = _clean_persisted_text(
+                raw_item.get("output"), secret_names=secret_names, extra_values=extra_values
+            )
+            trunc = bool(raw_item.get("truncated"))
+            if len(output) > PI_MAX_OUTPUT_CHARS:
+                output = output[-PI_MAX_OUTPUT_CHARS:]
+                trunc = True
+            entry: dict[str, Any] = {
+                "id": item_id,
+                "kind": "tool",
+                "ts": ts,
+                "started_at": _opt_finite_float(raw_item.get("started_at")),
+                "turn": turn,
+                "stage": stage,
+                "tool_call_id": _clean_persisted_text(
+                    raw_item.get("tool_call_id"),
+                    secret_names=secret_names,
+                    extra_values=extra_values,
+                ).strip()[:120],
+                "tool": tool,
+                "summary": summary,
+                "output": output,
+                "is_error": bool(raw_item.get("is_error")),
+                "duration_s": _opt_finite_float(raw_item.get("duration_s")),
+                "rpc": bool(raw_item.get("rpc")),
+                "streaming": bool(raw_item.get("streaming")),
+            }
+            if trunc:
+                entry["truncated"] = True
+            out.append(entry)
+        else:
+            text = _clean_persisted_text(
+                raw_item.get("text"), secret_names=secret_names, extra_values=extra_values
+            )[:1000]
+            out.append(
+                {
+                    "id": item_id,
+                    "kind": kind,
+                    "ts": ts,
+                    "turn": turn,
+                    "stage": stage,
+                    "text": text,
+                }
+            )
+    return out
+
+
+def build_persisted_record(
+    state: Mapping[str, Any],
+    *,
+    secret_names: Iterable[str] = (),
+    extra_redact: Iterable[str] = (),
+    max_bytes: int = PI_PERSIST_MAX_BYTES,
+) -> dict[str, Any]:
+    """Build a secret-scrubbed, strictly bounded SQLite record from LivePiTracker state."""
+    all_secrets = set(SECRET_PATTERNS) | set(secret_names)
+    extra_vals = tuple(str(v) for v in extra_redact if isinstance(v, str) and v)
+
+    def opt_text(key: str, limit: int) -> str | None:
+        raw = state.get(key)
+        if raw is None:
+            return None
+        cleaned = _clean_persisted_text(raw, secret_names=all_secrets, extra_values=extra_vals)
+        cleaned = cleaned.strip()[:limit]
+        return cleaned if cleaned else None
+
+    def req_text(key: str, limit: int, default: str = "") -> str:
+        raw = state.get(key)
+        if raw is None:
+            return default
+        cleaned = _clean_persisted_text(raw, secret_names=all_secrets, extra_values=extra_vals)
+        cleaned = cleaned.strip()[:limit]
+        return cleaned if cleaned else default
+
+    attempt_id = _opt_positive_int(state.get("attempt_id"))
+    job_key = opt_text("job_key", 240)
+    repo = opt_text("repo", 200)
+    kind = opt_text("kind", 60)
+    stage = req_text("stage", 80, "")
+    model = req_text("model", 160, "")
+    mode = req_text("mode", 40, "")
+    status = req_text("status", 40, "idle")
+    status_detail = req_text("status_detail", 200, "")
+    job_status = opt_text("job_status", 40)
+    turn = _nonneg_int(state.get("turn"))
+    active = bool(state.get("active"))
+    interrupted = bool(state.get("interrupted"))
+    started_at = _opt_finite_float(state.get("started_at"))
+    updated_at = _opt_finite_float(state.get("updated_at"))
+    finished_at = _opt_finite_float(state.get("finished_at"))
+    usage = clean_usage(state.get("usage"))
+    items = _normalize_items(state.get("items"), secret_names=all_secrets, extra_values=extra_vals)
+
+    payload_obj: dict[str, Any] = {
+        "v": 1,
+        "attempt_id": attempt_id,
+        "job_key": job_key,
+        "repo": repo,
+        "kind": kind,
+        "stage": stage,
+        "model": model,
+        "mode": mode,
+        "status": status,
+        "status_detail": status_detail,
+        "job_status": job_status,
+        "turn": turn,
+        "active": active,
+        "interrupted": interrupted,
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "finished_at": finished_at,
+        "usage": usage,
+        "dropped_items": 0,
+        "items": items,
+    }
+
+    def _encode(obj: Mapping[str, Any]) -> str:
+        return json.dumps(obj, allow_nan=False, separators=(",", ":"))
+
+    ceiling = max(256, int(max_bytes))
+    payload_json = _encode(payload_obj)
+    while len(payload_json.encode("utf-8")) > ceiling:
+        if len(items) > 1:
+            items.pop(0)
+            payload_obj["dropped_items"] += 1
+        elif len(items) == 1:
+            only = items[0]
+            trimmed = False
+            for field in ("text", "output", "summary"):
+                val = only.get(field)
+                if isinstance(val, str) and len(val) > 32:
+                    keep = max(16, len(val) // 2)
+                    only[field] = val[-keep:]
+                    if field in ("text", "output"):
+                        only["truncated"] = True
+                    trimmed = True
+                    break
+            if not trimmed:
+                items.pop(0)
+                payload_obj["dropped_items"] += 1
+        else:
+            if len(payload_obj["status_detail"]) > 16:
+                payload_obj["status_detail"] = payload_obj["status_detail"][
+                    : len(payload_obj["status_detail"]) // 2
+                ]
+            else:
+                break
+        payload_json = _encode(payload_obj)
+
+    usage_json = json.dumps(usage, allow_nan=False, separators=(",", ":")) if usage else "{}"
+    return {
+        "attempt_id": attempt_id,
+        "job_key": job_key,
+        "repo": repo,
+        "kind": kind,
+        "stage": stage,
+        "model": model,
+        "mode": mode,
+        "status": status,
+        "status_detail": payload_obj["status_detail"],
+        "job_status": job_status,
+        "turn": turn,
+        "active": int(active),
+        "interrupted": int(interrupted),
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "finished_at": finished_at,
+        "usage_json": usage_json,
+        "items_count": len(items),
+        "payload_json": payload_json,
+    }
+
+
+def deserialize_persisted_stream(
+    row: Any,
+    *,
+    mark_interrupted_if_active: bool = False,
+    secret_names: Iterable[str] = (),
+    extra_redact: Iterable[str] = (),
+    restored: bool = True,
+    seq: int = 0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Rehydrate a normalized, redacted Live Wire snapshot from a SQLite row or snapshot dict."""
+    if hasattr(row, "keys") and not isinstance(row, Mapping):
+        raw_row: dict[str, Any] = dict(row)
+    elif isinstance(row, Mapping):
+        raw_row = dict(row)
+    else:
+        raw_row = {}
+
+    payload_data: dict[str, Any] = {}
+    raw_payload = raw_row.get("payload")
+    if isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, Mapping):
+                payload_data = dict(parsed)
+        except (TypeError, ValueError):
+            payload_data = {}
+    elif isinstance(raw_payload, Mapping):
+        payload_data = dict(raw_payload)
+
+    merged: dict[str, Any] = {**payload_data}
+    for key in (
+        "attempt_id",
+        "job_key",
+        "repo",
+        "kind",
+        "stage",
+        "model",
+        "mode",
+        "status",
+        "status_detail",
+        "job_status",
+        "turn",
+        "active",
+        "interrupted",
+        "started_at",
+        "updated_at",
+        "finished_at",
+    ):
+        if key in raw_row and raw_row[key] is not None:
+            merged[key] = raw_row[key]
+
+    if "usage" in raw_row and raw_row["usage"] is not None:
+        raw_usage = raw_row["usage"]
+        if isinstance(raw_usage, str):
+            try:
+                parsed_usage = json.loads(raw_usage)
+                if isinstance(parsed_usage, Mapping):
+                    merged["usage"] = parsed_usage
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(raw_usage, Mapping):
+            merged["usage"] = raw_usage
+
+    all_secrets = set(SECRET_PATTERNS) | set(secret_names)
+    extra_vals = tuple(str(v) for v in extra_redact if isinstance(v, str) and v)
+
+    def opt_text(key: str, limit: int) -> str | None:
+        val = merged.get(key)
+        if val is None:
+            return None
+        cleaned = _clean_persisted_text(
+            val, secret_names=all_secrets, extra_values=extra_vals
+        ).strip()[:limit]
+        return cleaned if cleaned else None
+
+    def req_text(key: str, limit: int, default: str = "") -> str:
+        val = merged.get(key)
+        if val is None:
+            return default
+        cleaned = _clean_persisted_text(
+            val, secret_names=all_secrets, extra_values=extra_vals
+        ).strip()[:limit]
+        return cleaned if cleaned else default
+
+    stream_id = _opt_positive_int(raw_row.get("id")) or _opt_positive_int(raw_row.get("stream_id"))
+    attempt_id = _opt_positive_int(merged.get("attempt_id"))
+    job_key = opt_text("job_key", 240)
+    repo = opt_text("repo", 200)
+    kind = opt_text("kind", 60)
+    stage = req_text("stage", 80, "")
+    model = req_text("model", 160, "")
+    mode = req_text("mode", 40, "")
+    status = req_text("status", 40, "idle")
+    status_detail = req_text("status_detail", 200, "")
+    job_status = opt_text("job_status", 40)
+    turn = _nonneg_int(merged.get("turn"))
+    active = bool(merged.get("active"))
+    interrupted = bool(merged.get("interrupted"))
+    started_at = _opt_finite_float(merged.get("started_at"))
+    updated_at = _opt_finite_float(merged.get("updated_at"))
+    finished_at = _opt_finite_float(merged.get("finished_at"))
+    usage = clean_usage(merged.get("usage"))
+    items = _normalize_items(merged.get("items"), secret_names=all_secrets, extra_values=extra_vals)
+
+    ts = time.time() if now is None else now
+    has_streaming_items = any(bool(it.get("streaming")) for it in items)
+    if mark_interrupted_if_active and (active or has_streaming_items):
+        active = False
+        interrupted = True
+        status = "interrupted"
+        if job_status is None:
+            job_status = "interrupted"
+        if finished_at is None:
+            finished_at = updated_at or ts
+        for it in items:
+            if it.get("streaming"):
+                it["streaming"] = False
+        if not status_detail:
+            status_detail = "Interrupted before completion"
+        elif not status_detail.lower().startswith("interrupted"):
+            status_detail = f"Interrupted ({status_detail})"[:200]
+
+    elapsed = None
+    if started_at is not None:
+        end_ts = finished_at if (finished_at is not None and not active) else ts
+        elapsed = round(max(0.0, end_ts - started_at), 1)
+
+    has_data = bool(items or active or model or stage or turn or interrupted)
+    return {
+        "has_data": has_data,
+        "active": active,
+        "stream_id": stream_id,
+        "attempt_id": attempt_id,
+        "job_key": job_key,
+        "repo": repo,
+        "kind": kind,
+        "stage": stage,
+        "model": model,
+        "mode": mode,
+        "status": status,
+        "status_detail": status_detail,
+        "turn": turn,
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": elapsed,
+        "job_status": job_status,
+        "usage": usage,
+        "active_tools": [],
+        "restored": bool(restored),
+        "interrupted": interrupted,
+        "seq": int(seq),
+        "items": items,
+    }
+
+
 class LivePiTracker:
     """Maintains bounded live Pi session state and emits SSE delta/item actions."""
 
@@ -159,9 +594,12 @@ class LivePiTracker:
         job_key: str | None = None,
         repo: str | None = None,
         kind: str | None = None,
+        attempt_id: int | None = None,
     ) -> dict[str, Any]:
         return {
             "active": False,
+            "attempt_id": attempt_id,
+            "stream_id": None,
             "job_key": job_key,
             "repo": repo,
             "kind": kind,
@@ -176,12 +614,33 @@ class LivePiTracker:
             "finished_at": None,
             "job_status": None,
             "usage": {},
+            "restored": False,
+            "interrupted": False,
             "items": [],
         }
 
+    @property
+    def attempt_id(self) -> int | None:
+        return self._state.get("attempt_id")
+
+    @property
+    def stream_id(self) -> int | None:
+        return self._state.get("stream_id")
+
+    def is_active(self) -> bool:
+        return bool(self._state.get("active"))
+
+    def is_restored(self) -> bool:
+        return bool(self._state.get("restored"))
+
+    def set_stream_id(self, stream_id: int | None) -> None:
+        self._state["stream_id"] = stream_id
+
     def has_data(self) -> bool:
         s = self._state
-        return bool(s["items"] or s["active"] or s["model"] or s["stage"] or s["turn"])
+        return bool(
+            s["items"] or s["active"] or s["model"] or s["stage"] or s["turn"] or s["interrupted"]
+        )
 
     def valid_item_ids(self) -> set[int]:
         return {it["id"] for it in self._state["items"]}
@@ -198,6 +657,8 @@ class LivePiTracker:
         return {
             "has_data": self.has_data(),
             "active": s["active"],
+            "attempt_id": s["attempt_id"],
+            "stream_id": s["stream_id"],
             "job_key": s["job_key"],
             "repo": s["repo"],
             "kind": s["kind"],
@@ -213,6 +674,8 @@ class LivePiTracker:
             "elapsed_seconds": elapsed,
             "job_status": s["job_status"],
             "usage": dict(s["usage"]),
+            "restored": bool(s["restored"]),
+            "interrupted": bool(s["interrupted"]),
             "active_tools": [
                 {
                     "id": item["id"],
@@ -237,13 +700,16 @@ class LivePiTracker:
         job_key: str | None = None,
         repo: str | None = None,
         kind: str | None = None,
+        attempt_id: int | None = None,
     ) -> bool:
         had_data = self.has_data()
         self._open_blocks.clear()
         self._seen_blocks.clear()
         self._active_tools.clear()
         self._original_commands.clear()
-        self._state = self._empty_state(job_key=job_key, repo=repo, kind=kind)
+        self._state = self._empty_state(
+            job_key=job_key, repo=repo, kind=kind, attempt_id=attempt_id
+        )
         return had_data
 
     def finish_job(self, status: str, now: float, error: str = "") -> bool:
@@ -254,6 +720,71 @@ class LivePiTracker:
         if error and self.has_data():
             self._state["status"] = "error"
             self._state["status_detail"] = _strip(error)[:200]
+        return self.has_data()
+
+    def mark_interrupted(self, now: float, detail: str = "") -> bool:
+        self.finalize_streaming_items()
+        self._state["active"] = False
+        self._state["interrupted"] = True
+        self._state["status"] = "interrupted"
+        if self._state["job_status"] is None:
+            self._state["job_status"] = "interrupted"
+        self._state["finished_at"] = self._state["finished_at"] or self._state["updated_at"] or now
+        clean_detail = _strip(detail).strip()
+        if clean_detail:
+            self._state["status_detail"] = clean_detail[:200]
+        else:
+            prev = _strip(self._state.get("status_detail")).strip()
+            if prev and not prev.lower().startswith("interrupted"):
+                self._state["status_detail"] = f"Interrupted ({prev})"[:200]
+            elif not prev:
+                self._state["status_detail"] = "Interrupted before completion"
+        return self.has_data()
+
+    def hydrate(
+        self,
+        persisted: Any,
+        *,
+        mark_interrupted_if_active: bool = True,
+        secret_names: Iterable[str] = (),
+        extra_redact: Iterable[str] = (),
+    ) -> bool:
+        """Load persisted SQLite stream state into this tracker."""
+        self._open_blocks.clear()
+        self._seen_blocks.clear()
+        self._active_tools.clear()
+        self._original_commands.clear()
+        snap = deserialize_persisted_stream(
+            persisted,
+            mark_interrupted_if_active=mark_interrupted_if_active,
+            secret_names=secret_names,
+            extra_redact=extra_redact,
+            restored=True,
+        )
+        self._state = {
+            "active": snap["active"],
+            "attempt_id": snap["attempt_id"],
+            "stream_id": snap["stream_id"],
+            "job_key": snap["job_key"],
+            "repo": snap["repo"],
+            "kind": snap["kind"],
+            "stage": snap["stage"],
+            "model": snap["model"],
+            "mode": snap["mode"],
+            "status": snap["status"],
+            "status_detail": snap["status_detail"],
+            "turn": snap["turn"],
+            "started_at": snap["started_at"],
+            "updated_at": snap["updated_at"],
+            "finished_at": snap["finished_at"],
+            "job_status": snap["job_status"],
+            "usage": dict(snap["usage"]),
+            "restored": True,
+            "interrupted": snap["interrupted"],
+            "items": [dict(it) for it in snap["items"]],
+        }
+        max_item_id = max((int(it["id"]) for it in snap["items"] if it.get("id")), default=0)
+        self._next_item_id = max(self._next_item_id, max_item_id)
         return self.has_data()
 
     def finalize_streaming_items(self) -> list[dict[str, Any]]:
@@ -355,10 +886,18 @@ class LivePiTracker:
         stage = _strip(event.get("stage")).strip()
         if stage:
             self._state["stage"] = stage
+        repo = _strip(event.get("repo")).strip()
+        if repo and not self._state["repo"]:
+            self._state["repo"] = repo
+        raw_attempt = event.get("attempt_id")
+        if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt > 0:
+            self._state["attempt_id"] = raw_attempt
         self._state["updated_at"] = now
         handler = self._handlers.get(etype)
         if handler is None:
             return [], None
+        self._state["restored"] = False
+        self._state["interrupted"] = False
         return handler(event, now)
 
     def _on_prompt_start(

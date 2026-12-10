@@ -1824,6 +1824,88 @@ def test_service_and_worker_forward_stage_tagged_pi_events(tmp_path, monkeypatch
         state.close()
 
 
+def test_service_serve_recovers_interrupted_pi_stream_and_hydrates_live_api(tmp_path, monkeypatch):
+    from sadoc.live_pi import build_persisted_record
+    from sadoc.pipeline import Worker
+
+    db_path = tmp_path / "serve.db"
+    st = State(db_path)
+    att_id = st.start_attempt("acme/serve", "tier_a")
+    st.upsert_pi_stream(
+        build_persisted_record(
+            {
+                "attempt_id": att_id,
+                "repo": "acme/serve",
+                "kind": "update",
+                "stage": "bump",
+                "model": "qwen3-coder",
+                "status": "thinking",
+                "status_detail": "Reasoning…",
+                "turn": 1,
+                "active": True,
+                "started_at": 100.0,
+                "updated_at": 110.0,
+                "items": [
+                    {
+                        "id": 1,
+                        "kind": "thinking",
+                        "ts": 102.0,
+                        "turn": 1,
+                        "stage": "bump",
+                        "text": "Active thought before crash",
+                        "streaming": True,
+                    }
+                ],
+            }
+        )
+    )
+    st.close()
+
+    cfg = Config(
+        state_db=db_path,
+        workdir=tmp_path / "work",
+        service=Service(ui=True, ui_host="127.0.0.1", ui_port=0),
+    )
+    cfg.workdir.mkdir(parents=True, exist_ok=True)
+    handlers = {}
+    ready = threading.Event()
+    ui_urls: list[str] = []
+
+    def fake_log(msg, *args, **kwargs):
+        if isinstance(msg, str) and msg.startswith("UI listening on "):
+            ui_urls.append(msg.removeprefix("UI listening on ").strip())
+            ready.set()
+
+    monkeypatch.setattr(service.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(service.Service, "tick", lambda self: False)
+
+    def run_serve():
+        serve_state = State(cfg.state_db)
+        try:
+            serve_worker = Worker(cfg, Mock(), serve_state, log=fake_log)
+            service.serve(serve_worker)
+        finally:
+            serve_state.close()
+
+    t = threading.Thread(target=run_serve, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(timeout=5)
+        status, live = _get_json(f"{ui_urls[0]}/api/live")
+        assert status == 200
+        assert live["has_data"] is True
+        assert live["restored"] is True
+        assert live["active"] is False
+        assert live["interrupted"] is True
+        assert live["status"] == "interrupted"
+        assert live["attempt_id"] == att_id
+        assert live["items"][0]["streaming"] is False
+    finally:
+        if service.signal.SIGTERM in handlers:
+            handlers[service.signal.SIGTERM](service.signal.SIGTERM, None)
+        t.join(timeout=5)
+
+
 def test_ui_frontend_live_wire_pi_streaming():
     import shutil
     import subprocess
@@ -2360,6 +2442,574 @@ def test_ui_frontend_live_wire_pi_streaming():
           });
           assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), true);
           assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), true);
+        }
+
+        run().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+    )
+
+    result = subprocess.run(
+        [node, "-e", harness, str(web_dir)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_persisted_pi_api_restart_attempt_timeline_and_legacy_db_compat(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-ui-key-999")
+    db_path = tmp_path / "state.db"
+    st = State(db_path)
+    attempt_done = st.start_attempt("acme/web", "tier_a")
+    st.end_attempt(attempt_done, "pr_opened", "https://github.com/acme/web/pull/17")
+    attempt_crashed = st.start_attempt("acme/api", "tier_b")
+
+    # Persist one completed attempt stream via ActivityHub, and one active crashed stream directly.
+    hub1 = ActivityHub(
+        db_path=db_path,
+        secret_names=["OPENAI_API_KEY"],
+        redacted_values=["http://secret-host:8080/v1"],
+    )
+    try:
+        hub1.job_started(
+            {
+                "key": "update:acme/web:1",
+                "kind": "update",
+                "repo": "acme/web",
+                "priority": 30,
+                "estimate": 60.0,
+                "reason": "routine",
+                "attempts": 0,
+                "payload": "{}",
+            }
+        )
+        hub1.record_pi_event(
+            {
+                "type": "sadoc_prompt_start",
+                "attempt_id": attempt_done,
+                "stage": "bump",
+                "model": "qwen3-coder",
+                "mode": "edit",
+            }
+        )
+        hub1.record_pi_event(
+            {
+                "type": "message_update",
+                "attempt_id": attempt_done,
+                "stage": "bump",
+                "assistantMessageEvent": {
+                    "type": "thinking_delta",
+                    "delta": "Inspecting deps with sk-secret-ui-key-999",
+                },
+            }
+        )
+        hub1.record_pi_event(
+            {
+                "type": "tool_execution_start",
+                "attempt_id": attempt_done,
+                "stage": "verify",
+                "toolCallId": "tc-ui-1",
+                "toolName": "bash",
+                "args": {"command": "npm test", "api_key": "never-in-summary"},
+            }
+        )
+        hub1.record_pi_event(
+            {
+                "type": "tool_execution_end",
+                "attempt_id": attempt_done,
+                "stage": "verify",
+                "toolCallId": "tc-ui-1",
+                "toolName": "bash",
+                "isError": False,
+                "output": "PASS at http://secret-host:8080/v1",
+                "duration_s": 0.5,
+            }
+        )
+        hub1.record_pi_event(
+            {
+                "type": "sadoc_prompt_end",
+                "attempt_id": attempt_done,
+                "stage": "bump",
+                "settled": True,
+                "stop_reason": "stop",
+                "usage": {"input": 100, "output": 40, "totalTokens": 140},
+            }
+        )
+        hub1.job_finished(
+            {"key": "update:acme/web:1", "kind": "update", "repo": "acme/web"},
+            status="ok",
+            duration=2.0,
+        )
+    finally:
+        hub1.close()
+
+    # Simulate an active crashed stream left in SQLite after the completed one.
+    from sadoc.live_pi import build_persisted_record
+
+    crashed_id = st.upsert_pi_stream(
+        build_persisted_record(
+            {
+                "attempt_id": attempt_crashed,
+                "repo": "acme/api",
+                "kind": "update",
+                "stage": "migrate",
+                "model": "qwen-big",
+                "status": "thinking",
+                "status_detail": "Reasoning…",
+                "turn": 3,
+                "active": True,
+                "started_at": time.time() - 5,
+                "updated_at": time.time(),
+                "items": [
+                    {
+                        "id": 1,
+                        "kind": "thinking",
+                        "ts": time.time(),
+                        "turn": 3,
+                        "stage": "migrate",
+                        "text": "Partial reasoning before crash",
+                        "streaming": True,
+                    }
+                ],
+            }
+        )
+    )
+    # Simulate server startup recovery.
+    assert st.recover_interrupted_pi_streams() == 1
+    st.close()
+
+    cfg = Config(
+        service=Service(ui=True, ui_host="127.0.0.1", ui_port=0),
+    )
+    cfg.base_model.base_url = "http://secret-host:8080/v1"
+    hub2 = ActivityHub(
+        db_path=db_path,
+        secret_names=["OPENAI_API_KEY"],
+        redacted_values=["http://secret-host:8080/v1"],
+    )
+    server = UIServer(cfg, db_path, hub2, auth_token="top-secret")
+    url = server.start()
+    parsed = urlparse(url)
+
+    def _auth_get(path: str):
+        req = urllib.request.Request(f"{url}{path}", headers={"Authorization": "Bearer top-secret"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.load(resp)
+
+    try:
+        # /api/live hydrates interrupted stream cleanly and exposes instance_id.
+        status, live = _auth_get("/api/live")
+        assert status == 200
+        assert live["has_data"] is True
+        assert live["restored"] is True
+        assert live["active"] is False
+        assert live["interrupted"] is True
+        assert live["status"] == "interrupted"
+        assert live["attempt_id"] == attempt_crashed
+        assert live["instance_id"]
+        assert live["items"][0]["streaming"] is False
+
+        # /api/stream initial snapshot sends the hydrated stream.
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        conn.request("GET", "/api/stream", headers={"Authorization": "Bearer top-secret"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        sse_pi = None
+        event_name = ""
+        for _ in range(30):
+            line = resp.readline().decode("utf-8").strip()
+            if line.startswith("event: "):
+                event_name = line[7:]
+            elif line.startswith("data: ") and event_name == "pi":
+                sse_pi = json.loads(line[6:])
+                break
+        conn.close()
+        assert sse_pi is not None
+        assert sse_pi["action"] == "snapshot"
+        assert sse_pi["state"]["attempt_id"] == attempt_crashed
+        assert sse_pi["state"]["interrupted"] is True
+
+        # /api/attempts includes summary Pi metadata without payload.
+        _, att_list = _auth_get("/api/attempts")
+        by_id = {row["id"]: row for row in att_list["items"]}
+        assert by_id[attempt_done]["has_pi_stream"] is True
+        assert by_id[attempt_done]["pi_model"] == "qwen3-coder"
+        assert by_id[attempt_done]["pi_interrupted"] is False
+        assert "payload" not in by_id[attempt_done]
+        assert by_id[attempt_crashed]["has_pi_stream"] is True
+        assert by_id[attempt_crashed]["pi_interrupted"] is True
+
+        # /api/attempts/<id>/pi returns timeline and strips secrets/base_url.
+        _, done_stream = _auth_get(f"/api/attempts/{attempt_done}/pi")
+        assert done_stream["has_data"] is True
+        assert done_stream["attempt_id"] == attempt_done
+        assert done_stream["usage"] == {"input": 100, "output": 40, "totalTokens": 140}
+        dumped = json.dumps(done_stream)
+        assert "sk-secret-ui-key-999" not in dumped
+        assert "http://secret-host:8080/v1" not in dumped
+        assert "never-in-summary" not in dumped
+        assert "base_url" not in dumped
+        assert "api_key" not in dumped
+
+        # /api/live/history and /api/live?stream_id=...
+        _, hist = _auth_get("/api/live/history?repo=acme")
+        assert len(hist["items"]) == 2
+        assert "payload" not in hist["items"][0]
+        _, by_sid = _auth_get(f"/api/live?stream_id={crashed_id}")
+        assert by_sid["stream_id"] == crashed_id
+
+        # Auth and 400/404 handling.
+        with pytest.raises(urllib.error.HTTPError) as e401:
+            urllib.request.urlopen(f"{url}/api/attempts/{attempt_done}/pi", timeout=5)
+        assert e401.value.code == 401
+        for bad_path, code in (
+            ("/api/attempts/not-an-id/pi", 400),
+            ("/api/attempts/999999/pi", 404),
+            ("/api/live?stream_id=abc", 400),
+            ("/api/live?stream_id=999999", 404),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                _auth_get(bad_path)
+            assert err.value.code == code
+    finally:
+        server.stop()
+
+    # Legacy DB without pi_streams table stays compatible across all endpoints.
+    legacy_db = tmp_path / "legacy.db"
+    legacy_st = State(legacy_db)
+    legacy_att = legacy_st.start_attempt("acme/legacy", "tier_a")
+    legacy_st.conn.execute("DROP TABLE pi_streams")
+    legacy_st.conn.commit()
+    legacy_st.close()
+
+    legacy_server = UIServer(cfg, legacy_db, ActivityHub())
+    legacy_url = legacy_server.start()
+    try:
+        _, legacy_att_list = _get_json(f"{legacy_url}/api/attempts")
+        assert legacy_att_list["items"][0]["id"] == legacy_att
+        assert legacy_att_list["items"][0]["has_pi_stream"] is False
+        _, legacy_live = _get_json(f"{legacy_url}/api/live")
+        assert legacy_live["has_data"] is False
+        _, legacy_hist = _get_json(f"{legacy_url}/api/live/history")
+        assert legacy_hist == {"items": []}
+        with pytest.raises(urllib.error.HTTPError) as e404:
+            urllib.request.urlopen(f"{legacy_url}/api/attempts/{legacy_att}/pi", timeout=5)
+        assert e404.value.code == 404
+    finally:
+        legacy_server.stop()
+
+
+def test_ui_frontend_persisted_pi_hydration_restart_and_attempt_timeline():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+
+    web_dir = Path(__file__).resolve().parent.parent / "sadoc" / "web"
+    harness = textwrap.dedent(
+        """
+        const assert = require("node:assert/strict");
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const vm = require("node:vm");
+
+        const webDir = process.argv[1];
+        const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+        const js = fs.readFileSync(path.join(webDir, "app.js"), "utf8");
+        const configJs = fs.readFileSync(path.join(webDir, "config.js"), "utf8");
+
+        function makeClassList(initial = "") {
+          const set = new Set(initial.split(/\\s+/).filter(Boolean));
+          return {
+            add: (...c) => c.forEach((x) => set.add(x)),
+            remove: (...c) => c.forEach((x) => set.delete(x)),
+            toggle: (c, force) => {
+              const on = force === undefined ? !set.has(c) : Boolean(force);
+              if (on) set.add(c);
+              else set.delete(c);
+              return on;
+            },
+            contains: (c) => set.has(c),
+          };
+        }
+
+        function makeEl(tag, attrs = {}) {
+          const listeners = {};
+          const attrMap = { ...attrs };
+          const dataset = {};
+          for (const [k, v] of Object.entries(attrs)) {
+            if (k.startsWith("data-")) {
+              const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+              dataset[camel] = v;
+            }
+          }
+          return {
+            tagName: tag.toUpperCase(),
+            id: attrs.id || "",
+            className: attrs.class || "",
+            classList: makeClassList(attrs.class || ""),
+            dataset,
+            style: {},
+            textContent: "",
+            innerHTML: "",
+            value: "",
+            children: [],
+            disabled: false,
+            scrollTop: 0,
+            scrollHeight: 0,
+            focus() {},
+            append(...c) { this.children.push(...c); },
+            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+            dispatch(ev, obj = {}) { return Promise.all((listeners[ev] || []).map((fn) => fn(obj))); },
+            setAttribute(k, v) { attrMap[k] = String(v); },
+            getAttribute(k) { return k in attrMap ? attrMap[k] : null; },
+            removeAttribute(k) { delete attrMap[k]; },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            closest() { return null; },
+          };
+        }
+
+        const elementsById = new Map();
+        const indexTabs = [];
+        const views = [];
+        const wireModeBtns = [];
+        const activityTabs = [];
+        for (const match of html.matchAll(/<([a-z0-9]+)([^>]*)>/gi)) {
+          const tag = match[1];
+          const attrs = {};
+          for (const am of match[2].matchAll(/([a-z0-9-]+)="([^"]*)"/gi)) attrs[am[1]] = am[2];
+          const el = makeEl(tag, attrs);
+          if (attrs.id) elementsById.set(attrs.id, el);
+          if (el.classList.contains("index-tab")) indexTabs.push(el);
+          if (el.classList.contains("view")) views.push(el);
+          if (attrs["data-wiremode"]) wireModeBtns.push(el);
+          if (attrs["data-atab"]) activityTabs.push(el);
+        }
+
+        const document = {
+          hidden: false,
+          activeElement: null,
+          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          body: makeEl("body"),
+          createElement: (tag) => makeEl(tag),
+          getElementById: (id) => elementsById.get(id) || null,
+          querySelector: () => null,
+          querySelectorAll: (sel) => {
+            if (sel === ".index-tab") return indexTabs;
+            if (sel === ".view") return views;
+            if (sel === "#wire-mode-switch [data-wiremode]") return wireModeBtns;
+            if (sel === "#activity-tabs .filter-tab") return activityTabs;
+            return [];
+          },
+          addEventListener() {},
+        };
+
+        let activeEs = null;
+        class FakeEventSource {
+          constructor(url) {
+            this.url = url;
+            this.listeners = {};
+            activeEs = this;
+          }
+          addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+          emit(ev, data) {
+            (this.listeners[ev] || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+          }
+          close() {}
+        }
+
+        const sandbox = {
+          console,
+          URLSearchParams,
+          AbortController,
+          setTimeout,
+          clearTimeout,
+          setInterval: () => 0,
+          clearInterval: () => {},
+          Date,
+          Math,
+          Number,
+          String,
+          Array,
+          Object,
+          Set,
+          Map,
+          JSON,
+          encodeURIComponent,
+          localStorage: (() => {
+            const store = new Map();
+            return {
+              getItem: (k) => (store.has(k) ? store.get(k) : null),
+              setItem: (k, v) => store.set(String(k), String(v)),
+            };
+          })(),
+          EventSource: FakeEventSource,
+          fetch: async (url) => {
+            if (url === "/api/live") {
+              return { ok: true, status: 200, json: async () => sandbox._livePayload };
+            }
+            if (String(url).startsWith("/api/attempts/7/pi")) {
+              sandbox._attemptPiFetches += 1;
+              return { ok: true, status: 200, json: async () => sandbox._attempt7Pi };
+            }
+            if (String(url).startsWith("/api/attempts?")) {
+              return { ok: true, status: 200, json: async () => sandbox._attemptsPayload };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                service: { phase: "idle", started_at: 1000, uptime_seconds: 10, models: { base: { model: "m" } } },
+                active_job: null,
+                budget: { day: "2026-12-10", used: 0, limit: 5, remaining: 5 },
+                counts: { attempts_24h: {} },
+                open_prs: [],
+                next_jobs: [],
+                recent_attempts: [],
+                summary: {},
+                items: [],
+              }),
+            };
+          },
+          document,
+        };
+        sandbox.window = sandbox;
+        sandbox._attemptPiFetches = 0;
+        sandbox._livePayload = {
+          has_data: true,
+          active: false,
+          restored: true,
+          interrupted: true,
+          instance_id: "inst-1",
+          seq: 12,
+          repo: "acme/web",
+          stage: "bump",
+          model: "qwen3-coder",
+          status: "interrupted",
+          status_detail: "Interrupted before completion",
+          turn: 2,
+          started_at: 1000,
+          finished_at: 1020,
+          elapsed_seconds: 20,
+          usage: { input: 200, output: 50, totalTokens: 250 },
+          items: [
+            { id: 1, kind: "thinking", ts: 1005, stage: "bump", text: "Hydrated <script>alert(1)</script>", streaming: false },
+            { id: 2, kind: "tool", ts: 1010, stage: "bump", tool: "bash", summary: "npm test", output: "<img onerror=x>", streaming: false },
+          ],
+        };
+        sandbox._attemptsPayload = {
+          items: [
+            {
+              id: 7,
+              repo: "acme/web",
+              stage: "tier_a",
+              started_at: 900,
+              ended_at: 925,
+              status: "pr_opened",
+              detail: "https://github.com/acme/web/pull/17",
+              has_pi_stream: true,
+              pi_model: "qwen3-coder",
+              pi_items_count: 2,
+              pi_interrupted: false,
+            },
+          ],
+        };
+        sandbox._attempt7Pi = {
+          has_data: true,
+          active: false,
+          attempt_id: 7,
+          repo: "acme/web",
+          stage: "bump",
+          model: "qwen3-coder",
+          status: "done",
+          turn: 1,
+          elapsed_seconds: 25,
+          usage: { input: 100, output: 30, totalTokens: 130 },
+          items: [
+            { id: 11, kind: "thinking", ts: 901, stage: "bump", text: "Attempt thought <script>xss</script>", streaming: false },
+            { id: 12, kind: "tool", ts: 905, stage: "verify", tool: "bash", summary: "pytest -q", output: "<img src=x onerror=y>", is_error: false, duration_s: 1.1, streaming: false },
+          ],
+        };
+
+        async function run() {
+          vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
+          vm.runInNewContext(js, sandbox, { filename: "app.js" });
+          await new Promise((r) => setTimeout(r, 30));
+
+          // Boot hydrated interrupted stream appears on overview rail cleanly & escaped.
+          const ovPi = elementsById.get("overview-pi-status");
+          assert.equal(ovPi.classList.contains("hidden"), false);
+          assert.match(ovPi.innerHTML, /Interrupted/);
+          assert.doesNotMatch(ovPi.innerHTML, /<script>|<img/);
+
+          // Switch to Chronicle -> Live Wire to verify restored stream & metadata.
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-jump]" ? { dataset: { jump: "logs" } } : null },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(elementsById.get("pi-status-dot").dataset.state, "interrupted");
+          assert.match(elementsById.get("pi-status-meta").textContent, /restored/);
+          assert.match(elementsById.get("pi-stream-output").innerHTML, /&lt;script&gt;alert\\(1\\)&lt;\\/script&gt;/);
+
+          // Server restart with new instance_id and lower seq (1 < 12) replaces live state cleanly.
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 1,
+            instance_id: "inst-2",
+            state: {
+              has_data: true,
+              active: true,
+              instance_id: "inst-2",
+              seq: 1,
+              repo: "acme/api",
+              stage: "fix",
+              model: "qwen-next",
+              status: "responding",
+              status_detail: "Writing response…",
+              turn: 1,
+              started_at: 2000,
+              items: [{ id: 1, kind: "text", ts: 2001, stage: "fix", text: "POST_RESTART_OK", streaming: true }],
+            },
+          });
+          assert.match(elementsById.get("pi-stream-output").innerHTML, /POST_RESTART_OK/);
+          assert.match(elementsById.get("pi-status-meta").textContent, /qwen-next/);
+
+          // Switch to Attempts tab, expand attempt 7, and verify /api/attempts/7/pi timeline.
+          await elementsById.get("activity-tabs").dispatch("click", {
+            target: { closest: (s) => s === "[data-atab]" ? { dataset: { atab: "attempts" } } : null },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          const attWrap = elementsById.get("attempts-table-wrap");
+          assert.match(attWrap.innerHTML, /Pi · 2/);
+
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-toggle-attempt]" ? { dataset: { toggleAttempt: "7" } } : null },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(sandbox._attemptPiFetches, 1);
+          assert.match(attWrap.innerHTML, /Persisted Pi Timeline/);
+          assert.match(attWrap.innerHTML, /&lt;script&gt;xss&lt;\\/script&gt;/);
+          assert.match(attWrap.innerHTML, /&lt;img src=x onerror=y&gt;/);
+          assert.doesNotMatch(attWrap.innerHTML, /<script>|<img /);
+
+          // Toggle reasoning card off inside persisted attempt timeline.
+          await document.body.dispatch("click", {
+            target: {
+              closest: (s) => s === "[data-toggle-attempt-pi-item]"
+                ? { dataset: { toggleAttemptPiItem: "att-7:11" } }
+                : null,
+            },
+          });
+          assert.match(attWrap.innerHTML, /data-toggle-attempt-pi-item="att-7:11"[^>]*aria-expanded="false"/);
+          assert.doesNotMatch(attWrap.innerHTML, /&lt;script&gt;xss/);
         }
 
         run().catch((err) => {

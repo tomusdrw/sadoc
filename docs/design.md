@@ -328,6 +328,22 @@ the initial `event: pi` snapshot on `/api/stream`), and the browser UI renders
 all live text/tool content HTML-escaped in `Split`, `Pi`, or `Logs` mode with a
 persisted reasoning toggle.
 
+To preserve Live Wire state across `sadoc serve` restarts and keep completed
+attempts inspectable, `ActivityHub` checkpoints a sanitized, byte-bounded
+(`PI_PERSIST_MAX_BYTES`) stream tail into SQLite (`pi_streams`, pruned to
+`PI_STREAM_MAX_ROWS` rows and linked to `attempts.id` when inside a pipeline
+attempt). Token and tool-output deltas coalesce onto a background checkpoint
+timer rather than writing synchronously on every delta, while `sadoc_prompt_end`,
+`job_finished`, and `ActivityHub.close()` flush synchronously. Both serialization
+and deserialization pass strings through `sanitize.redact_secrets` and field
+allowlists so credentials, `api_key`, `base_url`, and full prompt payloads are
+never persisted or served. On `sadoc serve` startup, `State.recover_interrupted_pi_streams`
+marks any leftover `active=1` stream as `interrupted`, `ActivityHub` hydrates
+`/api/live` with the latest stream (tagging responses with an `instance_id` so
+reconnecting browsers adopt post-restart snapshots even when `seq` resets), and
+operators can inspect saved reasoning and tool timelines per attempt via
+`/api/attempts/<id>/pi` (and `/api/live/history`).
+
 ---
 
 ## 8. Notifications
