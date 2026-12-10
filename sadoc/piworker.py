@@ -95,6 +95,44 @@ class PiPromptTimeout(PiError):
     """A prompt did not settle within its absolute or inactivity deadline."""
 
 
+_TRANSIENT_LLM_MARKERS = (
+    "server is shutting down",
+    "loading model",
+    "econnrefused",
+    "connection refused",
+    "econnreset",
+    "connection reset",
+    "epipe",
+    "broken pipe",
+    "socket hang up",
+    "fetch failed",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 502",
+    "status 503",
+    "status 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "temporarily unavailable",
+    "server overloaded",
+)
+
+
+def is_transient_llm_error(error: str | BaseException) -> bool:
+    """True when an error reflects a restarting or unreachable model endpoint."""
+    if isinstance(error, PiPromptTimeout):
+        return False
+    text = str(error or "").lower()
+    if not text or "pi prompt timed out" in text:
+        return False
+    return any(marker in text for marker in _TRANSIENT_LLM_MARKERS)
+
+
 @dataclass
 class TurnResult:
     text: str = ""

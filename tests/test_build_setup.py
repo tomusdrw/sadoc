@@ -2043,3 +2043,57 @@ def test_toolchain_preflight_uses_ci_policy_after_recipe_export(project):
     )
     assert not ok
     assert "ERR_PNPM_IGNORED_BUILDS" in output
+
+
+def test_blocked_setup_is_reused_until_repo_config_protocol_or_ttl_changes(project, monkeypatch):
+    worker, git, session = project
+    worker.cfg.allow_containers = True
+    session.report = (
+        "STATUS: blocked\nVERIFY: NONE\nPREREQUISITES: missing private fixture\nNOTES: cannot build"
+    )
+    first = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert first["status"] == "blocked"
+    assert len(session.prompts) == 1
+
+    # A fresh worker (or reset_discovery between service jobs) reuses the cached block.
+    next_run = Worker(worker.cfg, worker.gh, worker.state)
+    second = next_run.ensure_build_setup("alice", "repo", "main", git)
+    assert second["status"] == "blocked"
+    assert len(session.prompts) == 1
+
+    # Upgrading the host recipe protocol invalidates the cached block immediately.
+    monkeypatch.setattr("sadoc.buildcache.RECIPE_PROTOCOL", 99)
+    third = next_run.ensure_build_setup("alice", "repo", "main", git)
+    assert third["status"] == "blocked"
+    assert len(session.prompts) == 2
+
+    # Any repository change invalidates the cached block immediately.
+    (git.path / "fixture.dat").write_text("added")
+    commit_build_inputs(git)
+    session.report = REPORT
+    fourth = next_run.ensure_build_setup("alice", "repo", "main", git)
+    assert fourth["status"] == "ok"
+    assert len(session.prompts) == 3
+
+
+def test_blocked_discovery_without_blocker_ids_deduplicates_alerts_across_retries(project):
+    from sadoc import notify
+
+    worker, git, session = project
+    backend = Mock()
+    backend.send.return_value = "msg-1"
+    worker.notifier = notify.Notifier(backend, state=worker.state, to=["a@b.c"])
+    worker._analyze_failure = lambda alert: alert
+    worker.gh.pr_list.return_value = []
+    session.report = "STATUS: fixture_missing\nNOTES: Missing private fixture local/data.gridset"
+
+    first = worker.process_repo("alice", "repo", "A", [])
+    assert first.status == "failed"
+    assert backend.send.call_count == 1
+
+    # Re-running against the unchanged repository reuses the blocked cache and does not re-email.
+    worker.reset_discovery()
+    second = worker.process_repo("alice", "repo", "A", [])
+    assert second.status == "failed"
+    assert backend.send.call_count == 1
+    assert len(session.prompts) == 2  # initial + single fixture_missing retry only

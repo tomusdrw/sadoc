@@ -460,3 +460,33 @@ def test_partial_advisory_recovery_resolves_successful_target(project, monkeypat
     assert result.status == "deferred"
     assert state.observe_incident("prior", "o/r", scope) is not None
     project.git.push.assert_not_called()
+
+
+@pytest.mark.parametrize("during_discovery", [True, False])
+def test_transient_llm_outage_defers_quietly_without_failure_email(
+    project, monkeypatch, during_discovery
+):
+    from sadoc.piworker import PiError, PiPromptTimeout, is_transient_llm_error
+
+    assert is_transient_llm_error("server is shutting down")
+    assert is_transient_llm_error(PiError("HTTP 503 Service Unavailable"))
+    assert not is_transient_llm_error(PiPromptTimeout("pi prompt timed out"))
+
+    project.worker.notify = Mock()
+    if during_discovery:
+        project.worker.ensure_build_setup = Mock(
+            return_value={"status": "agent_failed", "notes": "server is shutting down"}
+        )
+    else:
+
+        def fail_prompt(self, text, **kwargs):
+            raise PiError("server is shutting down")
+
+        monkeypatch.setattr(project.session, "prompt", fail_prompt)
+
+    result = project.worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+    assert result.status == "deferred"
+    assert result.retry_at > 0
+    assert "model server unavailable" in result.detail
+    project.worker.notify.assert_not_called()
+    project.git.push.assert_not_called()
