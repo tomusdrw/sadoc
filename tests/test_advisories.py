@@ -41,3 +41,12 @@ def test_is_vulnerable_picks_the_matching_advisory():
 def test_ecosystem_mapping():
     assert advisories.ECOSYSTEM_MAP["pip"] == "pypi"
     assert advisories.ECOSYSTEM_MAP["crates"] == "crates"
+
+
+def test_security_exemption_checks_all_ranges_of_the_same_advisory():
+    affected = {"ghsa": "A", "range": "< 1.0.2", "patched": "1.0.2"}
+    target_affected = {"ghsa": "A", "range": ">= 2.0.0, < 2.0.3", "patched": "2.0.3"}
+    assert not advisories.fixes_advisory("1.0.0", "2.0.1", [affected, target_affected])
+    assert advisories.fixes_advisory("1.0.0", "2.0.3", [affected, target_affected])
+    assert not advisories.fixes_advisory("1.0.0", "2.0.1", [{**affected, "patched": None}])
+    assert not advisories.fixes_advisory("1.0.0", "2.0.1", [{**affected, "range": "< 2, ???"}])

@@ -380,6 +380,36 @@ notification. The Notifications tab shows the occurrence count and last-seen
 time. A changed prerequisite or a recurrence after recovery triggers another
 email.
 
+To wait three days before an update appears in scans, reports, or new update PRs,
+add these settings to the existing `[scope]` table in `config.toml`:
+
+```toml
+[scope]
+minimum_release_age_days = 3
+exempt_security_fixes = true
+```
+
+Sadoc checks the latest release on each scan. It becomes eligible after 72 hours.
+When the registry has no publication time, Sadoc counts from its first observation
+of that package version and saves the observation across restarts. A newer release
+has its own waiting period. The default age is zero. The security exemption is on
+by default and requires an advisory affecting the installed version or an exact pin,
+with a patched version reached by the proposed update. Set `exempt_security_fixes`
+to `false` to apply the wait to security fixes too.
+
+Either setting can be overridden independently for a repository. For example,
+to wait seven days for routine updates in one repo and inherit the global
+security exemption:
+
+```toml
+[repos."my-owner/my-repo"]
+minimum_release_age_days = 7
+```
+
+For each setting, Sadoc checks the owner-qualified entry first, then the legacy
+repository-name entry, then `[scope]`. An explicit age of `0` disables the wait
+for that repo.
+
 PR tables show the target release date in UTC. An unavailable publication date appears as
 `Unknown`, including for Docker tags without an original publication timestamp.
 

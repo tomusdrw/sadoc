@@ -140,6 +140,8 @@ class Config:
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
     skip_forks: bool = True
+    minimum_release_age_days: int = 0
+    exempt_security_fixes: bool = True
     max_inactive_days: int = 365
     min_outdated_count: int = 1
 
@@ -370,6 +372,15 @@ def parse(text: str) -> Config:
         raise ConfigError(f"invalid configuration value: {exc}") from exc
 
 
+def _validate_release_policy(settings: dict, section: str) -> None:
+    if "minimum_release_age_days" in settings:
+        age = settings["minimum_release_age_days"]
+        if type(age) is not int or age < 0:
+            raise ConfigError(f"{section}.minimum_release_age_days must be a nonnegative integer")
+    if "exempt_security_fixes" in settings and type(settings["exempt_security_fixes"]) is not bool:
+        raise ConfigError(f"{section}.exempt_security_fixes must be a boolean")
+
+
 def _from_raw(raw: dict) -> Config:
     cfg = Config()
     for section in (
@@ -438,6 +449,12 @@ def _from_raw(raw: dict) -> Config:
     cfg.max_inactive_days = int(scope.get("max_inactive_days", cfg.max_inactive_days))
     cfg.min_outdated_count = int(scope.get("min_outdated_count", 1))
 
+    _validate_release_policy(scope, "scope")
+    cfg.minimum_release_age_days = scope.get(
+        "minimum_release_age_days", cfg.minimum_release_age_days
+    )
+    cfg.exempt_security_fixes = scope.get("exempt_security_fixes", cfg.exempt_security_fixes)
+
     merge = raw.get("merge", {})
     cfg.auto_merge_tiers = _strings(
         merge.get("auto_merge_tier", cfg.auto_merge_tiers), "merge.auto_merge_tier"
@@ -484,6 +501,7 @@ def _from_raw(raw: dict) -> Config:
     for name, overrides in cfg.repos.items():
         if not isinstance(overrides, dict):
             raise ConfigError(f"repos.{name} must be a table")
+        _validate_release_policy(overrides, f"repos.{name}")
         priority = overrides.get("priority", 0)
         if type(priority) is not int or not -10 <= priority <= 10:
             raise ConfigError(f"repos.{name}.priority must be an integer from -10 to 10")

@@ -137,6 +137,10 @@ CREATE TABLE IF NOT EXISTS repos (
     PRIMARY KEY (owner, name)
 );
 
+CREATE TABLE IF NOT EXISTS release_observations (
+    ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, first_seen REAL NOT NULL,
+    PRIMARY KEY (ecosystem, name, version)
+);
 CREATE TABLE IF NOT EXISTS deps (
     repo TEXT NOT NULL,
     manifest TEXT NOT NULL,
@@ -398,6 +402,15 @@ class State:
         return list(self.conn.execute("SELECT * FROM repos WHERE in_scope=1 ORDER BY name"))
 
     # -------------------------------------------------------------- deps
+    def first_seen_release(self, ecosystem: str, name: str, version: str, now: float) -> float:
+        key = ecosystem, name, version
+        with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO release_observations VALUES (?,?,?,?)", (*key, now))
+            return c.execute(
+                "SELECT first_seen FROM release_observations WHERE ecosystem=? AND name=? AND version=?",
+                key,
+            ).fetchone()[0]
+
     def record_dep(self, repo: str, dep: dict) -> None:
         now = time.time()
         with self.tx() as c:
