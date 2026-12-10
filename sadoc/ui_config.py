@@ -19,7 +19,16 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 from . import config
-from .piworker import SECRET_PATTERNS, PiError, PiModel, PiSession
+from .piworker import (
+    SECRET_PATTERNS,
+    PiError,
+    PiInactivityTimeout,
+    PiIncompleteResponse,
+    PiModel,
+    PiPromptTimeout,
+    PiSession,
+    is_transient_llm_error,
+)
 from .run_catalog import RunCatalog
 from .sanitize import contains_credentials as _contains_credentials
 
@@ -347,6 +356,8 @@ class ConfigEditor:
             ) from None
 
 
+_DRAFT_TIMEOUT_MINUTES = 10
+_DRAFT_IDLE_SECONDS = 60
 _RUN_DRAFT_INSTRUCTIONS = """Draft a recurring repository task for an operator.
 Return a concise, editable prompt in the language of the description. Organize
 it into Task and Expected outcome sections with headings in that language.
@@ -438,7 +449,10 @@ class RunEditor:
                 HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the description."
             )
         if not self.draft_lock.acquire(blocking=False):
-            raise EditorError(HTTPStatus.CONFLICT, "A draft is already being generated.")
+            raise EditorError(
+                HTTPStatus.CONFLICT,
+                "A draft is already being generated. Try again after it finishes.",
+            )
         try:
             with TemporaryDirectory(prefix="sadoc-draft-") as directory:
                 root = Path(directory)
@@ -452,7 +466,7 @@ class RunEditor:
                     allow_containers=False,
                     scrub_env=True,
                     extra_secrets=self.cfg.notify_secret_names(),
-                    timeout_s=180,
+                    timeout_s=_DRAFT_TIMEOUT_MINUTES * 60,
                     extra_args=[
                         "--no-tools",
                         "--no-mcp",
@@ -463,14 +477,47 @@ class RunEditor:
                         _RUN_DRAFT_INSTRUCTIONS,
                     ],
                 ) as session:
-                    result = session.prompt(description, report_only=True, idle_timeout=60)
-        except (PiError, OSError):
+                    result = session.prompt(
+                        description, report_only=True, idle_timeout=_DRAFT_IDLE_SECONDS
+                    )
+        except PiInactivityTimeout:
             raise EditorError(
-                HTTPStatus.BAD_GATEWAY, "Could not generate the prompt with pi."
+                HTTPStatus.GATEWAY_TIMEOUT,
+                f"The model reported no progress for {_DRAFT_IDLE_SECONDS} seconds. Try again in a moment.",
             ) from None
+        except PiPromptTimeout:
+            raise EditorError(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                f"Draft generation reached the {_DRAFT_TIMEOUT_MINUTES}-minute time limit. "
+                "Try again with a more focused description.",
+            ) from None
+        except PiIncompleteResponse:
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The model did not return a complete prompt. Try again."
+            ) from None
+        except PiError as exc:
+            if is_transient_llm_error(exc):
+                raise EditorError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "The model service is temporarily unavailable. Try again in a moment.",
+                ) from None
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY,
+                "Pi failed to generate a draft. Check the model configuration.",
+            ) from None
+        except OSError as exc:
+            message = (
+                "Sadoc could not find the pi executable. Check the worker installation."
+                if isinstance(exc, FileNotFoundError) and exc.filename == "pi"
+                else "Sadoc could not run the draft session. Check the worker installation and permissions."
+            )
+            raise EditorError(HTTPStatus.BAD_GATEWAY, message) from None
         finally:
             self.draft_lock.release()
         prompt = result.text.strip()
-        if not prompt or len(prompt) > 16000 or result.stop_reason != "stop":
-            raise EditorError(HTTPStatus.BAD_GATEWAY, "The model returned an incomplete prompt.")
+        if len(prompt) > 16000:
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY,
+                "The generated prompt exceeded 16000 characters. Try again with a narrower task.",
+            )
         return {"prompt": prompt}

@@ -95,6 +95,14 @@ class PiPromptTimeout(PiError):
     """A prompt did not settle within its absolute or inactivity deadline."""
 
 
+class PiInactivityTimeout(PiPromptTimeout):
+    """The model stopped reporting progress before the wall-clock deadline."""
+
+
+class PiIncompleteResponse(PiError):
+    """The turn settled without a complete text response."""
+
+
 _TRANSIENT_LLM_MARKERS = (
     "server is shutting down",
     "loading model",
@@ -700,19 +708,19 @@ class PiSession:
                 if active
                 else f"; last event: {self._last_event or 'none'}"
             )
-            limit = (
-                "inactivity limit"
-                if idle_timeout is not None and last_progress + idle_timeout < deadline
-                else "wall-clock limit"
-            )
-            raise PiPromptTimeout(
+            idle_expired = idle_timeout is not None and last_progress + idle_timeout < deadline
+            limit = "inactivity limit" if idle_expired else "wall-clock limit"
+            timeout_error = PiInactivityTimeout if idle_expired else PiPromptTimeout
+            raise timeout_error(
                 f"pi prompt timed out after {result.duration_s:.1f}s ({limit}); "
                 f"{idle_s:.1f}s since last progress{detail}"
             )
         if not result.text.strip():
-            raise PiError("pi returned an empty response")
+            raise PiIncompleteResponse("pi returned an empty response")
         if result.stop_reason != "stop":
-            raise PiError(f"pi prompt did not complete (stop reason: {result.stop_reason})")
+            raise PiIncompleteResponse(
+                f"pi prompt did not complete (stop reason: {result.stop_reason})"
+            )
         return result
 
     def bash(self, command: str, timeout: int = 600) -> dict:

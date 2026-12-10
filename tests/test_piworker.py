@@ -12,7 +12,14 @@ import pytest
 
 from sadoc.config import load
 from sadoc.pipeline import Worker
-from sadoc.piworker import PiError, PiModel, PiPromptTimeout, PiSession
+from sadoc.piworker import (
+    PiError,
+    PiInactivityTimeout,
+    PiIncompleteResponse,
+    PiModel,
+    PiPromptTimeout,
+    PiSession,
+)
 
 
 def session_with_events(tmp_path, *events):
@@ -146,7 +153,7 @@ def test_timeout_does_not_accept_partial_recipe(tmp_path):
 
 def test_empty_settled_turn_is_an_error(tmp_path):
     session = session_with_events(tmp_path, {"type": "agent_settled"})
-    with pytest.raises(PiError, match="empty"):
+    with pytest.raises(PiIncompleteResponse, match="empty"):
         session.prompt("discover")
 
 
@@ -312,7 +319,7 @@ def test_empty_final_answer_cannot_reuse_an_intermediate_recipe(tmp_path):
         },
         {"type": "agent_settled"},
     )
-    with pytest.raises(PiError, match="empty"):
+    with pytest.raises(PiIncompleteResponse, match="empty"):
         session.prompt("discover")
 
 
@@ -593,7 +600,7 @@ def test_active_migration_can_outlive_idle_budget(tmp_path, monkeypatch, event):
 )
 def test_unproductive_events_do_not_extend_idle_budget(tmp_path, monkeypatch, event):
     session = timed_session(tmp_path, monkeypatch, [(i, event) for i in range(1, 100)])
-    with pytest.raises(PiPromptTimeout, match="inactivity limit"):
+    with pytest.raises(PiInactivityTimeout, match="inactivity limit"):
         session.prompt("migrate", timeout=100, idle_timeout=10)
     assert session.diagnostics()
     assert json.loads(session.diagnostics())["prompt"]["duration_s"] == 10
