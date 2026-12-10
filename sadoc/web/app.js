@@ -1728,7 +1728,7 @@
         return;
       }
       outEl.textContent = item.output || "";
-      outEl.scrollTop = outEl.scrollHeight;
+      if (state.autoscroll) outEl.scrollTop = outEl.scrollHeight;
     } else {
       const bodyEl = itemEl.querySelector(".pi-item-body");
       if (!bodyEl) {
@@ -1814,13 +1814,20 @@
     }
 
     if (action === "item_delta" && deltaTarget) {
+      const wasTruncated = Boolean(deltaTarget.truncated);
       if (evData.delta) {
         const combined = (deltaTarget.text || "") + evData.delta;
-        deltaTarget.text = combined.length > 24000 ? combined.slice(-24000) : combined;
+        if (combined.length > 24000) {
+          deltaTarget.text = combined.slice(-24000);
+          deltaTarget.truncated = true;
+        } else {
+          deltaTarget.text = combined;
+        }
       }
       if (evData.truncated) deltaTarget.truncated = true;
       if (evData.output !== undefined) deltaTarget.output = evData.output;
-      patchPiDeltaDom(deltaTarget);
+      if (!wasTruncated && deltaTarget.truncated) renderLivePi();
+      else patchPiDeltaDom(deltaTarget);
       syncActiveStepFromPi();
     }
   }
