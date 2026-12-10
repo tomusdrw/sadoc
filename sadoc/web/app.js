@@ -48,6 +48,7 @@
     wireMode: loadWireMode(),
     toggledPiItems: new Set(),
     piResyncing: false,
+    piResyncPending: false,
     filters: {
       queueStatus: "all",
       queueKind: "all",
@@ -258,6 +259,7 @@
     attempts: 0,
     notifications: 0,
     drawer: 0,
+    live: 0,
   };
 
   function showAuthGate(message = "") {
@@ -378,10 +380,14 @@
   }
 
   async function refreshLive({ force = false } = {}) {
+    const token = ++reqSeq.live;
     try {
       const data = normalizePiState(await apiJson("/api/live"));
-      if (force || !state.pi || data.seq >= (state.pi.seq || 0)) {
+      if (token !== reqSeq.live) return;
+      if (!state.pi || data.seq >= (state.pi.seq || 0)) {
         state.pi = data;
+        renderLivePi();
+      } else if (force) {
         renderLivePi();
       }
     } catch (err) {
@@ -392,10 +398,18 @@
   }
 
   function resyncLivePi() {
-    if (state.piResyncing) return;
+    if (state.piResyncing) {
+      state.piResyncPending = true;
+      return;
+    }
     state.piResyncing = true;
+    state.piResyncPending = false;
     refreshLive({ force: true }).finally(() => {
       state.piResyncing = false;
+      if (state.piResyncPending) {
+        state.piResyncPending = false;
+        resyncLivePi();
+      }
     });
   }
 
@@ -1744,9 +1758,12 @@
     if (!evData || typeof evData !== "object") return;
     const action = evData.action || "";
     const incomingSeq = Number(evData.seq || 0);
-    if (incomingSeq && state.pi && incomingSeq <= (state.pi.seq || 0)) return;
+    const isFullReplace = action === "snapshot" || action === "reset";
+    if (!isFullReplace && incomingSeq && state.pi && incomingSeq <= (state.pi.seq || 0)) return;
 
     if (action === "reset") {
+      reqSeq.live += 1;
+      state.piResyncPending = false;
       state.toggledPiItems.clear();
       state.pi = normalizePiState(evData.state);
       if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
@@ -1755,6 +1772,8 @@
       return;
     }
     if (action === "snapshot") {
+      reqSeq.live += 1;
+      state.piResyncPending = false;
       state.pi = normalizePiState(evData.state);
       if (incomingSeq) state.pi.seq = Math.max(state.pi.seq, incomingSeq);
       renderLivePi();
@@ -1808,6 +1827,7 @@
       const idx = state.pi.items.findIndex((it) => it.id === evData.item.id);
       if (idx >= 0) state.pi.items[idx] = evData.item;
       else state.pi.items.push(evData.item);
+      if (state.pi.items.length > 80) state.pi.items.splice(0, state.pi.items.length - 80);
       renderLivePi();
       syncActiveStepFromPi();
       return;
@@ -1860,12 +1880,23 @@
       try {
         const snap = JSON.parse(ev.data);
         if (state.overview) {
+          const prevStarted = state.overview.service?.started_at;
+          const nextStarted = snap.started_at;
+          const restarted = Boolean(prevStarted && nextStarted && nextStarted !== prevStarted);
           state.overview.service = { ...state.overview.service, ...snap };
           state.overview.active_job = snap.active_job;
+          if (restarted) {
+            reqSeq.live += 1;
+            state.piResyncPending = false;
+            state.lastLogSeq = 0;
+            state.toggledPiItems.clear();
+            state.pi = normalizePiState(null);
+          }
           renderChrome(state.overview);
           renderDispatch(state.overview);
-          renderOverviewPi();
-          if (state.view === "logs" && state.filters.activityTab === "console") {
+          if (restarted) renderLivePi();
+          else renderOverviewPi();
+          if (state.view === "logs" && state.filters.activityTab === "console" && !restarted) {
             renderLiveTaskBar();
           }
         }

@@ -1975,7 +1975,10 @@ def test_ui_frontend_live_wire_pi_streaming():
           fetch: async (url) => {
             if (url === "/api/live") {
               sandbox._liveFetchCount += 1;
-              return { ok: true, status: 200, json: async () => sandbox._livePayload };
+              const payload = sandbox._liveFetchHandler
+                ? await sandbox._liveFetchHandler(sandbox._liveFetchCount)
+                : sandbox._livePayload;
+              return { ok: true, status: 200, json: async () => payload };
             }
             return {
               ok: true,
@@ -2003,6 +2006,7 @@ def test_ui_frontend_live_wire_pi_streaming():
         sandbox.window = sandbox;
         sandbox._activeJob = null;
         sandbox._livePayload = { has_data: false, seq: 0, items: [] };
+        sandbox._liveFetchHandler = null;
         sandbox._liveFetchCount = 0;
 
         async function run() {
@@ -2201,6 +2205,161 @@ def test_ui_frontend_live_wire_pi_streaming():
           assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), true);
           assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), true);
           assert.equal(elementsById.get("wire-panes").dataset.mode, "logs-only");
+
+          // Restore split mode so #pi-stream-output renders during resync/restart checks.
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-wiremode]" ? { dataset: { wiremode: "split" } } : null },
+          });
+
+          // Thread 2: Stale in-flight /api/live resync must not overwrite newer SSE state.
+          sandbox._activeJob = { key: "update:o/r:2", kind: "update", repo: "o/r", started_at: 1000, step: "Bumping" };
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 8,
+            state: {
+              has_data: true,
+              active: true,
+              repo: "o/r",
+              stage: "bump",
+              model: "qwen3-coder",
+              status: "text",
+              status_detail: "Writing",
+              turn: 1,
+              started_at: 1000,
+              seq: 8,
+              items: [{ id: 10, kind: "text", ts: 1010, stage: "bump", text: "BASE_8", streaming: false }],
+            },
+          });
+          let releaseStaleFetch;
+          sandbox._liveFetchHandler = () => new Promise((resolve) => { releaseStaleFetch = resolve; });
+          activeEs.emit("pi", { action: "item_delta", seq: 10, item_id: 10, delta: " GAP_10" });
+          assert.ok(releaseStaleFetch);
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 12,
+            state: {
+              has_data: true,
+              active: true,
+              repo: "o/r",
+              stage: "bump",
+              model: "qwen3-coder",
+              status: "text",
+              status_detail: "Writing",
+              turn: 1,
+              started_at: 1000,
+              seq: 12,
+              items: [{ id: 10, kind: "text", ts: 1012, stage: "bump", text: "LIVE_12", streaming: false }],
+            },
+          });
+          releaseStaleFetch({
+            has_data: true,
+            active: true,
+            seq: 9,
+            items: [{ id: 10, kind: "text", ts: 1011, stage: "bump", text: "STALE_9", streaming: false }],
+          });
+          await new Promise((r) => setTimeout(r, 25));
+          assert.match(piOut.innerHTML, /LIVE_12/);
+          assert.doesNotMatch(piOut.innerHTML, /STALE_9/);
+
+          // Thread 4: Sequence gap while resync is in flight triggers exactly one trailing resync.
+          sandbox._liveFetchCount = 0;
+          let releaseFirstGapFetch;
+          sandbox._liveFetchHandler = (callNum) => {
+            if (callNum === 1) {
+              return new Promise((resolve) => { releaseFirstGapFetch = resolve; });
+            }
+            return {
+              has_data: true,
+              active: true,
+              repo: "o/r",
+              stage: "bump",
+              model: "qwen3-coder",
+              status: "text",
+              status_detail: "Synced",
+              turn: 1,
+              started_at: 1000,
+              seq: 15,
+              items: [{ id: 10, kind: "text", ts: 1015, stage: "bump", text: "RESYNC_15", streaming: true }],
+            };
+          };
+          activeEs.emit("pi", { action: "item_delta", seq: 14, item_id: 10, delta: " GAP_14" });
+          assert.equal(sandbox._liveFetchCount, 1);
+          activeEs.emit("pi", { action: "item_delta", seq: 15, item_id: 10, delta: " DROPPED_GAP" });
+          releaseFirstGapFetch({
+            has_data: true,
+            active: true,
+            seq: 13,
+            items: [{ id: 10, kind: "text", ts: 1013, stage: "bump", text: "RESYNC_13", streaming: true }],
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(sandbox._liveFetchCount, 2);
+          assert.match(piOut.innerHTML, /RESYNC_15/);
+          assert.doesNotMatch(piOut.innerHTML, /DROPPED_GAP/);
+          sandbox._liveFetchHandler = null;
+
+          // Thread 1: item_end pushing an unrecognised id still respects the 80-item cap.
+          const eightyItems = Array.from({ length: 80 }, (_, idx) => ({
+            id: 101 + idx,
+            kind: "status",
+            ts: 1100 + idx,
+            text: `msg-${idx}`,
+          }));
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 16,
+            state: { has_data: true, active: true, seq: 16, started_at: 1000, items: eightyItems },
+          });
+          activeEs.emit("pi", {
+            action: "item_end",
+            seq: 17,
+            item: { id: 999, kind: "tool", ts: 1200, tool: "bash", summary: "late-capped", output: "ok", streaming: false },
+          });
+          assert.equal(elementsById.get("pi-pane-sub").textContent, "80 items");
+          assert.match(piOut.innerHTML, /late-capped/);
+
+          // Thread 3: Lower-seq snapshot after sadoc serve restart is adopted cleanly.
+          activeEs.emit("pi", {
+            action: "snapshot",
+            seq: 2,
+            state: {
+              has_data: true,
+              active: true,
+              repo: "o/r",
+              stage: "bump",
+              model: "qwen3-coder",
+              status: "text",
+              status_detail: "Restarted",
+              turn: 1,
+              started_at: 1500,
+              seq: 2,
+              items: [{ id: 1, kind: "text", ts: 1501, stage: "bump", text: "RESTART_SEQ_2", streaming: true }],
+            },
+          });
+          assert.match(piOut.innerHTML, /RESTART_SEQ_2/);
+          activeEs.emit("pi", { action: "item_delta", seq: 3, item_id: 1, delta: " DELTA_3" });
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-toggle-pi-item]" ? { dataset: { togglePiItem: "1" } } : null },
+          });
+          await document.body.dispatch("click", {
+            target: { closest: (s) => s === "[data-toggle-pi-item]" ? { dataset: { togglePiItem: "1" } } : null },
+          });
+          assert.match(piOut.innerHTML, /RESTART_SEQ_2 DELTA_3/);
+
+          // Restarting sadoc serve into idle clears stale Pi state even without a pi SSE frame.
+          sandbox._activeJob = null;
+          activeEs.emit("state", {
+            service: { phase: "idle", started_at: 2000, uptime_seconds: 1, models: { base: { model: "m" } } },
+            started_at: 2000,
+            active_job: null,
+            budget: { day: "2026-12-10", used: 0, limit: 5, remaining: 5 },
+            counts: { attempts_24h: {} },
+            open_prs: [],
+            next_jobs: [],
+            recent_attempts: [],
+            summary: {},
+          });
+          assert.equal(elementsById.get("overview-pi-status").classList.contains("hidden"), true);
+          assert.equal(elementsById.get("live-task-bar").classList.contains("hidden"), true);
         }
 
         run().catch((err) => {

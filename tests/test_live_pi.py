@@ -286,6 +286,53 @@ def test_live_pi_tracker_lifecycle_compaction_retries_overlapping_tools_and_dedu
     assert any("timeout" in e for e in errors)
 
 
+def test_live_pi_tracker_evicts_active_tool_and_handles_late_update_and_end() -> None:
+    tracker = LivePiTracker()
+    tracker.apply_event(
+        {"type": "sadoc_prompt_start", "stage": "fix", "repo": "o/r", "model": "qwen"},
+        now=10.0,
+    )
+    tracker.apply_event(
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "evict-me",
+            "toolName": "bash",
+            "args": {"command": "long run"},
+        },
+        now=11.0,
+    )
+    assert "evict-me" in tracker._active_tools
+
+    for i in range(PI_MAX_ITEMS):
+        tracker.apply_event({"type": "extension_error", "error": f"note-{i}"}, now=20.0 + i)
+
+    assert "evict-me" not in tracker._active_tools
+
+    update_actions, _ = tracker.apply_event(
+        {"type": "tool_execution_update", "toolCallId": "evict-me", "output": "partial"},
+        now=200.0,
+    )
+    assert update_actions == []
+
+    end_actions, _ = tracker.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "evict-me",
+            "toolName": "bash",
+            "isError": False,
+            "result": "finished late",
+        },
+        now=201.0,
+    )
+    assert end_actions[0][0] == "item_start"
+    snap = tracker.snapshot(seq=5, now=202.0)
+    assert len(snap["items"]) == PI_MAX_ITEMS
+    finished_tool = end_actions[0][1]["item"]
+    assert finished_tool["streaming"] is False
+    assert finished_tool["output"] == "finished late"
+    assert finished_tool["id"] in tracker.valid_item_ids()
+
+
 def test_activity_hub_delta_coalescing_and_close_cancels_timer() -> None:
     hub = ActivityHub(max_logs=20, max_subscribers=5)
     sub = hub.subscribe()

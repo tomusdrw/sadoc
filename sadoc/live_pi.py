@@ -285,6 +285,9 @@ class LivePiTracker:
             for key, item_id in list(self._open_blocks.items()):
                 if item_id not in valid_ids:
                     self._open_blocks.pop(key, None)
+            for call_id, tool_item in list(self._active_tools.items()):
+                if tool_item.get("id") not in valid_ids:
+                    self._active_tools.pop(call_id, None)
         return item
 
     def _find_item(self, item_id: int | None) -> dict[str, Any] | None:
