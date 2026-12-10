@@ -1211,7 +1211,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 if (badConfigBody) {
                   return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
                 }
-                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true }) };
+                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: {run: {workers: "Parallel workers."}} }) };
               }
               if (url === "/api/config/chat" && hangChat) {
                 assert.ok(options.signal, "the chat request must be abortable");
@@ -1321,6 +1321,9 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(elementsById.get("view-title").textContent, "Configuration");
           const draft = elementsById.get("config-text");
           assert.equal(draft.value, savedTOML);
+          const reference = elementsById.get("config-reference-sections").children[0];
+          assert.equal(reference.children[0].textContent, "[run]");
+          assert.equal(reference.children[1].children[1].textContent, "Parallel workers.");
           const highlight = elementsById.get("config-highlight");
           assert.match(highlight.innerHTML, /toml-table/);
           assert.match(highlight.innerHTML, /toml-key/);

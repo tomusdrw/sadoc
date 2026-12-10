@@ -236,3 +236,28 @@ def test_remote_editor_requires_verified_auth(tmp_path):
         assert path.read_text() == ""
     finally:
         server.stop()
+
+
+def test_reference_guides_chat_and_accepts_documented_overrides(editor, model):
+    url, path = editor
+    _, requests, replies = model
+    _, snapshot = call(url)
+    reference = snapshot["reference"]
+    draft = '[scope]\nminimum_release_age_days = 3\n[repos."o/r"]\nexempt_security_fixes = false\n'
+    assert (
+        call(url, "/api/config/save", {"text": draft, "revision": snapshot["revision"]})[0] == 200
+    )
+    replies.append({"reply": "The repo inherits the three-day wait.", "text": None})
+    status, answer = call(
+        url,
+        "/api/config/chat",
+        {
+            "text": draft,
+            "messages": [{"role": "user", "content": "When are updates eligible for o/r?"}],
+        },
+    )
+    assert status == 200 and answer["text"] is None
+    instructions = requests[0]["messages"][0]["content"]
+    assert reference["scope"]["minimum_release_age_days"] in instructions
+    assert reference['repos."owner/name"']["exempt_security_fixes"] in instructions
+    assert path.read_text() == draft

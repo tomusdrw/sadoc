@@ -19,6 +19,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 from . import config
+from .config_reference import REFERENCE
 from .piworker import (
     SECRET_PATTERNS,
     PiError,
@@ -38,45 +39,21 @@ MAX_MESSAGE_CHARS = 4000
 # JSON escaping can take up to six bytes per byte of draft or conversation text.
 MAX_REQUEST_BYTES = 6 * (MAX_CONFIG_BYTES + MAX_CHAT_MESSAGES * MAX_MESSAGE_CHARS * 4) + 4096
 _MAX_COMPLETION_BYTES = 512 * 1024
-_MODEL_KEYS = "provider model base_url context max_tokens reasoning reasoning_effort"
-_SETTINGS = {
-    "top level": (
-        "owner owners state_db workdir agent_dir report_dir dry_run disable_dependabot "
-        "allow_containers container_runtime"
-    ),
-    "github": "mode app_id",
-    "schedule": "window max_prs_per_night max_attempts max_repos_per_night",
-    "service": "window timezone reminder_time min_interval_hours max_interval_hours ui ui_host ui_port",
-    "timeouts": "prompt_wall_clock prompt_inactivity note_generation",
-    "run": "workers require_slots",
-    "scope": "include exclude skip_forks max_inactive_days min_outdated_count",
-    "merge": "auto_merge_tier require_checks require_no_review_requests require_no_unresolved_threads",
-    "sandbox": "allow_network scrub_env allow_containers container_runtime",
-    "behaviour": "tier_b_major tier_c_security",
-    "model": _MODEL_KEYS,
-    "models.<task>": _MODEL_KEYS,
-    "notify": (
-        "enabled backend from to review_reminder_hours merge_reminder_hours resend_api_key_env "
-        "smtp_host smtp_port smtp_user smtp_password_env smtp_starttls"
-    ),
-    "persona": "name tagline subject_prefix attention_tag pr_flourish pr_flourishes comment_signoff",
-    'repos."owner/name"': "verify priority hold_major release_inputs",
-}
 _INSTRUCTIONS = """You help the operator edit Sadoc's TOML configuration.
 Reply in the user's language. Return a JSON object with "reply" (brief explanation)
 and "text" (the complete proposed TOML, or null if discussing or asking a question).
 The latest draft is authoritative. Preserve its comments and unrelated settings.
 For validation repairs, make the smallest change that addresses the reported error.
 For a change request, propose the edited TOML and explain what changed.
-Use recognized settings. Keep credentials in the environment. Ask for details
-when the operator has not specified the repository or command for an override.
-service.window is "24/7" or "HH:MM-HH:MM" daily in an IANA timezone.
-run.workers is 1 to 3. merge.auto_merge_tier = [] disables automatic merging.
-github.mode is "gh" or "app"; App mode needs a single owner and an app_id.
-scope.include, scope.exclude and repos.*.hold_major are arrays of strings.
+Use recognized settings. Keep credentials in the environment. When proposing an
+override, ask for any missing repository or command needed to make the edit.
+For questions, explain the effective setting using the reference and the current draft.
+Return null for text when no edit was requested. Examples and defaults in the reference
+are documentation, separate from the operator's draft. Use [models.config] to select
+the configuration agent's model, or [models.<task>] for other tasks such as bump or fixci.
 The operator reviews proposals in the editor and saves them separately.
-Recognized settings by section:
-""" + "\n".join(f"{section}: {keys}" for section, keys in _SETTINGS.items())
+Configuration reference:
+""" + json.dumps(REFERENCE, ensure_ascii=False)
 
 
 class EditorError(Exception):
@@ -120,22 +97,18 @@ def _unknown_settings(text: str) -> set[str]:
         raw = tomllib.loads(text)
     except (ValueError, RecursionError):
         return set()
-    unknown = (
-        raw.keys() - set(_SETTINGS["top level"].split()) - _SETTINGS.keys() - {"models", "repos"}
-    )
+    unknown = raw.keys() - set(REFERENCE["top level"]) - REFERENCE.keys() - {"models", "repos"}
     for section, values in raw.items():
         if not isinstance(values, dict):
             continue
         if section in ("models", "repos"):
             pattern = "models.<task>" if section == "models" else 'repos."owner/name"'
-            keys = set(_SETTINGS[pattern].split())
+            keys = set(REFERENCE[pattern])
             for name, table in values.items():
                 if isinstance(table, dict):
                     unknown.update(f"{section}.{name}.{key}" for key in table.keys() - keys)
-        elif section in _SETTINGS and section != "top level":
-            unknown.update(
-                f"{section}.{key}" for key in values.keys() - set(_SETTINGS[section].split())
-            )
+        elif section in REFERENCE and section != "top level":
+            unknown.update(f"{section}.{key}" for key in values.keys() - set(REFERENCE[section]))
     return unknown
 
 
@@ -226,7 +199,12 @@ class ConfigEditor:
             text = (raw or b"").decode("utf-8")
         except UnicodeDecodeError:
             raise EditorError(HTTPStatus.CONFLICT, "The configuration must be UTF-8.") from None
-        return {"text": text, "revision": _revision(path, raw), "writable": self._writable(path)}
+        return {
+            "text": text,
+            "revision": _revision(path, raw),
+            "writable": self._writable(path),
+            "reference": REFERENCE,
+        }
 
     def save(self, body: dict) -> dict:
         text = body.get("text")
