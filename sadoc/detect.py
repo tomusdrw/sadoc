@@ -92,6 +92,7 @@ class Update:
     )
     installed: str | None = None
     toolchain_plan: dict | None = None
+    release_tag: str | None = None  # Full registry tag before adapting an action pin's precision.
 
     def as_dict(self) -> dict:
         return {
@@ -319,6 +320,7 @@ def detect_repo(
         pinned = _clean_version(dep.current) if dep.current else None
         baseline = installed_version or pinned
         has_lockfile = _has_lockfile(eco, lockfiles_present)
+        release_tag = latest if eco == "action" else None
         if eco == "action":
             # An action pinned as "v4" should become "v7", not "v7.0.1".
             latest = _match_pin_precision(baseline or pinned, latest)
@@ -350,6 +352,7 @@ def detect_repo(
                     constraint=constraint,
                     action="lockfile",
                     installed=installed_version,
+                    release_tag=release_tag,
                 )
             )
             continue
@@ -376,6 +379,7 @@ def detect_repo(
                 constraint=constraint,
                 action="manifest",
                 installed=installed_version,
+                release_tag=release_tag,
             )
         )
     return updates

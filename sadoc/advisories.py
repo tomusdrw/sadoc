@@ -17,6 +17,7 @@ from .gh import GhError
 # GitHub ecosystem names -> ours
 ECOSYSTEM_MAP = {
     "npm": "npm",
+    "rust": "crates",
     "crates": "crates",
     "pip": "pypi",
     "pypi": "pypi",
@@ -111,8 +112,13 @@ class AdvisoryCache:
             return []
         out: list[dict] = []
         for row in rows:
+            if row.get("withdrawn_at"):
+                continue
             for vuln in row.get("vulnerabilities") or []:
                 pkg = (vuln.get("package") or {}).get("name")
+                vuln_eco = (vuln.get("package") or {}).get("ecosystem")
+                if vuln_eco and ECOSYSTEM_MAP.get(vuln_eco) != ecosystem:
+                    continue
                 if not pkg or pkg.lower() != package.lower():
                     continue
                 out.append(
@@ -135,6 +141,31 @@ def is_vulnerable(current: str, advisories: list[dict]) -> dict | None:
         if version_in_range(current, adv.get("range", "")):
             return adv
     return None
+
+
+def fixes_advisory(current: str, target: str, rows: list[dict]) -> bool:
+    """Require a matching vulnerable range and a confirmed patched target."""
+    proposed = semver.parse(target)
+    if proposed is None:
+        return False
+    candidates = set()
+    blocked = set()
+    for row in rows:
+        advisory = row.get("ghsa")
+        if not advisory:
+            continue
+        affected = row.get("range") or ""
+        parts = [_RANGE_PART.fullmatch(part) for part in affected.split(",")]
+        if not all(part and semver.parse(part[2]) for part in parts) or version_in_range(
+            target, affected
+        ):
+            blocked.add(advisory)
+            continue
+        patched = row.get("patched")
+        fixed = semver.parse(patched) if isinstance(patched, str) else None
+        if fixed and semver.compare(proposed, fixed) >= 0 and version_in_range(current, affected):
+            candidates.add(advisory)
+    return bool(candidates - blocked)
 
 
 _MALWARE_ECOSYSTEMS = {

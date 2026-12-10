@@ -140,6 +140,8 @@ class Config:
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
     skip_forks: bool = True
+    minimum_release_age_days: int = 0
+    exempt_security_fixes: bool = True
     max_inactive_days: int = 365
     min_outdated_count: int = 1
 
@@ -437,6 +439,15 @@ def _from_raw(raw: dict) -> Config:
     cfg.skip_forks = bool(scope.get("skip_forks", True))
     cfg.max_inactive_days = int(scope.get("max_inactive_days", cfg.max_inactive_days))
     cfg.min_outdated_count = int(scope.get("min_outdated_count", 1))
+
+    age = scope.get("minimum_release_age_days", cfg.minimum_release_age_days)
+    if type(age) is not int or age < 0:
+        raise ConfigError("scope.minimum_release_age_days must be a nonnegative integer")
+    exempt = scope.get("exempt_security_fixes", cfg.exempt_security_fixes)
+    if type(exempt) is not bool:
+        raise ConfigError("scope.exempt_security_fixes must be a boolean")
+    cfg.minimum_release_age_days = age
+    cfg.exempt_security_fixes = exempt
 
     merge = raw.get("merge", {})
     cfg.auto_merge_tiers = _strings(

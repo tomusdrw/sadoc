@@ -281,6 +281,23 @@ class JobProgress:
 
 
 # ------------------------------------------------------------------ helpers
+def _exact_current_version(update: Update) -> str | None:
+    source = update.ecosystem
+    current = update.installed
+    if not current:
+        # A range floor alone cannot establish that the repository is affected.
+        pin = update.constraint or ""
+        if update.action == "toolchain" or source == "go":
+            current = update.current
+        elif source == "crates":
+            current = pin.removeprefix("=") if pin.startswith("=") else None
+        elif source == "pypi":
+            current = pin.removeprefix("==") if pin.startswith("==") else None
+        elif source in {"npm", "action"} and re.fullmatch(r"=?v?\d+\.\d+\.\d+[-+.\w]*", pin):
+            current = pin.removeprefix("=")
+    return current
+
+
 def tier_for(update: Update, security: bool) -> str:
     if security:
         return TIER_C
@@ -560,15 +577,38 @@ class Worker:
                     repo=key,
                     level="warning",
                 )
-            else:
+            elif self._release_is_eligible(update):
                 selected.append(update)
         return selected
 
+    def _release_is_eligible(self, update: Update) -> bool:
+        days = self.cfg.minimum_release_age_days
+        if days == 0:
+            return True
+        source, name = registry.registry_target(update.ecosystem, update.name)
+        version = update.release_tag or update.latest
+        now = time.time()
+        first_seen = self.state.first_seen_release(source, name, version, now)
+        published = registry.release_time(source, name, version)
+        since = published.timestamp() if published else first_seen
+        if now - since >= days * 86400:
+            return True
+        if not self.cfg.exempt_security_fixes:
+            return False
+        current = _exact_current_version(update)
+        if not current or semver.parse(current) is None:
+            return False
+        return advisories.fixes_advisory(
+            current, version, self.adv_cache.advisories_for(source, name)
+        )
+
     def security_advisory_for(self, update: Update) -> dict | None:
-        if not update.current or update.action == "toolchain":
+        source, name = registry.registry_target(update.ecosystem, update.name)
+        current = _exact_current_version(update) or update.current
+        if not current or source == "toolchain":
             return None
-        advs = self.adv_cache.advisories_for(update.ecosystem, update.name)
-        return advisories.is_vulnerable(update.current, advs)
+        advs = self.adv_cache.advisories_for(source, name)
+        return advisories.is_vulnerable(current, advs)
 
     def group_by_tier(self, updates: list[Update]) -> dict[str, list[Update]]:
         groups: dict[str, list[Update]] = {TIER_A: [], TIER_B: [], TIER_C: []}
