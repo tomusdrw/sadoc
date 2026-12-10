@@ -74,7 +74,7 @@
     const post = (action, data) => api("/api/runs/" + action, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Sadoc-Action": "config"},
       body: JSON.stringify(data),
-    }, action === "draft" ? 195000 : 15000);
+    }, action === "draft" ? (10 * 60 + 15) * 1000 : 15000);
     const option = (value, label, selected) =>
       `<option value="${esc(value)}"${selected === value ? " selected" : ""}>${esc(label)}</option>`;
 

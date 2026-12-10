@@ -452,7 +452,7 @@ class RunEditor:
                     allow_containers=False,
                     scrub_env=True,
                     extra_secrets=self.cfg.notify_secret_names(),
-                    timeout_s=180,
+                    timeout_s=10 * 60,
                     extra_args=[
                         "--no-tools",
                         "--no-mcp",
