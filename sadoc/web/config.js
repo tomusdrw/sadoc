@@ -101,10 +101,21 @@
       }
     }
 
+    function isRecord(value) {
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    }
+
     function showReference(reference) {
       const container = $("config-reference-sections");
       container.textContent = "";
-      for (const [section, settings] of Object.entries(reference)) {
+      const sections = isRecord(reference) ? Object.entries(reference) : [];
+      const available = sections.length > 0 && sections.every(([, settings]) =>
+        isRecord(settings) && Object.values(settings).every((description) => typeof description === "string")
+      );
+      $("config-reference").classList.toggle("hidden", !available);
+      if (!available) return;
+
+      for (const [section, settings] of sections) {
         const group = document.createElement("details");
         const heading = document.createElement("summary");
         heading.textContent = section === "top level" ? "Top level" : `[${section}]`;

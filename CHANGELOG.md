@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The Configuration page includes a collapsible TOML reference below the editor.
+  The configuration agent uses the same descriptions to answer questions about your draft.
+
 ### Changed
 
 - **Web UI layout.** Replaced the sidebar-and-KPI-card dashboard in `sadoc serve`

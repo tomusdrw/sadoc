@@ -1143,6 +1143,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const fixedTOML = "[run]\\nworkers = 3\\n";
         const configError = "run.workers must be an integer from 1 to 3";
         let badConfigBody = false;
+        let configReference = {run: {workers: "Parallel workers."}};
         let hangChat = false;
         let hangRefresh = false;
 
@@ -1211,7 +1212,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 if (badConfigBody) {
                   return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
                 }
-                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: {run: {workers: "Parallel workers."}} }) };
+                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: configReference }) };
               }
               if (url === "/api/config/chat" && hangChat) {
                 assert.ok(options.signal, "the chat request must be abortable");
@@ -1356,6 +1357,19 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           await elementsById.get("config-reload").dispatch("click");
           assert.equal(draft.value, fixedTOML);
           assert.match(elementsById.get("config-status").textContent, /Unexpected response/);
+
+          badConfigBody = false;
+          for (const invalid of [undefined, null, [], "bad", {run: null}, {run: {workers: 3}}]) {
+            configReference = invalid;
+            await elementsById.get("config-reload").dispatch("click");
+            assert.equal(draft.value, savedTOML);
+            assert.equal(draft.disabled, false);
+            assert.equal(elementsById.get("config-status").textContent, "");
+            assert.equal(elementsById.get("config-reference").classList.contains("hidden"), true);
+          }
+          configReference = {run: {workers: "Parallel workers."}};
+          await elementsById.get("config-reload").dispatch("click");
+          assert.equal(elementsById.get("config-reference").classList.contains("hidden"), false);
 
           const input = elementsById.get("config-message");
           const chat = elementsById.get("config-chat");
