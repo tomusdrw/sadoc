@@ -31,6 +31,7 @@ from pathlib import PurePosixPath
 
 from . import toolchains
 from .gitops import Git
+from .recipe_protocol import PROTOCOL as RECIPE_PROTOCOL
 
 _NAMES = {
     "package.json",
@@ -443,6 +444,7 @@ def fingerprint(
             **({"release_inputs": release_inputs} if release_inputs else {}),
             "allow_network": allow_network,
             "allow_containers": allow_containers,
+            **({"recipe_protocol": RECIPE_PROTOCOL} if allow_containers else {}),
             "container_runtime": container_runtime,
             "content": content,
         },

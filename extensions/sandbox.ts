@@ -398,8 +398,24 @@ export function startContainerHelper(): void {
 	// would close the connection the moment it sees that end, and the answer
 	// would never arrive.
 	const server = createServer({ allowHalfOpen: true }, (conn) => {
+		const chunks: Buffer[] = [];
+		let total = 0;
+		let oversized = false;
 		conn.on("data", (chunk: Buffer) => {
-			handleContainerRequest(conn, chunk);
+			if (oversized) return;
+			total += chunk.length;
+			if (total > 256 * 1024) {
+				oversized = true;
+				chunks.length = 0;
+				conn.end(JSON.stringify({ code: 1, stdout: "", stderr: "sadoc: request too large\n" }));
+				return;
+			}
+			chunks.push(chunk);
+		});
+		conn.on("end", () => {
+			if (!oversized && chunks.length > 0) {
+				handleContainerRequest(conn, Buffer.concat(chunks));
+			}
 		});
 		conn.on("error", () => {
 			/* the agent went away mid-request */

@@ -267,8 +267,12 @@ Check SADOC_ALLOW_CONTAINERS before using SADOC_CONTAINER_RUNTIME. On the
 deployed host helper, use the PostgreSQL and browser operations documented
 above. Containers, test databases and browser work directories are disposable.
 Arbitrary image builds, host mounts, custom seccomp profiles, and general
-container administration are outside that contract. An "unsupported operation or
-unowned resource" error is a refusal of the specific operation.
+container administration are outside that contract. Do not probe Podman with
+`podman --version`, `podman version`, `podman ps`, `podman images`, `podman pull`,
+or `podman run ... echo`: those commands are intentionally rejected by policy
+even when the container runtime is healthy. An "unsupported operation or unowned
+resource" or "disabled by policy" error is a refusal of the specific operation,
+not evidence that the container runtime is down.
 
 When a tracked, mandatory CI job specifically exercises a container-engine
 integration by building project images and applying its own runtime security

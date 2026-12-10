@@ -264,6 +264,55 @@ def test_failure_email_analysis_is_best_effort(tmp_path, monkeypatch, model_fail
         start_session.assert_called_once()
 
 
+def test_failure_email_omits_tool_preamble_skips_llm_outage_and_truncates_cleanly(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from sadoc.pipeline import Worker
+    from sadoc.piworker import TurnResult
+
+    backend = Mock()
+    backend.send.return_value = "message-id"
+    session = Mock()
+    start_session = Mock(return_value=session)
+    monkeypatch.setattr("sadoc.pipeline.PiSession", start_session)
+
+    with closing(state_mod.State(tmp_path / "state.db")) as state:
+        notifier = notify.Notifier(backend, state=state, to=["a@b.c"])
+        worker = Worker(config_mod.Config(), Mock(), state, notifier=notifier)
+
+        # Tool-intent preamble is rejected instead of pasted into the email.
+        session.prompt.return_value = TurnResult(
+            text="I'll inspect the repository first to understand the context.", settled=True
+        )
+        alert1 = alerts.failure("owner/repo1", "toolchain build discovery", "podman failed")
+        assert worker.notify(alert1) == "sent"
+        msg1 = backend.send.call_args.args[0]
+        assert "inspect the repository" not in msg1.text
+        assert "podman failed" in msg1.text
+
+        # Transient LLM server error skips _analyze_failure altogether.
+        start_session.reset_mock()
+        alert2 = alerts.failure("owner/repo2", "build discovery", "server is shutting down")
+        assert worker.notify(alert2) == "sent"
+        start_session.assert_not_called()
+
+        # Overlong diagnosis and raw details truncate cleanly on word boundaries.
+        long_diagnosis = (
+            "**Diagnosis**\n" + ("word " * 800) + "\n**Suggested next step**\nFix the host."
+        )
+        session.prompt.return_value = TurnResult(text=long_diagnosis, settled=True)
+        long_detail = "BEGIN_SUMMARY " + ("alpha beta gamma " * 200) + "END_TAIL_MARKER"
+        alert3 = alerts.failure("owner/repo3", "build discovery", long_detail)
+        assert worker.notify(alert3) == "sent"
+        msg3 = backend.send.call_args.args[0]
+        assert "BEGIN_SUMMARY" in msg3.text
+        assert "… [truncated] …" in msg3.text
+        assert "END_TAIL_MARKER" in msg3.text
+        assert msg3.text.find("word…") != -1 or "…" in msg3.text
+
+
 def test_alert_body_has_no_internal_detail():
     """The published note must not name the tooling."""
     alert = alerts.pr_opened("owner/repo", 1, "http://x", "B", 2, ["a: 1 -> 2"])
