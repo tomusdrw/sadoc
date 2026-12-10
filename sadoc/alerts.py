@@ -464,6 +464,29 @@ def baseline_repair_opened(repo: str, number: int, url: str, persona: Persona) -
     )
 
 
+def _truncate_detail(text: str, limit: int = 2400) -> str:
+    """Keep the opening summary and final error lines without slicing mid-word."""
+    if len(text) <= limit:
+        return text
+    marker = "\n… [truncated] …\n"
+    budget = limit - len(marker)
+    head_budget = int(budget * 0.4)
+    tail_budget = budget - head_budget
+    head = text[:head_budget]
+    for sep in ("\n", " "):
+        idx = head.rfind(sep)
+        if idx >= head_budget // 2:
+            head = head[:idx]
+            break
+    tail = text[-tail_budget:]
+    for sep in ("\n", " "):
+        idx = tail.find(sep)
+        if 0 <= idx <= tail_budget // 2:
+            tail = tail[idx + 1 :]
+            break
+    return head.rstrip() + marker + tail.lstrip()
+
+
 def failure(
     repo: str,
     stage: str,
@@ -479,7 +502,7 @@ def failure(
         ("Stage", stage),
     )
     if detail:
-        blocks.append(Block(kind="code", value=detail[-2000:]))
+        blocks.append(Block(kind="code", value=_truncate_detail(detail)))
     blocks.append(
         Block(
             kind="note",

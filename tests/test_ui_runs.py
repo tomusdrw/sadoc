@@ -7,6 +7,7 @@ import urllib.request
 
 import pytest
 
+from sadoc import piworker
 from sadoc.config import Config, ModelSpec, Service
 from sadoc.state import State
 from sadoc.ui import ActivityHub, UIServer
@@ -131,7 +132,32 @@ sys.stdin.read()
     assert call(ui, "?repo=a/one")[1] == before
     executable.unlink()
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert call(ui, "/draft", {"description": description})[0] == 502
+    status, data = call(ui, "/draft", {"description": description})
+    assert status == 502
+    assert "pi executable" in data["error"]
+
+
+@pytest.mark.parametrize(
+    ("exception", "detail", "status", "reason", "retry"),
+    [
+        (piworker.PiPromptTimeout, "internal", 504, "10-minute", True),
+        (piworker.PiInactivityTimeout, "internal", 504, "60 seconds", True),
+        (piworker.PiError, "503 service unavailable", 503, "model service", True),
+        (piworker.PiIncompleteResponse, "internal", 502, "complete prompt", True),
+        (piworker.PiError, "unknown error", 502, "model configuration", False),
+    ],
+)
+def test_draft_explains_failures(ui, monkeypatch, exception, detail, status, reason, retry):
+    def fail(*args):
+        raise exception(detail + " /private/operator-data")
+
+    monkeypatch.setattr(piworker.PiSession, "start", fail)
+    for _ in range(2):
+        code, data = call(ui, "/draft", {"description": "Check the README."})
+        assert code == status
+        assert reason in data["error"]
+        assert ("try again" in data["error"].lower()) == retry
+        assert "/private" not in data["error"]
 
 
 def test_run_chat_uses_isolated_pi_session_with_history_and_proposals(ui, tmp_path, monkeypatch):

@@ -54,5 +54,8 @@ const timeout = await run('podman wait forever', 0.2);
 assert.equal(timeout.code, 124, timeout.output);
 const sockets = await run('printf "%s" "$SADOC_CONTAINER_SOCKET"');
 assert.ok(sockets.output.endsWith('/test-session.sock'), sockets.output);
+// Large payloads that span multiple Unix socket reads are reassembled before parsing.
+const big = await run(`podman run --rm example.invalid/image echo "${'x'.repeat(20000)}"`);
+assert.equal(big.code, 0, big.output);
 console.log('lifecycle checks pass');
 process.exit(0);

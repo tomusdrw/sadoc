@@ -373,3 +373,85 @@ def test_nested_pg17_and_browser_share_only_the_session_database(runner):
     link.symlink_to(root.parent, target_is_directory=True)
     assert rt.run(command, link, 1)["code"] != 0
     assert len(calls) == count
+
+
+def test_disabled_probes_and_missing_flags_give_actionable_errors(runner):
+    rt, root, calls = runner
+    for probe in (["--version"], ["version"], ["ps", "-a"], ["images"], ["pull", "postgres:16"]):
+        res = rt.run(probe, root, 10)
+        assert res["code"] == 1
+        assert "disabled by policy" in res["stderr"]
+        assert "host container runtime is available" in res["stderr"]
+    missing_dns = rt.run(["network", "create", NETWORK], root, 10)
+    assert missing_dns["code"] == 1
+    assert "--disable-dns" in missing_dns["stderr"]
+    pw = rt.run(["run", "--rm", BASE, "echo", "ok"], root, 10)
+    assert pw["code"] == 1
+    assert "SADOC_PLAYWRIGHT_RUNNER" in pw["stderr"]
+    bad_cwd = rt.run(["network", "create", "--disable-dns", NETWORK], root.parent, 10)
+    assert bad_cwd["code"] == 1
+    assert "working directory must be inside the checkout" in bad_cwd["stderr"]
+    assert calls == []
+
+
+def test_postgres_run_accepts_short_image_and_reordered_flags_without_weakening_policy(runner):
+    rt, root, calls = runner
+    assert rt.run(["network", "create", "--disable-dns", NETWORK], root, 10)["code"] == 0
+    reordered = [
+        "run",
+        "--rm",
+        "-d",
+        "--network",
+        NETWORK,
+        "--name",
+        DATABASE,
+        "-e",
+        "PGDATA=/var/lib/postgresql/sadoc-data",
+        "-e",
+        "POSTGRES_DB=tests",
+        "-e",
+        "POSTGRES_PASSWORD=fixture",
+        "-e",
+        "POSTGRES_USER=tester",
+        "-p",
+        "127.0.0.1::5432",
+        "postgres:16-alpine",
+    ]
+    res = rt.run(reordered, root, 10)
+    assert res["code"] == 0, res["stderr"]
+    assert calls[-1][-1] == "docker.io/library/postgres:16-alpine"
+    # Second DB while first is active reports the existing alias.
+    second = rt.run([*reordered[:-1], "postgres:17-alpine"], root, 10)
+    assert second["code"] == 1
+    assert DATABASE in second["stderr"] and "podman rm -f" in second["stderr"]
+    # Second network while first is active reports the existing alias.
+    second_net = rt.run(["network", "create", "--disable-dns", "other-net"], root, 10)
+    assert second_net["code"] == 1
+    assert NETWORK in second_net["stderr"] and "podman network rm" in second_net["stderr"]
+    # Disallowed extra flags or custom commands are still rejected.
+    assert rt.run(["rm", "-f", DATABASE], root, 10)["code"] == 0
+    for bad in (
+        [*reordered[:-1], "-e", "EXTRA=1", "postgres:16-alpine"],
+        [*reordered[:-1], "--volume", f"{root}:/src:ro", "postgres:16-alpine"],
+        [*reordered, "echo", "probe"],
+    ):
+        assert rt.run(bad, root, 10)["code"] == 1
+
+
+def test_failed_creation_does_not_wedge_session_and_still_cleans_up(runner, monkeypatch):
+    rt, root, calls = runner
+    outcomes = iter(
+        [{"code": 1, "stdout": "", "stderr": "transient"}, {"code": 0, "stdout": "", "stderr": ""}]
+    )
+
+    def podman(args, timeout, *, cleanup=False):
+        calls.append(args)
+        if cleanup:
+            return {"code": 0, "stdout": "", "stderr": ""}
+        return next(outcomes)
+
+    monkeypatch.setattr(rt, "_podman", podman)
+    assert rt.run(["network", "create", "--disable-dns", NETWORK], root, 10)["code"] == 1
+    assert rt.run(["network", "create", "--disable-dns", "retry-net"], root, 10)["code"] == 0
+    rt.close()
+    assert any(c[:2] == ["network", "rm"] for c in calls)

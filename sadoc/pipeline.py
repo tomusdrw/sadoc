@@ -49,13 +49,21 @@ from .config import DEFAULT_PROMPT_INACTIVITY, DEFAULT_PROMPT_WALL_CLOCK
 from .detect import Update
 from .email_template import Block
 from .gitops import Git, GitError
-from .piworker import PiError, PiModel, PiPromptTimeout, PiSession, TurnResult
+from .piworker import (
+    PiError,
+    PiModel,
+    PiPromptTimeout,
+    PiSession,
+    TurnResult,
+    is_transient_llm_error,
+)
 
 TIER_A = "A"  # patch + minor
 TIER_B = "B"  # major
 TIER_C = "C"  # security
 BASELINE_REPAIR = "baseline-repair"
 BASELINE_REPAIR_BRANCH = "repairs/build-baseline/"
+BLOCKED_SETUP_TTL = 7 * 86400
 
 PR_TITLES = {
     TIER_A: "chore(deps): update {n} dependencies",
@@ -64,6 +72,42 @@ PR_TITLES = {
 }
 
 PR_LABELS = {TIER_A: ["dependencies"], TIER_B: ["dependencies"], TIER_C: ["dependencies"]}
+
+
+def _parse_blocker_ids(fields: dict[str, str]) -> str:
+    identifiers = sorted(set(fields.get("BLOCKER_IDS", "").split()))
+    if identifiers and all(
+        re.fullmatch(r"[a-z0-9][a-zA-Z0-9./_@:+-]{1,190}", item) and ":" in item
+        for item in identifiers
+    ):
+        return " ".join(identifiers)
+    return ""
+
+
+def _valid_failure_analysis(text: str) -> bool:
+    cleaned = text.strip()
+    return (
+        re.search(r"(?:^|\n)\s*(?:\*\*|#{1,3}\s*)?diagnosis\b", cleaned, re.I) is not None
+        or re.search(r"(?:^|\n)\s*(?:\*\*|#{1,3}\s*)?suggested next step\b", cleaned, re.I)
+        is not None
+    )
+
+
+def _truncate_prose(text: str, limit: int = 3500) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 1].rstrip()
+    floor = limit // 2
+    for sep in ("\n\n", "\n", ". ", "! ", "? "):
+        idx = head.rfind(sep)
+        if idx >= floor:
+            end = idx + (1 if sep in (". ", "! ", "? ") else 0)
+            return head[:end].rstrip() + "…"
+    idx = head.rfind(" ")
+    if idx >= floor:
+        return head[:idx].rstrip() + "…"
+    return head + "…"
 
 
 def _release_age_marker(published: datetime | None, now: datetime) -> str:
@@ -337,11 +381,16 @@ class Worker:
 
     def _analyze_failure(self, alert: alerts.Alert) -> alerts.Alert:
         stage, detail = alert.failure_context
+        if is_transient_llm_error(detail):
+            return alert
         model = self.cfg.model_for("diagnose")
         spec = PiModel.from_spec(model)
         prompt = (
             "Explain this failed dependency-update operation for the repository maintainer. "
+            "You have no tools and no repository checkout; analyze only the JSON payload below "
+            "and never say you will inspect files or the repository. "
             "Write two short sections with bold labels **Diagnosis** and **Suggested next step**. "
+            "Keep the entire reply concise (under 2500 characters). "
             "Use the reported stage and distinguish fatal errors from warnings and informational "
             "messages. For push and pull request creation failures, focus on publication. "
             "Identify the likely cause and cite the relevant error evidence. Say when the "
@@ -373,13 +422,35 @@ class Worker:
             return alert
         if not result.settled or result.error or not result.text.strip():
             return alert
+        analysis = result.text.strip()
+        if not _valid_failure_analysis(analysis):
+            self._safe_log(
+                "failure analysis omitted: unexpected format", repo=alert.repo, level="warning"
+            )
+            return alert
         enriched = copy(alert)
         enriched.blocks = [
             *alert.blocks[:2],
-            Block(kind="paragraph", value=result.text.strip()[:3000]),
+            Block(kind="paragraph", value=_truncate_prose(analysis, 3500)),
             *alert.blocks[2:],
         ]
         return enriched
+
+    def _defer_llm_outage(
+        self, result: JobResult, attempt_id: int, stage: str, detail: str, defer_ci: bool
+    ) -> JobResult:
+        """Defer a job quietly when the local inference server is restarting or down."""
+        result.status = "deferred"
+        result.detail = f"{stage} deferred (model server unavailable): {detail}"
+        if defer_ci:
+            result.retry_at = time.time() + 10 * 60
+            retry = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(result.retry_at))
+            result.detail += f"; eligible for retry at {retry}"
+        else:
+            result.detail += "; retry on the next scheduled run"
+        self.state.end_attempt(attempt_id, result.status, result.detail)
+        self._safe_log(result.detail, repo=result.repo, level="warning")
+        return result
 
     def _safe_log(
         self, message: str, repo: str | None = None, level: str = "info", data: dict | None = None
@@ -709,30 +780,41 @@ class Worker:
                 return dict(row)
         # Failures remain scoped to the entire revision within this run. A source
         # fix may repair a baseline failure without changing the build recipe.
-        attempt_key = (
-            key,
-            buildcache.fingerprint(
-                git,
-                None,
-                allow_network=self.cfg.allow_network,
-                allow_containers=self.cfg.allow_containers,
-                container_runtime=self.cfg.container_runtime,
-                release_inputs=self.cfg.release_inputs_for(key),
-            ),
-        )
-        if attempt_key in self._setup_attempts:
-            return self._setup_attempts[attempt_key]
-        self._safe_log("working out how to build this project", repo=key)
-        result = self.discover_verify_command(owner, repo, branch, git=git, plans=plans)
-        inputs = buildcache.parse_inputs(result["build_inputs"] or None)
-        result["fingerprint"] = buildcache.fingerprint(
+        full_fingerprint = buildcache.fingerprint(
             git,
-            inputs,
+            None,
             allow_network=self.cfg.allow_network,
             allow_containers=self.cfg.allow_containers,
             container_runtime=self.cfg.container_runtime,
             release_inputs=self.cfg.release_inputs_for(key),
         )
+        if (
+            not plans
+            and row
+            and row["status"] == "blocked"
+            and row["fingerprint"] == full_fingerprint
+            and (time.time() - (row["updated_at"] or 0)) < BLOCKED_SETUP_TTL
+        ):
+            self._safe_log("reusing cached blocked build setup", repo=key)
+            return dict(row)
+        attempt_key = (key, full_fingerprint)
+        if attempt_key in self._setup_attempts:
+            return self._setup_attempts[attempt_key]
+        self._safe_log("working out how to build this project", repo=key)
+        result = self.discover_verify_command(owner, repo, branch, git=git, plans=plans)
+        if result["status"] == "blocked":
+            # Any repository, policy, release-input, or protocol change invalidates a cached block.
+            result["fingerprint"] = full_fingerprint
+        else:
+            inputs = buildcache.parse_inputs(result["build_inputs"] or None)
+            result["fingerprint"] = buildcache.fingerprint(
+                git,
+                inputs,
+                allow_network=self.cfg.allow_network,
+                allow_containers=self.cfg.allow_containers,
+                container_runtime=self.cfg.container_runtime,
+                release_inputs=self.cfg.release_inputs_for(key),
+            )
         # A proposed CI action upgrade is only valid for this discovery run.
         self.state.record_setup(
             key,
@@ -962,6 +1044,9 @@ class Worker:
                             "instructions):\n" + turn.text
                         )
                         continue
+                    blocker_ids = _parse_blocker_ids(fields)
+                    if blocker_ids:
+                        result["blocker_ids"] = blocker_ids
                     result.update(
                         status="blocked",
                         verify_command=None,
@@ -971,12 +1056,9 @@ class Worker:
                     )
                     return result
                 if status in ("blocked", "baseline_failed", "tool_mismatch"):
-                    identifiers = sorted(set(fields.get("BLOCKER_IDS", "").split()))
-                    if identifiers and all(
-                        re.fullmatch(r"[a-z0-9][a-zA-Z0-9./_@:+-]{1,190}", item) and ":" in item
-                        for item in identifiers
-                    ):
-                        result["blocker_ids"] = " ".join(identifiers)
+                    blocker_ids = _parse_blocker_ids(fields)
+                    if blocker_ids:
+                        result["blocker_ids"] = blocker_ids
                     result["status"] = "blocked" if status == "tool_mismatch" else status
                     if status == "baseline_failed":
                         raw = fields.get("CHECKS", "")
@@ -2083,12 +2165,23 @@ class Worker:
                                 return repair
                         except (PiError, GitError) as exc:
                             detail += f"\nBaseline repair: {exc}"
+                    if setup["status"] == "agent_failed" and is_transient_llm_error(detail):
+                        return self._defer_llm_outage(
+                            result, attempt_id, discovery_stage, detail, defer_ci
+                        )
                     result.status = "failed"
                     result.detail = f"{discovery_stage} ({setup['status']}): {detail}"
                     self._safe_log(result.detail, repo=result.repo, level="error")
                     self.state.end_attempt(attempt_id, "failed", result.detail)
                     blocker = (
-                        setup.get("blocker_ids") or setup.get("prerequisites") or result.detail
+                        setup.get("blocker_ids")
+                        or (
+                            f"{setup['status']}:{setup['fingerprint']}"
+                            if setup.get("status") == "blocked" and setup.get("fingerprint")
+                            else ""
+                        )
+                        or setup.get("prerequisites")
+                        or result.detail
                     )
                     incident = json.dumps(
                         [
@@ -2701,10 +2794,14 @@ class Worker:
             )
             return result
         except Exception as exc:  # noqa: BLE001 - surfaced to the caller
+            error = sanitize.strip_terminal_sequences(str(exc)).strip()
+            if isinstance(exc, PiError) and is_transient_llm_error(exc):
+                return self._defer_llm_outage(
+                    result, attempt_id, stage, error or type(exc).__name__, defer_ci
+                )
             import traceback
 
             result.status = "failed"
-            error = sanitize.strip_terminal_sequences(str(exc)).strip()
             if stage == "pipeline":
                 result.detail = f"{type(exc).__name__}: {error}"[:500]
             else:

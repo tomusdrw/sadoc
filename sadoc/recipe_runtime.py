@@ -31,7 +31,28 @@ _BASE = re.compile(
     rb"FROM (mcr\.microsoft\.com/playwright:v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-noble)\n"
 )
 _INSTALL = b"RUN apt-get update -qq && apt-get install -y -qq python3.12-venv >/dev/null && rm -rf /var/lib/apt/lists/*\n"
-_POSTGRES = {"docker.io/library/postgres:16-alpine", "docker.io/library/postgres:17-alpine"}
+_POSTGRES = {
+    "docker.io/library/postgres:16-alpine": "docker.io/library/postgres:16-alpine",
+    "postgres:16-alpine": "docker.io/library/postgres:16-alpine",
+    "docker.io/library/postgres:17-alpine": "docker.io/library/postgres:17-alpine",
+    "postgres:17-alpine": "docker.io/library/postgres:17-alpine",
+}
+_DISABLED_PROBES = frozenset(
+    {
+        "--version",
+        "-v",
+        "version",
+        "ps",
+        "images",
+        "image",
+        "pull",
+        "inspect",
+        "info",
+        "stats",
+        "top",
+        "system",
+    }
+)
 # Both the package path and the suite are positional arguments to bash. The
 # checkout is mounted read-only and writes stay in the disposable container.
 _BROWSER_SUITE = """mkdir -p "$HOME" /tmp/sadoc-work
@@ -47,6 +68,103 @@ _DIRECTORY = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 
 def _result(code, stdout="", stderr=""):
     return {"code": code, "stdout": stdout, "stderr": stderr}
+
+
+def _parse_postgres_run(args: list[str]) -> dict[str, str] | None:
+    """Parse the documented PostgreSQL container run command, allowing flag reordering."""
+    if len(args) < 2 or args[0] != "run":
+        return None
+    image = _POSTGRES.get(args[-1])
+    if not image:
+        return None
+    detached = rm = False
+    name = network = publish = userns = user_flag = ""
+    envs: dict[str, str] = {}
+    i = 1
+    end = len(args) - 1
+    while i < end:
+        token = args[i]
+        i += 1
+        if token in ("-d", "--detach"):
+            if detached:
+                return None
+            detached = True
+        elif token == "--rm":
+            if rm:
+                return None
+            rm = True
+        elif token == "--userns=keep-id":
+            if userns:
+                return None
+            userns = "keep-id"
+        elif token == "--userns":
+            if userns or i >= end or args[i] != "keep-id":
+                return None
+            userns = args[i]
+            i += 1
+        elif token == "--user=0:0":
+            if user_flag:
+                return None
+            user_flag = "0:0"
+        elif token == "--user":
+            if user_flag or i >= end or args[i] != "0:0":
+                return None
+            user_flag = args[i]
+            i += 1
+        elif token in ("--name", "--network", "-p", "--publish", "-e", "--env") or token.startswith(
+            ("--name=", "--network=", "--publish=", "--env=")
+        ):
+            if "=" in token:
+                flag, value = token.split("=", 1)
+            else:
+                if i >= end:
+                    return None
+                flag, value = token, args[i]
+                i += 1
+            if flag == "--name":
+                if name:
+                    return None
+                name = value
+            elif flag == "--network":
+                if network:
+                    return None
+                network = value
+            elif flag in ("-p", "--publish"):
+                if publish or value != "127.0.0.1::5432":
+                    return None
+                publish = value
+            else:
+                if "=" not in value:
+                    return None
+                key, _ = value.split("=", 1)
+                if key in envs:
+                    return None
+                envs[key] = value
+        else:
+            return None
+    if not (detached and rm and name and network and publish):
+        return None
+    if bool(userns) != bool(user_flag):
+        return None
+    if set(envs) != {"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "PGDATA"}:
+        return None
+    if envs["PGDATA"] != "PGDATA=/var/lib/postgresql/sadoc-data":
+        return None
+    if not (
+        _ALIAS.fullmatch(name)
+        and re.fullmatch(r"POSTGRES_USER=[a-zA-Z_][a-zA-Z0-9_]{0,62}", envs["POSTGRES_USER"])
+        and re.fullmatch(r"POSTGRES_DB=[a-zA-Z_][a-zA-Z0-9_]{0,62}", envs["POSTGRES_DB"])
+        and re.fullmatch(r"POSTGRES_PASSWORD=[a-zA-Z0-9._-]{1,128}", envs["POSTGRES_PASSWORD"])
+    ):
+        return None
+    return {
+        "name": name,
+        "network": network,
+        "user": envs["POSTGRES_USER"],
+        "password": envs["POSTGRES_PASSWORD"],
+        "database": envs["POSTGRES_DB"],
+        "image": image,
+    }
 
 
 def _stop(process):
@@ -80,6 +198,7 @@ class RecipeRuntime:
         self._network_alias = self._db_alias = self._image_id = ""
         self._db_port = 0
         self._pg_user = self._pg_db = ""
+        self._network_attempted = self._db_attempted = False
         self._build_attempted = self._browser_attempted = False
         self._lock = threading.Lock()
         self._closing = threading.Event()
@@ -138,16 +257,24 @@ class RecipeRuntime:
 
     def run(self, argv: list[str], cwd: Path, timeout: int) -> dict:
         cwd = Path(cwd)
-        if (
-            not isinstance(argv, list)
-            or not 1 <= len(argv) <= 48
-            or any(not isinstance(a, str) or len(a) > 4096 or "\0" in a for a in argv)
-            or not cwd.is_relative_to(self.workspace)
-            or ".." in cwd.parts
-            or type(timeout) not in (int, float)
-            or not 0 < timeout <= 1800
-        ):
-            return _result(1, stderr="invalid recipe runtime request")
+        if not isinstance(argv, list) or not 1 <= len(argv) <= 48:
+            return _result(
+                1, stderr="invalid recipe runtime request: expected 1..48 command arguments"
+            )
+        if any(not isinstance(a, str) or len(a) > 4096 or "\0" in a for a in argv):
+            return _result(
+                1,
+                stderr="invalid recipe runtime request: argument exceeds 4096 bytes or contains NUL",
+            )
+        if not cwd.is_relative_to(self.workspace) or ".." in cwd.parts:
+            return _result(
+                1,
+                stderr="invalid recipe runtime request: working directory must be inside the checkout",
+            )
+        if type(timeout) not in (int, float) or not 0 < timeout <= 1800:
+            return _result(
+                1, stderr="invalid recipe runtime request: timeout must be between 1 and 1800s"
+            )
         if argv[:3] == ["run", "--label", f"io.sadoc.session={self.session}"]:
             argv = ["run", *argv[3:]]
         reason = policy.violation(" ".join(argv))
@@ -171,19 +298,68 @@ class RecipeRuntime:
     def _dispatch(self, args, cwd, timeout):
         # The host supplies these exact PostgreSQL user mappings itself. The
         # explicit form also works against a local rootless Podman backend.
-        if args[:5] == ["run", "--userns=keep-id", "--user", "0:0", "-d"]:
-            args = ["run", *args[4:]]
+        pg = _parse_postgres_run(args)
+        if pg is not None:
+            if self._db_alias:
+                raise ValueError(
+                    f"a session database ({self._db_alias}) is already running; "
+                    f"remove it with 'podman rm -f {self._db_alias}' first"
+                )
+            if not self._network_alias or pg["network"] != self._network_alias:
+                raise ValueError(
+                    "database requires the session network created with "
+                    "'podman network create --disable-dns <name>'"
+                )
+            self._db_attempted = True
+            result = self._podman(
+                [
+                    "run",
+                    "--label",
+                    f"io.sadoc.session={self.session}",
+                    "--userns=keep-id",
+                    "--user",
+                    "0:0",
+                    "-d",
+                    "--rm",
+                    "--name",
+                    self._database,
+                    "--network",
+                    self._network,
+                    "-p",
+                    "127.0.0.1::5432",
+                    "-e",
+                    pg["user"],
+                    "-e",
+                    pg["password"],
+                    "-e",
+                    pg["database"],
+                    "-e",
+                    "PGDATA=/var/lib/postgresql/sadoc-data",
+                    pg["image"],
+                ],
+                timeout,
+            )
+            if result["code"] == 0:
+                self._db_alias = pg["name"]
+                self._pg_user = pg["user"].split("=", 1)[1]
+                self._pg_db = pg["database"].split("=", 1)[1]
+                result["stdout"] = pg["name"] + "\n"
+            return result
         match args:
-            case ["network", "create", "--disable-dns", name] if (
-                _ALIAS.fullmatch(name) and not self._network_alias
-            ):
-                # Reserve before invoking Podman: an interrupted creation can still
+            case ["network", "create", "--disable-dns", name] if _ALIAS.fullmatch(name):
+                if self._network_alias:
+                    raise ValueError(
+                        f"a session network ({self._network_alias}) is already active; "
+                        f"remove it with 'podman network rm {self._network_alias}' first"
+                    )
+                # Mark before invoking Podman: an interrupted creation can still
                 # leave a resource behind. close() must know which name to remove.
-                self._network_alias = name
+                self._network_attempted = True
                 result = self._podman(
                     ["network", "create", "--disable-dns", self._network], timeout
                 )
                 if result["code"] == 0:
+                    self._network_alias = name
                     result["stdout"] = name + "\n"
                 return result
             case ["network", "rm", name] if name and name == self._network_alias:
@@ -218,69 +394,6 @@ class RecipeRuntime:
                 if result["code"] == 0:
                     self._db_alias = ""
                     self._db_port = 0
-                return result
-            case [
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                name,
-                "--network",
-                network,
-                "-p",
-                "127.0.0.1::5432",
-                "-e",
-                user,
-                "-e",
-                password,
-                "-e",
-                database,
-                "-e",
-                "PGDATA=/var/lib/postgresql/sadoc-data",
-                image,
-            ] if (
-                image in _POSTGRES
-                and network
-                and network == self._network_alias
-                and not self._db_alias
-                and _ALIAS.fullmatch(name)
-                and re.fullmatch(r"POSTGRES_USER=[a-zA-Z_][a-zA-Z0-9_]{0,62}", user)
-                and re.fullmatch(r"POSTGRES_DB=[a-zA-Z_][a-zA-Z0-9_]{0,62}", database)
-                and re.fullmatch(r"POSTGRES_PASSWORD=[a-zA-Z0-9._-]{1,128}", password)
-            ):
-                self._db_alias = name
-                self._pg_user = user.split("=", 1)[1]
-                self._pg_db = database.split("=", 1)[1]
-                result = self._podman(
-                    [
-                        "run",
-                        "--label",
-                        f"io.sadoc.session={self.session}",
-                        "--userns=keep-id",
-                        "--user",
-                        "0:0",
-                        "-d",
-                        "--rm",
-                        "--name",
-                        self._database,
-                        "--network",
-                        self._network,
-                        "-p",
-                        "127.0.0.1::5432",
-                        "-e",
-                        user,
-                        "-e",
-                        password,
-                        "-e",
-                        database,
-                        "-e",
-                        "PGDATA=/var/lib/postgresql/sadoc-data",
-                        image,
-                    ],
-                    timeout,
-                )
-                if result["code"] == 0:
-                    result["stdout"] = name + "\n"
                 return result
             case [
                 "run",
@@ -387,6 +500,22 @@ class RecipeRuntime:
                 )
         if args == _BUILD:
             return self._build(timeout)
+        if args[0] in _DISABLED_PROBES:
+            raise ValueError(
+                f"podman subcommand '{args[0]}' is disabled by policy "
+                "(the host container runtime is available; use only the documented "
+                'PostgreSQL lifecycle or node "$SADOC_PLAYWRIGHT_RUNNER")'
+            )
+        if args[:2] == ["network", "create"] and "--disable-dns" not in args:
+            raise ValueError(
+                "network create requires '--disable-dns <name>' "
+                "(use the documented PostgreSQL recipe)"
+            )
+        if args[0] == "run" and any("playwright" in a.lower() for a in args[1:]):
+            raise ValueError(
+                "direct 'podman run' on Playwright images is not supported; "
+                'invoke node "$SADOC_PLAYWRIGHT_RUNNER" -- <command> from the package directory'
+            )
         raise ValueError(
             "unsupported operation or unowned resource; use the documented PostgreSQL or Playwright recipe"
         )
@@ -476,8 +605,14 @@ class RecipeRuntime:
                         errors.append(str(exc))
                 for needed, args in (
                     (self._browser_attempted, ["rm", "-fv", "--ignore", self._browser]),
-                    (self._db_alias, ["rm", "-fv", "--ignore", self._database]),
-                    (self._network_alias, ["network", "rm", "--ignore", self._network]),
+                    (
+                        self._db_alias or self._db_attempted,
+                        ["rm", "-fv", "--ignore", self._database],
+                    ),
+                    (
+                        self._network_alias or self._network_attempted,
+                        ["network", "rm", "--ignore", self._network],
+                    ),
                     (self._build_attempted, ["image", "rm", "--ignore", "--no-prune", self._tag]),
                 ):
                     if needed:
