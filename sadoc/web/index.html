@@ -342,11 +342,6 @@
       </section>
       <section class="view" id="view-config" aria-label="Configuration">
         <div class="charts-slot" id="charts-config"></div>
-        <details class="config-panel config-reference">
-          <summary>Configuration reference</summary>
-          <p class="config-help">Choose a TOML section to see its settings. Top-level settings go before the first table. Replace &lt;task&gt; with a task name such as config or bump, and owner/name with your repository.</p>
-          <div id="config-reference-sections"></div>
-        </details>
         <div class="config-layout">
           <form id="config-editor" class="config-panel">
             <div class="config-panel-head">
@@ -380,6 +375,11 @@
             </form>
           </section>
         </div>
+        <details class="config-panel config-reference">
+          <summary>Configuration reference</summary>
+          <p class="config-help">Choose a TOML section to see its settings. Top-level settings go before the first table. Replace &lt;task&gt; with a task name such as config or bump, and owner/name with your repository.</p>
+          <div id="config-reference-sections"></div>
+        </details>
       </section>
       <section class="view" id="view-runs" aria-label="Runs">
         <div class="charts-slot" id="charts-runs"></div>

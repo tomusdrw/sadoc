@@ -645,7 +645,7 @@ html[data-theme="dark"] .masthead-mark {
   background: var(--paper-raised);
 }
 
-.config-reference { display: block; margin-bottom: 12px; }
+.config-reference { display: block; margin-top: 12px; }
 .config-reference summary { cursor: pointer; font-weight: 600; }
 .config-reference .config-help { margin: 10px 0; }
 .config-reference details { border-top: 1px solid var(--rule); padding: 6px 0; }
