@@ -18,9 +18,10 @@ import socket
 import sqlite3
 import threading
 import time
+import uuid
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -33,8 +34,25 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import persona as persona_mod
 from . import planner, sanitize
 from .config import Config
-from .live_pi import PI_MAX_TEXT_CHARS, LivePiTracker
-from .state import METRICS_SNAPSHOT_FIELDS, METRICS_SNAPSHOT_INTERVAL, read_metrics_snapshot
+from .live_pi import (
+    PI_MAX_TEXT_CHARS,
+    PI_PERSIST_MAX_BYTES,
+    PI_STREAM_MAX_ROWS,
+    LivePiTracker,
+    build_persisted_record,
+    deserialize_persisted_stream,
+)
+from .state import (
+    METRICS_SNAPSHOT_FIELDS,
+    METRICS_SNAPSHOT_INTERVAL,
+    PI_STREAMS_SCHEMA,
+    list_pi_streams,
+    read_attempt_pi_stream,
+    read_latest_pi_stream,
+    read_metrics_snapshot,
+    read_pi_stream_by_id,
+    upsert_pi_stream,
+)
 from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError, RunEditor
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
@@ -88,6 +106,21 @@ _AUTH_RATE_MAX_CLIENTS = 1024
 _METRICS_PR_LIMIT = 10000
 _PI_DELTA_FLUSH_INTERVAL = 0.08
 _PI_DELTA_FLUSH_CHARS = 512
+_PI_PERSIST_INTERVAL = 2.0
+_PI_PERSIST_URGENT_INTERVAL = 0.2
+_PI_URGENT_PERSIST_EVENTS = frozenset(
+    {
+        "sadoc_prompt_start",
+        "tool_execution_start",
+        "tool_execution_end",
+        "message_end",
+        "extension_error",
+        "compaction_end",
+        "auto_retry_start",
+        "auto_retry_end",
+        "agent_settled",
+    }
+)
 
 
 def _count_open_at_cutoffs(prs: list[tuple[float, float, str]], cutoffs: list[float]) -> list[int]:
@@ -269,8 +302,23 @@ def _job_dict(row: Mapping[str, Any], now: float, tz) -> dict[str, Any]:
 class ActivityHub:
     """Thread-safe in-memory state and SSE fan-out for a running ``sadoc serve``."""
 
-    def __init__(self, *, max_logs: int = 600, max_subscribers: int = 32):
+    def __init__(
+        self,
+        *,
+        max_logs: int = 600,
+        max_subscribers: int = 32,
+        db_path: Path | str | None = None,
+        pi_persist_interval: float = _PI_PERSIST_INTERVAL,
+        pi_persist_urgent_interval: float = _PI_PERSIST_URGENT_INTERVAL,
+        pi_max_rows: int = PI_STREAM_MAX_ROWS,
+        pi_max_bytes: int = PI_PERSIST_MAX_BYTES,
+        secret_names: Iterable[str] = (),
+        redacted_values: Iterable[str] = (),
+        hydrate: bool = True,
+    ):
         self._lock = threading.Lock()
+        self._persist_lock = threading.Lock()
+        self._instance_id = uuid.uuid4().hex[:12]
         self._started_at = time.time()
         self._phase = "starting"
         self._active_job: dict[str, Any] | None = None
@@ -288,6 +336,156 @@ class ActivityHub:
         self._pi_last_delta_flush = 0.0
         self._pi_pending_deltas: dict[int, dict[str, Any]] = {}
         self._pi = LivePiTracker()
+        self._db_path = Path(db_path) if db_path is not None else None
+        self._pi_persist_interval = max(0.01, float(pi_persist_interval))
+        self._pi_persist_urgent_interval = max(
+            0.01, min(self._pi_persist_interval, float(pi_persist_urgent_interval))
+        )
+        self._pi_max_rows = max(1, int(pi_max_rows))
+        self._pi_max_bytes = max(512, int(pi_max_bytes))
+        self._pi_secret_names = tuple(str(x) for x in secret_names if x)
+        self._pi_redacted_values = tuple(str(x) for x in redacted_values if x)
+        self._pi_persist_timer: threading.Timer | None = None
+        self._pi_persist_timer_urgent = False
+        self._pi_persist_last = 0.0
+        self._pi_persist_gen = 0
+        self._pi_persisted_gen = 0
+        self._pi_run_token = 0
+        self._pi_has_run = False
+        self._pi_schema_ready = False
+        self._pi_persist_count = 0
+        if self._db_path is not None and hydrate:
+            self.hydrate_from_db()
+
+    def has_live_pi_run(self) -> bool:
+        with self._lock:
+            return self._pi_has_run
+
+    def hydrate_from_db(self, db_path: Path | str | None = None) -> bool:
+        """Load the most recent persisted Live Wire Pi stream from SQLite."""
+        path = Path(db_path) if db_path is not None else self._db_path
+        if path is None or not path.exists():
+            return False
+        try:
+            conn = sqlite3.connect(str(path), timeout=5)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                row = read_latest_pi_stream(conn)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning(
+                "Could not hydrate Live Wire Pi stream", exc_info=True
+            )
+            return False
+        if row is None:
+            return False
+        with self._lock:
+            if self._pi_has_run:
+                return False
+            loaded = self._pi.hydrate(
+                row,
+                mark_interrupted_if_active=True,
+                secret_names=self._pi_secret_names,
+                extra_redact=self._pi_redacted_values,
+            )
+            if loaded:
+                self._pi_seq = max(self._pi_seq, 1)
+            return loaded
+
+    def _cancel_pi_persist_timer_locked(self) -> None:
+        if self._pi_persist_timer is not None:
+            self._pi_persist_timer.cancel()
+            self._pi_persist_timer = None
+        self._pi_persist_timer_urgent = False
+
+    def _schedule_pi_persist_locked(self, *, urgent: bool = False) -> None:
+        if self._closed or self._db_path is None:
+            return
+        if self._pi_persist_timer is not None:
+            if not urgent or self._pi_persist_timer_urgent:
+                return
+            self._pi_persist_timer.cancel()
+            self._pi_persist_timer = None
+        interval = self._pi_persist_urgent_interval if urgent else self._pi_persist_interval
+        timer: threading.Timer | None = None
+
+        def run_persist() -> None:
+            with self._lock:
+                if self._pi_persist_timer is not timer:
+                    return
+                self._pi_persist_timer = None
+                self._pi_persist_timer_urgent = False
+                if self._closed:
+                    return
+            self._persist_pi_now()
+
+        timer = threading.Timer(interval, run_persist)
+        timer.daemon = True
+        self._pi_persist_timer = timer
+        self._pi_persist_timer_urgent = urgent
+        timer.start()
+
+    def _persist_pi_now(self) -> bool:
+        if self._db_path is None:
+            return False
+        with self._persist_lock:
+            with self._lock:
+                if self._pi_persist_gen <= self._pi_persisted_gen or not self._pi.has_data():
+                    return False
+                target_gen = self._pi_persist_gen
+                run_token = self._pi_run_token
+                stream_id = self._pi.stream_id
+                snap = self._pi.snapshot(self._pi_seq)
+            record = build_persisted_record(
+                snap,
+                secret_names=self._pi_secret_names,
+                extra_redact=self._pi_redacted_values,
+                max_bytes=self._pi_max_bytes,
+            )
+            try:
+                self._db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(self._db_path), timeout=10, isolation_level=None)
+                try:
+                    conn.execute("PRAGMA busy_timeout = 10000")
+                    if not self._pi_schema_ready:
+                        conn.executescript(PI_STREAMS_SCHEMA)
+                        self._pi_schema_ready = True
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row_id = upsert_pi_stream(
+                            conn,
+                            record,
+                            stream_id=stream_id,
+                            max_rows=self._pi_max_rows,
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                self._pi_schema_ready = False
+                logging.getLogger(__name__).warning(
+                    "Could not persist Live Wire Pi stream", exc_info=True
+                )
+                return False
+            with self._lock:
+                self._pi_persisted_gen = max(self._pi_persisted_gen, target_gen)
+                self._pi_persist_last = time.monotonic()
+                self._pi_persist_count += 1
+                if run_token == self._pi_run_token:
+                    self._pi.set_stream_id(row_id)
+            return True
+
+    def flush_pi_persistence(self) -> bool:
+        """Synchronously flush any dirty Live Wire Pi stream checkpoint to SQLite."""
+        with self._lock:
+            self._cancel_pi_persist_timer_locked()
+        return self._persist_pi_now()
 
     def _emit_pi_locked(
         self,
@@ -300,6 +498,7 @@ class ActivityHub:
         payload: dict[str, Any] = {
             "action": action,
             "seq": self._pi_seq,
+            "instance_id": self._instance_id,
             "header": self._pi.header(now),
             **extra,
         }
@@ -308,11 +507,13 @@ class ActivityHub:
     def _emit_pi_snapshot_locked(self, action: str, *, now: float | None = None) -> None:
         self._pi_seq += 1
         snap = self._pi.snapshot(self._pi_seq, now)
+        snap["instance_id"] = self._instance_id
         self._broadcast_locked(
             "pi",
             {
                 "action": action,
                 "seq": self._pi_seq,
+                "instance_id": self._instance_id,
                 "state": snap,
             },
         )
@@ -358,7 +559,9 @@ class ActivityHub:
     def pi_snapshot(self) -> dict[str, Any]:
         with self._lock:
             self._flush_pi_deltas_locked()
-            return self._pi.snapshot(self._pi_seq)
+            snap = self._pi.snapshot(self._pi_seq)
+            snap["instance_id"] = self._instance_id
+            return snap
 
     def record_pi_event(self, event: Mapping[str, Any]) -> None:
         if not isinstance(event, Mapping):
@@ -372,10 +575,51 @@ class ActivityHub:
         is_pure_delta = etype == "tool_execution_update" or (
             etype == "message_update" and sub in ("thinking_delta", "text_delta")
         )
-        now = time.time()
+        raw_attempt = event.get("attempt_id")
+        incoming_attempt_id = (
+            raw_attempt
+            if isinstance(raw_attempt, int)
+            and not isinstance(raw_attempt, bool)
+            and raw_attempt > 0
+            else None
+        )
+
+        flush_previous = False
         with self._lock:
             if self._closed:
                 return
+            if (
+                incoming_attempt_id is not None
+                and self._pi.attempt_id is not None
+                and incoming_attempt_id != self._pi.attempt_id
+                and self._db_path is not None
+                and self._pi_persist_gen > self._pi_persisted_gen
+                and self._pi.has_data()
+            ):
+                self._cancel_pi_persist_timer_locked()
+                flush_previous = True
+        if flush_previous:
+            self._persist_pi_now()
+
+        now = time.time()
+        flush_now = False
+        with self._lock:
+            if self._closed:
+                return
+            if self._pi.is_restored() or (
+                incoming_attempt_id is not None
+                and self._pi.attempt_id is not None
+                and incoming_attempt_id != self._pi.attempt_id
+            ):
+                self._flush_pi_deltas_locked(now)
+                self._pi_pending_deltas.clear()
+                self._cancel_pi_persist_timer_locked()
+                had_pi_data = self._pi.reset()
+                self._pi_run_token += 1
+                self._pi_persist_last = 0.0
+                if had_pi_data:
+                    self._emit_pi_snapshot_locked("reset", now=now)
+            self._pi_has_run = True
             if not is_pure_delta:
                 self._flush_pi_deltas_locked(now)
             actions, step_update = self._pi.apply_event(event, now)
@@ -407,6 +651,15 @@ class ActivityHub:
                         self._emit_pi_snapshot_locked("snapshot", now=now)
                     else:
                         self._emit_pi_locked(action, now=now, **fields)
+            if self._db_path is not None and self._pi.has_data():
+                self._pi_persist_gen += 1
+                if etype == "sadoc_prompt_end":
+                    self._cancel_pi_persist_timer_locked()
+                    flush_now = True
+                else:
+                    self._schedule_pi_persist_locked(urgent=(etype in _PI_URGENT_PERSIST_EVENTS))
+        if flush_now:
+            self._persist_pi_now()
 
     def _broadcast_locked(self, event: str, payload: dict[str, Any]) -> None:
         item = (event, payload)
@@ -478,9 +731,24 @@ class ActivityHub:
         payload = _parse_json(data.get("payload"), {})
         if not isinstance(payload, dict):
             payload = {}
+        flush_previous = False
+        with self._lock:
+            if (
+                self._db_path is not None
+                and self._pi_persist_gen > self._pi_persisted_gen
+                and self._pi.has_data()
+            ):
+                self._cancel_pi_persist_timer_locked()
+                flush_previous = True
+        if flush_previous:
+            self._persist_pi_now()
         with self._lock:
             self._flush_pi_deltas_locked(now)
             self._pi_pending_deltas.clear()
+            self._cancel_pi_persist_timer_locked()
+            self._pi_run_token += 1
+            self._pi_persist_last = 0.0
+            self._pi_has_run = True
             had_pi_data = self._pi.reset(job_key=data["key"], repo=data["repo"], kind=data["kind"])
             self._phase = "working"
             self._last_error = None
@@ -510,6 +778,7 @@ class ActivityHub:
         error: str = "",
     ) -> None:
         now = time.time()
+        flush_now = False
         with self._lock:
             self._flush_pi_deltas_locked(now)
             has_pi_data = self._pi.finish_job(status, now, error=error)
@@ -529,6 +798,12 @@ class ActivityHub:
             self._broadcast_locked("state", self._snapshot_locked(now))
             if has_pi_data:
                 self._emit_pi_snapshot_locked("snapshot", now=now)
+                if self._db_path is not None:
+                    self._cancel_pi_persist_timer_locked()
+                    self._pi_persist_gen += 1
+                    flush_now = True
+        if flush_now:
+            self._persist_pi_now()
 
     def record_log(
         self,
@@ -581,6 +856,8 @@ class ActivityHub:
             self._subscribers.discard(sub)
 
     def close(self) -> None:
+        flush_now = False
+        now = time.time()
         with self._lock:
             self._closed = True
             self._phase = "stopping"
@@ -588,6 +865,13 @@ class ActivityHub:
                 self._pi_flush_timer.cancel()
                 self._pi_flush_timer = None
             self._pi_pending_deltas.clear()
+            self._cancel_pi_persist_timer_locked()
+            if self._db_path is not None and self._pi.has_data():
+                if self._pi.is_active():
+                    self._pi.mark_interrupted(now, detail="Interrupted by service shutdown")
+                    self._pi_persist_gen += 1
+                if self._pi_persist_gen > self._pi_persisted_gen:
+                    flush_now = True
             for sub in list(self._subscribers):
                 try:
                     sub.put_nowait(None)
@@ -601,6 +885,8 @@ class ActivityHub:
                     except queue.Full:
                         pass
             self._subscribers.clear()
+        if flush_now:
+            self._persist_pi_now()
 
 
 class StateReader:
@@ -767,14 +1053,17 @@ class StateReader:
                 "monitor": int((queue_agg["monitor_n"] or 0) if queue_agg else 0),
             }
 
-            recent_attempts = [
-                dict(r)
-                for r in self._fetchall(
-                    conn,
-                    "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
-                    "FROM attempts ORDER BY id DESC LIMIT 12",
-                )
-            ]
+            recent_attempts = self._attach_attempt_pi_meta(
+                conn,
+                [
+                    dict(r)
+                    for r in self._fetchall(
+                        conn,
+                        "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
+                        "FROM attempts ORDER BY id DESC LIMIT 12",
+                    )
+                ],
+            )
             open_prs = [
                 dict(r)
                 for r in self._fetchall(
@@ -1030,16 +1319,19 @@ class StateReader:
                     (repo, number),
                 )
             ]
-            attempts = [
-                dict(r)
-                for r in self._fetchall(
-                    conn,
-                    "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
-                    "FROM attempts WHERE repo=? AND (pr_number=? OR pr_number IS NULL) "
-                    "ORDER BY id DESC LIMIT 15",
-                    (repo, number),
-                )
-            ]
+            attempts = self._attach_attempt_pi_meta(
+                conn,
+                [
+                    dict(r)
+                    for r in self._fetchall(
+                        conn,
+                        "SELECT id, repo, pr_number, stage, attempt, started_at, ended_at, status, detail "
+                        "FROM attempts WHERE repo=? AND (pr_number=? OR pr_number IS NULL) "
+                        "ORDER BY id DESC LIMIT 15",
+                        (repo, number),
+                    )
+                ],
+            )
         return {
             "pr": dict(pr),
             "details": details,
@@ -1187,14 +1479,17 @@ class StateReader:
                     {"now": now, "repo": full},
                 )
             ]
-            attempts = [
-                dict(r)
-                for r in self._fetchall(
-                    conn,
-                    "SELECT * FROM attempts WHERE repo=? ORDER BY id DESC LIMIT 25",
-                    (full,),
-                )
-            ]
+            attempts = self._attach_attempt_pi_meta(
+                conn,
+                [
+                    dict(r)
+                    for r in self._fetchall(
+                        conn,
+                        "SELECT * FROM attempts WHERE repo=? ORDER BY id DESC LIMIT 25",
+                        (full,),
+                    )
+                ],
+            )
             events = [
                 dict(r)
                 for r in self._fetchall(
@@ -1251,7 +1546,149 @@ class StateReader:
                 f"FROM attempts {where} ORDER BY id DESC LIMIT ?",
                 (*params, limit),
             )
-        return {"items": [dict(r) for r in rows]}
+            items = self._attach_attempt_pi_meta(conn, [dict(r) for r in rows])
+        return {"items": items}
+
+    def _pi_redaction_params(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        secret_names = tuple(sorted(self.cfg.notify_secret_names()))
+        urls: list[str] = []
+        for spec in (self.cfg.base_model, *self.cfg.models.values()):
+            if getattr(spec, "base_url", None):
+                urls.append(str(spec.base_url))
+        return secret_names, tuple(dict.fromkeys(urls))
+
+    def _attach_attempt_pi_meta(
+        self, conn: sqlite3.Connection | None, attempts: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not attempts:
+            return attempts
+        live = self.hub.pi_snapshot()
+        live_attempt_id = live.get("attempt_id") if live.get("has_data") else None
+        by_attempt: dict[int, dict[str, Any]] = {}
+        ids = [int(a["id"]) for a in attempts if a.get("id") is not None]
+        if ids and conn is not None:
+            has_table = self._fetchone(
+                conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pi_streams'"
+            )
+            if has_table:
+                placeholders = ",".join("?" for _ in ids)
+                meta_rows = self._fetchall(
+                    conn,
+                    "SELECT id AS pi_stream_id, attempt_id, model AS pi_model, "
+                    "stage AS pi_stage, status AS pi_status, turn AS pi_turn, "
+                    "items_count AS pi_items_count, interrupted AS pi_interrupted, "
+                    f"usage AS pi_usage FROM pi_streams WHERE attempt_id IN ({placeholders})",
+                    ids,
+                )
+                for row in meta_rows:
+                    by_attempt[int(row["attempt_id"])] = dict(row)
+        for att in attempts:
+            att_id = att.get("id")
+            if att_id is not None and live_attempt_id == att_id and live.get("active"):
+                att["has_pi_stream"] = True
+                att["pi_stream_id"] = live.get("stream_id")
+                att["pi_model"] = live.get("model") or ""
+                att["pi_stage"] = live.get("stage") or ""
+                att["pi_status"] = live.get("status") or ""
+                att["pi_turn"] = int(live.get("turn") or 0)
+                att["pi_items_count"] = len(live.get("items") or ())
+                att["pi_interrupted"] = bool(live.get("interrupted"))
+                att["pi_usage"] = dict(live.get("usage") or {})
+                continue
+            meta = by_attempt.get(int(att_id)) if att_id is not None else None
+            if meta is not None:
+                att["has_pi_stream"] = True
+                att["pi_stream_id"] = meta["pi_stream_id"]
+                att["pi_model"] = meta["pi_model"] or ""
+                att["pi_stage"] = meta["pi_stage"] or ""
+                att["pi_status"] = meta["pi_status"] or ""
+                att["pi_turn"] = int(meta["pi_turn"] or 0)
+                att["pi_items_count"] = int(meta["pi_items_count"] or 0)
+                att["pi_interrupted"] = bool(meta["pi_interrupted"])
+                att["pi_usage"] = _parse_json(meta["pi_usage"], {})
+            elif att_id is not None and live_attempt_id == att_id:
+                att["has_pi_stream"] = True
+                att["pi_stream_id"] = live.get("stream_id")
+                att["pi_model"] = live.get("model") or ""
+                att["pi_stage"] = live.get("stage") or ""
+                att["pi_status"] = live.get("status") or ""
+                att["pi_turn"] = int(live.get("turn") or 0)
+                att["pi_items_count"] = len(live.get("items") or ())
+                att["pi_interrupted"] = bool(live.get("interrupted"))
+                att["pi_usage"] = dict(live.get("usage") or {})
+            else:
+                att["has_pi_stream"] = False
+        return attempts
+
+    def live_pi_snapshot(self) -> dict[str, Any]:
+        snap = self.hub.pi_snapshot()
+        if snap["has_data"] or self.hub.has_live_pi_run():
+            return snap
+        with self._connect() as conn:
+            row = read_latest_pi_stream(conn)
+        if row is None:
+            return snap
+        secret_names, extra_redact = self._pi_redaction_params()
+        restored = deserialize_persisted_stream(
+            row,
+            mark_interrupted_if_active=True,
+            secret_names=secret_names,
+            extra_redact=extra_redact,
+            restored=True,
+            seq=snap.get("seq", 0),
+        )
+        restored["instance_id"] = snap.get("instance_id")
+        return restored
+
+    def attempt_pi_stream(self, attempt_id: int) -> dict[str, Any] | None:
+        live = self.hub.pi_snapshot()
+        if live.get("has_data") and live.get("attempt_id") == attempt_id and live.get("active"):
+            return live
+        with self._connect() as conn:
+            row = read_attempt_pi_stream(conn, attempt_id)
+        if row is not None:
+            secret_names, extra_redact = self._pi_redaction_params()
+            return deserialize_persisted_stream(
+                row,
+                mark_interrupted_if_active=True,
+                secret_names=secret_names,
+                extra_redact=extra_redact,
+                restored=True,
+                seq=live.get("seq", 0),
+            )
+        if live.get("has_data") and live.get("attempt_id") == attempt_id:
+            return live
+        return None
+
+    def pi_stream_by_id(self, stream_id: int) -> dict[str, Any] | None:
+        live = self.hub.pi_snapshot()
+        if live.get("has_data") and live.get("stream_id") == stream_id and live.get("active"):
+            return live
+        with self._connect() as conn:
+            row = read_pi_stream_by_id(conn, stream_id)
+        if row is None:
+            return None
+        secret_names, extra_redact = self._pi_redaction_params()
+        return deserialize_persisted_stream(
+            row,
+            mark_interrupted_if_active=True,
+            secret_names=secret_names,
+            extra_redact=extra_redact,
+            restored=True,
+            seq=live.get("seq", 0),
+        )
+
+    def pi_streams_list(self, *, repo: str = "", limit: int = 25) -> dict[str, Any]:
+        with self._connect() as conn:
+            rows = list_pi_streams(conn, repo=repo, limit=limit)
+        items = []
+        for r in rows:
+            entry = dict(r)
+            entry["active"] = bool(entry.get("active"))
+            entry["interrupted"] = bool(entry.get("interrupted"))
+            entry["usage"] = _parse_json(entry.get("usage"), {})
+            items.append(entry)
+        return {"items": items}
 
     def events_list(
         self, *, level: str = "", repo: str = "", limit: int = 150, days: int = 30
@@ -1826,10 +2263,16 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
             self._write_sse("state", self.server.hub.snapshot())
-            pi_snap = self.server.hub.pi_snapshot()
+            pi_snap = self.server.reader.live_pi_snapshot()
             if pi_snap["has_data"]:
                 self._write_sse(
-                    "pi", {"action": "snapshot", "seq": pi_snap["seq"], "state": pi_snap}
+                    "pi",
+                    {
+                        "action": "snapshot",
+                        "seq": pi_snap["seq"],
+                        "instance_id": pi_snap.get("instance_id"),
+                        "state": pi_snap,
+                    },
                 )
             for entry in self.server.hub.recent_logs(since=since, limit=200):
                 self._write_sse("log", entry, event_id=str(entry["seq"]))
@@ -2038,6 +2481,30 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
 
+        if path.startswith("/api/attempts/") and path.endswith("/pi"):
+            raw_id = path.removeprefix("/api/attempts/").removesuffix("/pi").strip("/")
+            try:
+                attempt_id = int(raw_id)
+                if attempt_id <= 0:
+                    raise ValueError
+            except ValueError:
+                self._send_json(
+                    {"error": "invalid attempt id"},
+                    status=HTTPStatus.BAD_REQUEST,
+                    head_only=head_only,
+                )
+                return
+            stream = reader.attempt_pi_stream(attempt_id)
+            if stream is None:
+                self._send_json(
+                    {"error": "pi stream not found"},
+                    status=HTTPStatus.NOT_FOUND,
+                    head_only=head_only,
+                )
+                return
+            self._send_json(stream, head_only=head_only)
+            return
+
         if path == "/api/events":
             self._send_json(
                 reader.events_list(
@@ -2067,7 +2534,40 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/live":
-            self._send_json(self.server.hub.pi_snapshot(), head_only=head_only)
+            if "stream_id" in query:
+                raw_sid = self._str_param(query, "stream_id")
+                try:
+                    stream_id = int(raw_sid)
+                    if stream_id <= 0:
+                        raise ValueError
+                except ValueError:
+                    self._send_json(
+                        {"error": "invalid stream id"},
+                        status=HTTPStatus.BAD_REQUEST,
+                        head_only=head_only,
+                    )
+                    return
+                stream = reader.pi_stream_by_id(stream_id)
+                if stream is None:
+                    self._send_json(
+                        {"error": "pi stream not found"},
+                        status=HTTPStatus.NOT_FOUND,
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(stream, head_only=head_only)
+                return
+            self._send_json(reader.live_pi_snapshot(), head_only=head_only)
+            return
+
+        if path == "/api/live/history":
+            self._send_json(
+                reader.pi_streams_list(
+                    repo=self._str_param(query, "repo"),
+                    limit=self._int_param(query, "limit", 25),
+                ),
+                head_only=head_only,
+            )
             return
 
         self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND, head_only=head_only)

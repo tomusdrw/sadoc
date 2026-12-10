@@ -12,10 +12,13 @@ import json
 import re
 import sqlite3
 import time
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from .config import HOME
+from .live_pi import PI_STREAM_MAX_ROWS, build_persisted_record, deserialize_persisted_stream
 
 DEFAULT_DB = HOME / "state.db"
 
@@ -282,6 +285,258 @@ CREATE INDEX IF NOT EXISTS idx_prs_state ON prs(state);
 CREATE INDEX IF NOT EXISTS idx_open_pr_keys ON prs(state, repo, number) WHERE state='open';
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events(repo, ts);
 """
+
+PI_STREAMS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pi_streams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id INTEGER,
+    job_key TEXT,
+    repo TEXT,
+    kind TEXT,
+    stage TEXT,
+    model TEXT,
+    mode TEXT,
+    status TEXT,
+    status_detail TEXT,
+    job_status TEXT,
+    turn INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 0,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    started_at REAL,
+    updated_at REAL,
+    finished_at REAL,
+    usage TEXT,
+    items_count INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pi_streams_attempt_id
+    ON pi_streams(attempt_id) WHERE attempt_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pi_streams_updated_at
+    ON pi_streams(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pi_streams_repo
+    ON pi_streams(repo, updated_at DESC, id DESC);
+"""
+
+SCHEMA = SCHEMA + PI_STREAMS_SCHEMA
+
+_PI_STREAM_COLS = (
+    "attempt_id",
+    "job_key",
+    "repo",
+    "kind",
+    "stage",
+    "model",
+    "mode",
+    "status",
+    "status_detail",
+    "job_status",
+    "turn",
+    "active",
+    "interrupted",
+    "started_at",
+    "updated_at",
+    "finished_at",
+    "usage",
+    "items_count",
+    "payload",
+)
+_PI_STREAM_UPDATE_SQL = ", ".join(f"{col}=?" for col in _PI_STREAM_COLS)
+_PI_STREAM_INSERT_SQL = (
+    f"INSERT INTO pi_streams ({', '.join(_PI_STREAM_COLS)}) "
+    f"VALUES ({', '.join('?' for _ in _PI_STREAM_COLS)})"
+)
+
+
+def _pi_stream_values(record: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        record.get("attempt_id"),
+        record.get("job_key"),
+        record.get("repo"),
+        record.get("kind"),
+        record.get("stage"),
+        record.get("model"),
+        record.get("mode"),
+        record.get("status"),
+        record.get("status_detail"),
+        record.get("job_status"),
+        int(record.get("turn") or 0),
+        int(bool(record.get("active"))),
+        int(bool(record.get("interrupted"))),
+        record.get("started_at"),
+        record.get("updated_at"),
+        record.get("finished_at"),
+        record.get("usage_json") or "{}",
+        int(record.get("items_count") or 0),
+        record["payload_json"],
+    )
+
+
+def _row_dict(cursor: sqlite3.Cursor, row: Any) -> dict[str, Any]:
+    if hasattr(row, "keys"):
+        return dict(row)
+    cols = [d[0] for d in (cursor.description or ())]
+    return dict(zip(cols, row, strict=True))
+
+
+def upsert_pi_stream(
+    conn: sqlite3.Connection,
+    record: Mapping[str, Any],
+    *,
+    stream_id: int | None = None,
+    max_rows: int = PI_STREAM_MAX_ROWS,
+) -> int:
+    """Insert or update a persisted Live Wire Pi stream row and prune older rows."""
+    values = _pi_stream_values(record)
+    attempt_id = record.get("attempt_id")
+    row_id: int | None = None
+
+    if attempt_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM pi_streams WHERE attempt_id=?", (attempt_id,)
+        ).fetchone()
+        if existing is not None:
+            row_id = int(existing[0])
+            if stream_id is not None and stream_id != row_id:
+                conn.execute(
+                    "DELETE FROM pi_streams WHERE id=? AND attempt_id IS NULL",
+                    (stream_id,),
+                )
+            conn.execute(
+                f"UPDATE pi_streams SET {_PI_STREAM_UPDATE_SQL} WHERE id=?", (*values, row_id)
+            )
+        elif stream_id is not None:
+            cur = conn.execute(
+                f"UPDATE pi_streams SET {_PI_STREAM_UPDATE_SQL} "
+                "WHERE id=? AND (attempt_id IS NULL OR attempt_id=?)",
+                (*values, stream_id, attempt_id),
+            )
+            if cur.rowcount:
+                row_id = int(stream_id)
+    elif stream_id is not None:
+        cur = conn.execute(
+            f"UPDATE pi_streams SET {_PI_STREAM_UPDATE_SQL} WHERE id=? AND attempt_id IS NULL",
+            (*values, stream_id),
+        )
+        if cur.rowcount:
+            row_id = int(stream_id)
+
+    if row_id is None:
+        cur = conn.execute(_PI_STREAM_INSERT_SQL, values)
+        row_id = int(cur.lastrowid)
+
+    if max_rows > 0:
+        conn.execute(
+            "DELETE FROM pi_streams WHERE id != ? AND id NOT IN ("
+            "SELECT id FROM pi_streams WHERE id != ? "
+            "ORDER BY COALESCE(updated_at, started_at, 0) DESC, id DESC LIMIT ?"
+            ")",
+            (row_id, row_id, max(0, int(max_rows) - 1)),
+        )
+    return row_id
+
+
+def recover_interrupted_pi_streams(
+    conn: sqlite3.Connection,
+    now: float | None = None,
+    *,
+    secret_names: Iterable[str] = (),
+    extra_redact: Iterable[str] = (),
+) -> int:
+    """Mark any Pi streams left ``active=1`` after a crash or restart as interrupted."""
+    try:
+        cur = conn.execute("SELECT * FROM pi_streams WHERE active = 1")
+        rows = [_row_dict(cur, row) for row in cur.fetchall()]
+    except sqlite3.OperationalError:
+        return 0
+    if not rows:
+        return 0
+    ts = time.time() if now is None else now
+    for row in rows:
+        snap = deserialize_persisted_stream(
+            row,
+            mark_interrupted_if_active=True,
+            secret_names=secret_names,
+            extra_redact=extra_redact,
+            now=ts,
+        )
+        rec = build_persisted_record(snap, secret_names=secret_names, extra_redact=extra_redact)
+        conn.execute(
+            "UPDATE pi_streams SET active=0, interrupted=1, status=?, status_detail=?, "
+            "job_status=?, finished_at=?, items_count=?, usage=?, payload=? WHERE id=?",
+            (
+                rec["status"],
+                rec["status_detail"],
+                rec["job_status"],
+                rec["finished_at"],
+                rec["items_count"],
+                rec["usage_json"],
+                rec["payload_json"],
+                row["id"],
+            ),
+        )
+    return len(rows)
+
+
+def read_latest_pi_stream(conn: sqlite3.Connection | None) -> sqlite3.Row | None:
+    if conn is None:
+        return None
+    try:
+        return conn.execute(
+            "SELECT * FROM pi_streams ORDER BY COALESCE(updated_at, started_at, 0) DESC, id DESC LIMIT 1"
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
+def read_attempt_pi_stream(conn: sqlite3.Connection | None, attempt_id: int) -> sqlite3.Row | None:
+    if conn is None:
+        return None
+    try:
+        return conn.execute(
+            "SELECT * FROM pi_streams WHERE attempt_id=? LIMIT 1", (attempt_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
+def read_pi_stream_by_id(conn: sqlite3.Connection | None, stream_id: int) -> sqlite3.Row | None:
+    if conn is None:
+        return None
+    try:
+        return conn.execute("SELECT * FROM pi_streams WHERE id=? LIMIT 1", (stream_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+
+
+def list_pi_streams(
+    conn: sqlite3.Connection | None, *, repo: str = "", limit: int = 25
+) -> list[sqlite3.Row]:
+    if conn is None:
+        return []
+    limit = max(1, min(int(limit), PI_STREAM_MAX_ROWS))
+    cols = (
+        "id, attempt_id, job_key, repo, kind, stage, model, mode, status, status_detail, "
+        "job_status, turn, active, interrupted, started_at, updated_at, finished_at, usage, items_count"
+    )
+    q = repo.strip().casefold()
+    try:
+        if q:
+            return list(
+                conn.execute(
+                    f"SELECT {cols} FROM pi_streams WHERE lower(coalesce(repo,'')) LIKE ? "
+                    "ORDER BY COALESCE(updated_at, started_at, 0) DESC, id DESC LIMIT ?",
+                    (f"%{q}%", limit),
+                )
+            )
+        return list(
+            conn.execute(
+                f"SELECT {cols} FROM pi_streams "
+                "ORDER BY COALESCE(updated_at, started_at, 0) DESC, id DESC LIMIT ?",
+                (limit,),
+            )
+        )
+    except sqlite3.OperationalError:
+        return []
 
 
 class State:
@@ -806,6 +1061,41 @@ class State:
                     (ts - retention_days * 86400,),
                 )
         return snap
+
+    # ------------------------------------------------------- live pi streams
+    def upsert_pi_stream(
+        self,
+        record: Mapping[str, Any],
+        *,
+        stream_id: int | None = None,
+        max_rows: int = PI_STREAM_MAX_ROWS,
+    ) -> int:
+        with self.tx() as c:
+            return upsert_pi_stream(c, record, stream_id=stream_id, max_rows=max_rows)
+
+    def recover_interrupted_pi_streams(
+        self,
+        now: float | None = None,
+        *,
+        secret_names: Iterable[str] = (),
+        extra_redact: Iterable[str] = (),
+    ) -> int:
+        with self.tx() as c:
+            return recover_interrupted_pi_streams(
+                c, now=now, secret_names=secret_names, extra_redact=extra_redact
+            )
+
+    def latest_pi_stream(self) -> sqlite3.Row | None:
+        return read_latest_pi_stream(self.conn)
+
+    def attempt_pi_stream(self, attempt_id: int) -> sqlite3.Row | None:
+        return read_attempt_pi_stream(self.conn, attempt_id)
+
+    def pi_stream_by_id(self, stream_id: int) -> sqlite3.Row | None:
+        return read_pi_stream_by_id(self.conn, stream_id)
+
+    def recent_pi_streams(self, *, repo: str = "", limit: int = 25) -> list[sqlite3.Row]:
+        return list_pi_streams(self.conn, repo=repo, limit=limit)
 
     def close(self) -> None:
         self.conn.close()

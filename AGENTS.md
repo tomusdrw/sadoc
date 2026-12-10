@@ -139,10 +139,13 @@ pipeline end to end.
   `service_budget`, `custom_executions`) are aggregated directly.
   `tests/test_ui_charts.py` holds this contract.
 - `sadoc/live_pi.py` tracks a bounded in-memory tail of live `pi` RPC events
-  (`LivePiTracker`) for Live Wire while excluding `api_key` and `base_url`.
-  `ActivityHub` in `sadoc/ui.py` coalesces high-frequency deltas before
-  emitting `pi` SSE events and serves `/api/live` snapshots for late-join and
-  sequence-gap recovery. `tests/test_live_pi.py` and `tests/test_ui.py` hold
-  this contract.
+  (`LivePiTracker`) for Live Wire while excluding `api_key`, `base_url`, and
+  full prompt payloads. `ActivityHub` in `sadoc/ui.py` coalesces
+  high-frequency deltas before emitting `pi` SSE events, checkpoints bounded
+  stream snapshots (`PI_PERSIST_MAX_BYTES`, `PI_STREAM_MAX_ROWS`) into the
+  `pi_streams` SQLite table (`sadoc/state.py`) linked to `attempts`, recovers
+  interrupted runs and hydrates `/api/live` across `sadoc serve` restarts, and
+  exposes per-attempt timelines via `/api/attempts/<id>/pi`.
+  `tests/test_live_pi.py` and `tests/test_ui.py` hold this contract.
 
 `docs/design.md` explains each of these.

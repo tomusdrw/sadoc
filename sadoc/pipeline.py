@@ -347,6 +347,8 @@ class Worker:
         self._job_progress: JobProgress | None = None
         self.pi_event_handler: Callable[[dict], None] | None = None
         self._pi_stage: str = ""
+        self._pi_attempt_id: int | None = None
+        self._pi_pr_number: int | None = None
         self.persona = persona.load(getattr(cfg, "persona", None))
         self.adv_cache = advisories.AdvisoryCache(gh)
         self._setup_attempts: dict[tuple[str, str], dict] = {}
@@ -368,6 +370,24 @@ class Worker:
             yield
         finally:
             self._pi_stage = previous
+
+    @contextmanager
+    def _attempt_context(self, attempt_id: int | None) -> Iterator[None]:
+        previous = self._pi_attempt_id
+        self._pi_attempt_id = attempt_id
+        try:
+            yield
+        finally:
+            self._pi_attempt_id = previous
+
+    @contextmanager
+    def _pr_context(self, pr_number: int | None) -> Iterator[None]:
+        previous = self._pi_pr_number
+        self._pi_pr_number = pr_number
+        try:
+            yield
+        finally:
+            self._pi_pr_number = previous
 
     def _prompt(
         self,
@@ -399,11 +419,22 @@ class Worker:
             handler = self.pi_event_handler
 
             def forward(event: dict) -> None:
+                enriched: dict | None = None
                 stage = self._pi_stage
                 if stage and "stage" not in event:
-                    handler({**event, "stage": stage})
-                else:
-                    handler(event)
+                    enriched = dict(event)
+                    enriched["stage"] = stage
+                attempt_id = self._pi_attempt_id
+                if attempt_id is not None and "attempt_id" not in event:
+                    if enriched is None:
+                        enriched = dict(event)
+                    enriched["attempt_id"] = attempt_id
+                pr_number = self._pi_pr_number
+                if pr_number is not None and "pr_number" not in event:
+                    if enriched is None:
+                        enriched = dict(event)
+                    enriched["pr_number"] = pr_number
+                handler(enriched if enriched is not None else event)
 
             kwargs["on_event"] = forward
         return PiSession(**kwargs)
@@ -2171,6 +2202,8 @@ class Worker:
         )
 
         stage = "pipeline"
+        prev_attempt_id = self._pi_attempt_id
+        self._pi_attempt_id = attempt_id
         try:
             # The branch name is deterministic, so an update that already has
             # an open PR regenerates the same name. Skip before spending a
@@ -2941,6 +2974,8 @@ class Worker:
                 )
             )
             return result
+        finally:
+            self._pi_attempt_id = prev_attempt_id
 
     def _pr_number(self, url: str) -> int | None:
         m = re.search(r"/pull/(\d+)", url or "")
@@ -3412,6 +3447,7 @@ class Worker:
         if not dry_run:
             self.state.record_pr(repo, number, conflict_attempts=attempts + 1)
         with (
+            self._pr_context(number),
             self.prepare_clone(owner, name, base) as git,
             release_inputs.stage(self.cfg, self.gh, repo) as inputs_dir,
         ):
@@ -3632,6 +3668,7 @@ class Worker:
         if dry_run and branch.startswith("toolchains/"):
             return f"ci={ci_state} (dry run)"
         with (
+            self._pr_context(number),
             self.prepare_clone(owner, name, default_branch) as git,
             release_inputs.stage(self.cfg, self.gh, repo) as inputs_dir,
         ):
