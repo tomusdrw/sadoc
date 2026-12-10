@@ -400,24 +400,59 @@ export function startContainerHelper(): void {
 	const server = createServer({ allowHalfOpen: true }, (conn) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
-		let oversized = false;
+		let readDone = false;
+		const finishReadError = (payload: { code: number; stdout: string; stderr: string }) => {
+			if (readDone) return;
+			readDone = true;
+			clearTimeout(readDeadline);
+			chunks.length = 0;
+			try {
+				conn.once("finish", () => conn.destroy());
+				conn.end(JSON.stringify(payload));
+			} catch {
+				conn.destroy();
+			}
+		};
+		// Bound the body read so a stalled or dribbling client cannot retain
+		// memory or hold an open socket indefinitely.
+		const readDeadline = setTimeout(() => {
+			finishReadError({ code: 1, stdout: "", stderr: "sadoc: request timed out\n" });
+		}, 15_000);
+		readDeadline.unref();
 		conn.on("data", (chunk: Buffer) => {
-			if (oversized) return;
+			if (readDone) return;
 			total += chunk.length;
 			if (total > 256 * 1024) {
-				oversized = true;
-				chunks.length = 0;
-				conn.end(JSON.stringify({ code: 1, stdout: "", stderr: "sadoc: request too large\n" }));
+				finishReadError({ code: 1, stdout: "", stderr: "sadoc: request too large\n" });
 				return;
 			}
 			chunks.push(chunk);
 		});
 		conn.on("end", () => {
-			if (!oversized && chunks.length > 0) {
-				handleContainerRequest(conn, Buffer.concat(chunks));
+			if (readDone) return;
+			if (chunks.length === 0) {
+				finishReadError({ code: 1, stdout: "", stderr: "sadoc: broken request\n" });
+				return;
+			}
+			readDone = true;
+			clearTimeout(readDeadline);
+			const body = Buffer.concat(chunks);
+			chunks.length = 0;
+			handleContainerRequest(conn, body);
+		});
+		conn.on("close", () => {
+			clearTimeout(readDeadline);
+			if (!readDone) {
+				readDone = true;
+				chunks.length = 0;
 			}
 		});
 		conn.on("error", () => {
+			clearTimeout(readDeadline);
+			if (!readDone) {
+				readDone = true;
+				chunks.length = 0;
+			}
 			/* the agent went away mid-request */
 		});
 	});

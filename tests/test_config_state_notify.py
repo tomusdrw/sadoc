@@ -292,11 +292,25 @@ def test_failure_email_omits_tool_preamble_skips_llm_outage_and_truncates_cleanl
         assert "inspect the repository" not in msg1.text
         assert "podman failed" in msg1.text
 
-        # Transient LLM server error skips _analyze_failure altogether.
+        # Explicit skip_analysis (e.g. escalated model-server outage) skips _analyze_failure.
         start_session.reset_mock()
-        alert2 = alerts.failure("owner/repo2", "build discovery", "server is shutting down")
+        alert2 = alerts.failure(
+            "owner/repo2", "build discovery", "server is shutting down", skip_analysis=True
+        )
         assert worker.notify(alert2) == "sent"
         start_session.assert_not_called()
+
+        # Ordinary build failures whose logs mention ECONNREFUSED or 503 still get analyzed.
+        session.prompt.return_value = TurnResult(
+            text="**Diagnosis**\nPostgres was not reachable.\n**Suggested next step**\nStart the DB.",
+            settled=True,
+        )
+        alert_build = alerts.failure(
+            "owner/repo-pg", "local verification", "connect ECONNREFUSED 127.0.0.1:5432"
+        )
+        assert worker.notify(alert_build) == "sent"
+        start_session.assert_called_once()
+        assert "Postgres was not reachable." in backend.send.call_args.args[0].text
 
         # Overlong diagnosis and raw details truncate cleanly on word boundaries.
         long_diagnosis = (

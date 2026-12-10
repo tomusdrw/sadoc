@@ -64,6 +64,7 @@ TIER_C = "C"  # security
 BASELINE_REPAIR = "baseline-repair"
 BASELINE_REPAIR_BRANCH = "repairs/build-baseline/"
 BLOCKED_SETUP_TTL = 7 * 86400
+MAX_LLM_DEFERRALS = 3
 
 PR_TITLES = {
     TIER_A: "chore(deps): update {n} dependencies",
@@ -381,8 +382,6 @@ class Worker:
 
     def _analyze_failure(self, alert: alerts.Alert) -> alerts.Alert:
         stage, detail = alert.failure_context
-        if is_transient_llm_error(detail):
-            return alert
         model = self.cfg.model_for("diagnose")
         spec = PiModel.from_spec(model)
         prompt = (
@@ -439,7 +438,34 @@ class Worker:
     def _defer_llm_outage(
         self, result: JobResult, attempt_id: int, stage: str, detail: str, defer_ci: bool
     ) -> JobResult:
-        """Defer a job quietly when the local inference server is restarting or down."""
+        """Defer a job quietly when the local inference server is restarting or down.
+
+        Escalates to a deduplicated failure alert after MAX_LLM_DEFERRALS
+        consecutive outages so a permanently broken endpoint cannot suppress
+        notifications indefinitely.
+        """
+        consecutive = (
+            self.state.consecutive_llm_deferrals(result.repo, exclude_attempt_id=attempt_id) + 1
+        )
+        if consecutive >= MAX_LLM_DEFERRALS:
+            result.status = "failed"
+            result.detail = (
+                f"{stage} failed after {consecutive} consecutive model-server outages: {detail}"
+            )
+            self.state.end_attempt(attempt_id, "failed", result.detail)
+            self._safe_log(result.detail, repo=result.repo, level="error")
+            self.notify(
+                alerts.failure(
+                    result.repo,
+                    stage,
+                    result.detail,
+                    persona=self.persona,
+                    incident=f"llm_unavailable:{stage}",
+                    scope="model server",
+                    skip_analysis=True,
+                )
+            )
+            return result
         result.status = "deferred"
         result.detail = f"{stage} deferred (model server unavailable): {detail}"
         if defer_ci:
@@ -818,11 +844,7 @@ class Worker:
         # A proposed CI action upgrade is only valid for this discovery run.
         self.state.record_setup(
             key,
-            **{
-                k: v
-                for k, v in result.items()
-                if k not in ("ci_action", "blocker_ids", "baseline_checks")
-            },
+            **{k: v for k, v in result.items() if k not in ("ci_action", "baseline_checks")},
         )
         self._setup_attempts[attempt_key] = result
         self._discovered_repos.add(key)
@@ -2202,6 +2224,8 @@ class Worker:
                     )
                     return result
                 self.state.resolve_incidents(result.repo, "build discovery")
+                if result.repo in self._discovered_repos:
+                    self.state.resolve_incidents(result.repo, "model server")
                 operator_notes: list[str] = []
                 if setup.get("ci_only"):
                     self._safe_log(f"Checks requiring CI: {setup['ci_only']}", repo=result.repo)
@@ -2256,6 +2280,7 @@ class Worker:
                             read_only=True,
                         )
                         impact = assessment.text.strip()
+                        self.state.resolve_incidents(result.repo, "model server")
                         self.state.log(
                             "major-update impact assessment",
                             repo=result.repo,
@@ -2295,6 +2320,7 @@ class Worker:
                             MANIFESTS=", ".join(sorted({u.manifest for u in updates})),
                         )
                         bump_text = self._prompt(session, bump_prompt).text
+                        self.state.resolve_incidents(result.repo, "model server")
                         self.state.log(f"bump done: {bump_text[:400]}", repo=f"{owner}/{repo}")
                         result.changes = git.changed_files()
                     work_notes = bump_text
@@ -2628,6 +2654,7 @@ class Worker:
                     )
                     self._apply_labels(owner, repo, number, tier)
                     self.state.log(f"opened PR {url} (ref {ref_id})", repo=f"{owner}/{repo}")
+                    self.state.resolve_incidents(result.repo, "model server")
                     self.state.end_attempt(attempt_id, "pr_opened", url)
 
                     email_note = public_note or _report_value(bump_fields.get("NOTES", ""))
