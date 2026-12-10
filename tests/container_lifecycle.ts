@@ -57,5 +57,18 @@ assert.ok(sockets.output.endsWith('/test-session.sock'), sockets.output);
 // Large payloads that span multiple Unix socket reads are reassembled before parsing.
 const big = await run(`podman run --rm example.invalid/image echo "${'x'.repeat(20000)}"`);
 assert.equal(big.code, 0, big.output);
+// An empty EOF on the helper socket returns an error and closes cleanly instead of stalling.
+const emptyReply = await run(`python3 -c '
+import os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(os.environ["SADOC_CONTAINER_SOCKET"])
+s.shutdown(socket.SHUT_WR)
+data = s.recv(4096)
+s.close()
+print(data.decode())
+'`);
+assert.equal(emptyReply.code, 0, emptyReply.output);
+assert.match(emptyReply.output, /broken request/);
 console.log('lifecycle checks pass');
 process.exit(0);

@@ -2097,3 +2097,32 @@ def test_blocked_discovery_without_blocker_ids_deduplicates_alerts_across_retrie
     assert second.status == "failed"
     assert backend.send.call_count == 1
     assert len(session.prompts) == 2  # initial + single fixture_missing retry only
+
+
+def test_cached_blocked_setup_preserves_blocker_ids_for_incident_dedupe(project):
+    from sadoc import notify
+
+    worker, git, session = project
+    backend = Mock()
+    backend.send.return_value = "msg-1"
+    worker.notifier = notify.Notifier(backend, state=worker.state, to=["a@b.c"])
+    worker._analyze_failure = lambda alert: alert
+    worker.gh.pr_list.return_value = []
+    session.report = (
+        "STATUS: blocked\n"
+        "VERIFY: NONE\n"
+        "PREREQUISITES: missing private fixture\n"
+        "BLOCKER_IDS: fixture:local-gridset\n"
+        "NOTES: Missing private fixture"
+    )
+
+    first = worker.process_repo("alice", "repo", "A", [])
+    assert first.status == "failed"
+    assert backend.send.call_count == 1
+    assert worker.state.setup("alice/repo")["blocker_ids"] == "fixture:local-gridset"
+
+    worker.reset_discovery()
+    second = worker.process_repo("alice", "repo", "A", [])
+    assert second.status == "failed"
+    assert backend.send.call_count == 1
+    assert len(session.prompts) == 1

@@ -494,6 +494,8 @@ def failure(
     persona: Persona | None = None,
     *,
     incident: str = "",
+    scope: str = "",
+    skip_analysis: bool = False,
 ) -> Alert:
     p = persona or Persona()
     detail = strip_terminal_sequences(detail).strip()
@@ -510,23 +512,23 @@ def failure(
             value="Something went wrong and I could not finish. It needs a hand.",
         )
     )
-    scope = "build discovery" if stage == "toolchain build discovery" else stage
+    resolved_scope = scope or ("build discovery" if stage == "toolchain build discovery" else stage)
     identity = hashlib.sha256((incident or detail).encode()).hexdigest()
     alert = Alert(
         FAILURE,
         p.subject(f"I could not finish {repo}", attention=True),
         blocks,
         repo=repo,
-        dedupe_key=f"{FAILURE}:{repo}:{scope}:{identity}"
+        dedupe_key=f"{FAILURE}:{repo}:{resolved_scope}:{identity}"
         if incident
         else f"{FAILURE}:{repo}:{stage}:{int(time.time() // 86400)}:{identity}",
         heading="Something went wrong",
         persona=p,
-        failure_context=(stage, detail[-12000:]) if detail.strip() else None,
+        failure_context=(stage, detail[-12000:]) if detail.strip() and not skip_analysis else None,
         attention=True,
     )
     if incident:
-        alert.incident_scope = scope
+        alert.incident_scope = resolved_scope
     return alert
 
 

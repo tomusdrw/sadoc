@@ -298,6 +298,7 @@ class State:
             "build_inputs": "TEXT DEFAULT ''",
             "diagnostics": "TEXT DEFAULT ''",
             "baseline_evidence": "TEXT DEFAULT ''",
+            "blocker_ids": "TEXT DEFAULT ''",
         },
     }
 
@@ -541,21 +542,23 @@ class State:
         build_inputs: str = "",
         diagnostics: str = "",
         baseline_evidence: str = "",
+        blocker_ids: str = "",
     ) -> None:
         """Remember how to build a repository, so it only has to be worked out once."""
         now = time.time()
         with self.tx() as c:
             c.execute(
                 "INSERT INTO repo_setup (repo,verify_command,prerequisites,notes,status,"
-                "created_at,updated_at,setup_command,fingerprint,ci_only,verify_output,build_inputs,diagnostics,baseline_evidence) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "created_at,updated_at,setup_command,fingerprint,ci_only,verify_output,"
+                "build_inputs,diagnostics,baseline_evidence,blocker_ids) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(repo) DO UPDATE SET verify_command=excluded.verify_command,"
                 "prerequisites=excluded.prerequisites, notes=excluded.notes,"
                 "status=excluded.status, updated_at=excluded.updated_at, "
                 "setup_command=excluded.setup_command, fingerprint=excluded.fingerprint, "
                 "ci_only=excluded.ci_only, verify_output=excluded.verify_output, "
                 "build_inputs=excluded.build_inputs, diagnostics=excluded.diagnostics, "
-                "baseline_evidence=excluded.baseline_evidence",
+                "baseline_evidence=excluded.baseline_evidence, blocker_ids=excluded.blocker_ids",
                 (
                     repo,
                     verify_command,
@@ -571,6 +574,7 @@ class State:
                     build_inputs,
                     diagnostics,
                     baseline_evidence,
+                    blocker_ids[:1000],
                 ),
             )
 
@@ -717,6 +721,30 @@ class State:
                 "UPDATE attempts SET ended_at=?, status=?, detail=? WHERE id=?",
                 (time.time(), status, detail[:4000], attempt_id),
             )
+
+    def consecutive_llm_deferrals(
+        self, repo: str, *, exclude_attempt_id: int | None = None, limit: int = 10
+    ) -> int:
+        """Count leading finished attempts deferred due to model-server unavailability."""
+        if exclude_attempt_id is not None:
+            rows = self.conn.execute(
+                "SELECT status, detail FROM attempts "
+                "WHERE repo=? AND ended_at IS NOT NULL AND id!=? ORDER BY id DESC LIMIT ?",
+                (repo, exclude_attempt_id, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT status, detail FROM attempts "
+                "WHERE repo=? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT ?",
+                (repo, limit),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            if row["status"] == "deferred" and "model server unavailable" in (row["detail"] or ""):
+                count += 1
+            else:
+                break
+        return count
 
     # ------------------------------------------------------------ events
     def log(

@@ -490,3 +490,16 @@ def test_transient_llm_outage_defers_quietly_without_failure_email(
     assert "model server unavailable" in result.detail
     project.worker.notify.assert_not_called()
     project.git.push.assert_not_called()
+
+    # Second consecutive outage still defers quietly; third escalates with skip_analysis.
+    second = project.worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+    assert second.status == "deferred"
+    project.worker.notify.assert_not_called()
+
+    third = project.worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+    assert third.status == "failed"
+    assert "3 consecutive model-server outages" in third.detail
+    project.worker.notify.assert_called_once()
+    escalated_alert = project.worker.notify.call_args.args[0]
+    assert escalated_alert.failure_context is None
+    assert escalated_alert.incident_scope == "model server"
