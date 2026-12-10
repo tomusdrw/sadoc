@@ -764,6 +764,16 @@ rule stores inclusions. The instance enabled flag gates either rule. Saving the
 template, flag and repository selection uses one SQLite transaction and preserves
 repository-specific prompt, verification and sandbox overrides.
 
+The run editor pairs the form with a right-hand conversational Prompt agent
+(`POST /api/runs/chat`, alongside legacy single-turn `POST /api/runs/draft`),
+mirroring the Configuration page's `ConfigEditor.chat` layout. `RunEditor._chat`
+runs an isolated, tool-free `PiSession` against `base_model` with scrubbed
+credentials, empty workspace, and no network or containers; it validates both
+draft fields and conversation history for credentials before invoking `pi`,
+shares `draft_lock` to serialize requests, and never mutates the catalog or
+overwrites form inputs until the operator explicitly clicks `Apply to editor`
+and saves.
+
 `RunCatalog.list(repo)` supplies the dashboard with the latest result.
 `RunCatalog.for_cycle(repo, cycle)` checks the specific work window when building
 the queue and again at dispatch. A cycle uses the opening date of its window,

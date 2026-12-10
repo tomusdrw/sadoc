@@ -134,6 +134,107 @@ sys.stdin.read()
     assert call(ui, "/draft", {"description": description})[0] == 502
 
 
+def test_run_chat_uses_isolated_pi_session_with_history_and_proposals(ui, tmp_path, monkeypatch):
+    trace = tmp_path / "chat-request.json"
+    response_file = tmp_path / "chat-response.txt"
+    executable = tmp_path / "pi"
+    executable.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+request = json.loads(sys.stdin.readline())
+Path(os.environ["CHAT_TEST_TRACE"]).write_text(json.dumps({
+    "args": sys.argv[1:], "files": os.listdir("."), "request": request,
+    "has_token": "GH_TOKEN" in os.environ,
+}))
+text = Path(os.environ["CHAT_TEST_RESPONSE"]).read_text()
+print(json.dumps({"type": "message_end", "message": {"role":"assistant", "stopReason":"stop",
+    "content":[{"type":"text","text":text}]}}), flush=True)
+print('{"type":"agent_settled"}', flush=True)
+sys.stdin.read()
+"""
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CHAT_TEST_TRACE", str(trace))
+    monkeypatch.setenv("CHAT_TEST_RESPONSE", str(response_file))
+    monkeypatch.setenv("GH_TOKEN", "test-token-secret")
+
+    draft = {"name": "DRY check", "prompt": "Find duplicates.", "verification": ""}
+    history = [
+        {"role": "user", "content": "Help me refine this."},
+        {"role": "assistant", "content": "Should it also run tests?"},
+        {"role": "user", "content": "Yes, run pytest after refactoring."},
+    ]
+    for body, expected in (
+        ({"draft": "bad", "messages": history}, 400),
+        ({"draft": {"unknown": "x"}, "messages": history}, 400),
+        ({"draft": draft, "messages": []}, 400),
+        ({"draft": draft, "messages": [{"role": "assistant", "content": "hi"}]}, 400),
+        ({"draft": {**draft, "prompt": "test-token-secret"}, "messages": history}, 422),
+        ({"draft": draft, "messages": [{"role": "user", "content": "use test-token-secret"}]}, 422),
+    ):
+        assert call(ui, "/chat", body)[0] == expected
+    assert not trace.exists()
+
+    assert call(ui, "/chat", {"draft": draft, "messages": history}, auth=False)[0] == 401
+    assert call(ui, "/chat", {"draft": draft, "messages": history}, header=False)[0] == 403
+
+    response_file.write_text(
+        "```json\n"
+        + json.dumps(
+            {
+                "reply": "Added a verification step for pytest.",
+                "prompt": "## Task\nDeduplicate shared helpers.\n\n## Expected outcome\nClean refactor.",
+                "verification": "Run pytest and verify all tests pass.",
+            }
+        )
+        + "\n```"
+    )
+    status, data = call(ui, "/chat", {"draft": draft, "messages": history})
+    assert status == 200
+    assert data == {
+        "reply": "Added a verification step for pytest.",
+        "prompt": "## Task\nDeduplicate shared helpers.\n\n## Expected outcome\nClean refactor.",
+        "verification": "Run pytest and verify all tests pass.",
+    }
+    captured = json.loads(trace.read_text())
+    assert captured["files"] == []
+    assert captured["has_token"] is False
+    assert {"--no-tools", "--no-mcp", "--no-skills", "--no-context-files"} <= set(captured["args"])
+    assert "drafting-base" in captured["args"]
+    raw_message = captured["request"]["message"]
+    sent_payload = json.loads(raw_message.removeprefix("[SADOC_REPORT_ONLY]\n"))
+    assert sent_payload["draft"] == draft
+    assert sent_payload["conversation"] == history[:-1]
+    assert sent_payload["request"] == history[-1]["content"]
+
+    # Unchanged proposals and blank prompt strings are normalized to null.
+    response_file.write_text(
+        json.dumps(
+            {"reply": "Looks good already.", "prompt": "Find duplicates.", "verification": ""}
+        )
+    )
+    assert call(ui, "/chat", {"draft": draft, "messages": history}) == (
+        200,
+        {"reply": "Looks good already.", "prompt": None, "verification": None},
+    )
+
+    response_file.write_text(
+        "```JSON\r\n"
+        + json.dumps({"reply": "Just clarifying.", "prompt": "   ", "verification": None})
+        + "\r\n```"
+    )
+    assert call(ui, "/chat", {"draft": draft, "messages": history}) == (
+        200,
+        {"reply": "Just clarifying.", "prompt": None, "verification": None},
+    )
+
+    # Unreadable model output fails with 502.
+    response_file.write_text("not json at all")
+    assert call(ui, "/chat", {"draft": draft, "messages": history})[0] == 502
+
+
 def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     import shutil
     import subprocess
@@ -164,13 +265,18 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             };
         }
         calls.push([path, JSON.parse(opts.body)]);
-        if (path.endsWith("draft") || delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
+        if (path.endsWith("chat") || delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
         return {id: "saved"};
     };
     const {refresh, leave} = window.SadocRuns.init(root, null, api, String, () => active);
     await refresh();
     root.querySelector('[data-new]').click();
-    const el = (name) => root.querySelector('[name="'+name+'"]');
+    assert(root.querySelector(".run-editor-layout") && root.querySelector(".run-agent-panel"),
+           "missing two-column editor + prompt agent layout");
+    const form = root.querySelector("form.run-form");
+    const chatForm = root.querySelector("[data-chat-form]");
+    const el = (name) => form.elements.namedItem(name);
+    const chatInput = chatForm.elements.namedItem("message");
     // Dispatch a real DOM event and await its async handler, even when a test
     // deliberately resolves the mocked HTTP response after another action.
     function dispatch(element, property, action) {
@@ -184,65 +290,89 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
         assert(completion instanceof Promise, property + " did not start");
         return completion;
     }
-    function generate() {
-        const button = root.querySelector('[data-generate]');
-        return dispatch(button, "onclick", () => button.click());
+    function sendChat(text) {
+        chatInput.value = text;
+        chatInput.dispatchEvent(new Event("input"));
+        return dispatch(chatForm, "onsubmit", () => chatForm.requestSubmit());
     }
     function submit(button) {
-        const form = root.querySelector("form");
         return dispatch(form, "onsubmit", () => button ? button.click() : form.requestSubmit());
     }
-    el("description").value = "Check instructions";
     el("name").value = "Docs";
-    el("scopeMode").value = "selected";
-    el("scopeMode").dispatchEvent(new Event("change"));
+    root.querySelector('[data-scope-mode="selected"]').click();
     root.querySelector('[data-repository][value="org/one"]').click();
     el("repoSearch").value = "two";
     el("repoSearch").dispatchEvent(new Event("input"));
+    const enterEvent = new KeyboardEvent("keydown", {key: "Enter", cancelable: true});
+    el("repoSearch").dispatchEvent(enterEvent);
+    assert(enterEvent.defaultPrevented, "Enter in repo search did not prevent form submit");
     assert(root.querySelector('[data-repository][value="org/one"]').closest("label").hidden,
            "search did not filter the repository list");
     root.querySelector('[data-repository][value="org/two"]').click();
+    assert(root.querySelectorAll("[data-remove-repo]").length === 2, "selected repo chips missing");
     el("enabled").checked = false;
+    el("enabled").dispatchEvent(new Event("change"));
     await refresh();
     assert(el("name").value === "Docs", "background refresh discarded edits");
-    let request = generate();
-    pending.shift().ok({prompt:"generated"});
+
+    // First conversational turn: proposes prompt + verification without overwriting editor.
+    let request = sendChat("Check instructions and run tests");
+    pending.shift().ok({reply: "Drafted a prompt and verification.", prompt: "generated", verification: "pytest"});
     await request;
-    assert(el("prompt").value === "generated", "empty editor should accept draft");
-    request = generate();
+    assert(el("prompt").value === "", "chat silently overwrote editor before apply");
+    assert(calls.at(-1)[0].endsWith("chat") && calls.at(-1)[1].draft.name === "Docs", "chat payload missing draft");
+    const firstApply = root.querySelector("[data-apply]");
+    firstApply.click();
+    assert(firstApply.textContent === "Applied ✓", "applied mark missing");
+    assert(el("prompt").value === "generated" && el("verification").value === "pytest", "apply failed");
+    assert(root.querySelector("[data-verification-disclosure]").open, "verification disclosure did not open");
+
+    // Second turn: sees manual edit + conversation history, preserves manual edit until applied.
     el("prompt").value = "edited by hand";
     el("prompt").dispatchEvent(new Event("input"));
-    pending.shift().ok({prompt:"suggestion"});
+    assert(firstApply.textContent === "Apply to editor", "manual edit did not clear applied mark");
+    request = sendChat("Make it stricter");
+    const [, secondChat] = calls.at(-1);
+    assert(secondChat.draft.prompt === "edited by hand" && secondChat.messages.length === 3,
+           "follow-up turn missing history or latest draft");
+    pending.shift().ok({reply: "Tightened wording.", prompt: "suggestion", verification: null});
     await request;
     assert(el("prompt").value === "edited by hand", "manual edits overwritten");
-    root.querySelector('[data-apply]').click();
-    assert(el("prompt").value === "suggestion", "explicit replacement failed");
-    request = generate();
+    const applyButtons = root.querySelectorAll("[data-apply]");
+    assert(applyButtons.length === 2, "missing second turn proposal");
+    applyButtons[1].click();
+    assert(el("prompt").value === "suggestion" && el("verification").value === "pytest",
+           "explicit replacement failed or clobbered verification");
+
+    // Chat error preserves draft and conversation.
+    request = sendChat("One more tweak");
     pending.shift().fail(new Error("pi unavailable"));
     await request;
-    assert(el("prompt").value === "suggestion" && root.textContent.includes("pi unavailable"), "failure lost draft");
-    const olderRequest = generate();
-    const newerRequest = generate();
-    const older = pending.shift(), newer = pending.shift();
-    newer.ok({prompt:"newest"});
-    await newerRequest;
-    older.ok({prompt:"stale"});
-    await olderRequest;
-    root.querySelector('[data-apply]').click();
-    assert(el("prompt").value === "newest", "stale response used");
-    request = generate();
+    assert(el("prompt").value === "suggestion" && root.textContent.includes("pi unavailable"),
+           "failure lost draft");
+
+    // Navigation mid-chat discards stale response and unlocks composer on return.
+    request = sendChat("Refine while navigating");
     active = false;
     leave();
     active = true;
     await refresh();
-    pending.shift().ok({prompt:"left page"});
+    assert(!chatInput.readOnly, "composer remained locked after leaving mid-chat");
+    pending.shift().ok({reply: "left page", prompt: "left page", verification: null});
     await request;
-    assert(!root.textContent.includes("left page"), "navigation accepted stale draft");
-    assert(calls.every(([path]) => path.endsWith("draft")), "generation wrote to catalog");
+    assert(!root.textContent.includes("left page"), "navigation accepted stale chat response");
+    assert(calls.every(([path]) => path.endsWith("chat")), "chat wrote to catalog");
+
+    root.querySelector('[data-chat-clear]').click();
+    assert(root.querySelectorAll(".run-turn").length === 0 && !root.querySelector("[data-chat-empty]").hidden,
+           "clear did not reset conversation");
+
+    // Save flow + mid-save navigation + resubmit with committed ID.
     delaySave = true;
     request = submit();
     const [url, body] = calls.at(-1);
-    assert(url.endsWith("template") && body.fields.prompt === "newest" && body.fields.name === "Docs" &&
+    assert(url.endsWith("template") && body.fields.prompt === "suggestion" &&
+        body.fields.verification === "pytest" && body.fields.name === "Docs" &&
         body.fields.mode === "report" && !("enabled" in body.fields) && body.enabled === false &&
         body.scope.mode === "selected" && body.scope.repos.join() === "org/one,org/two", "wrong save");
     active = false;
@@ -253,7 +383,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     pending.shift().ok({id:"created"});
     await request;
     assert(el("prompt")?.value === "edited after returning", "previous save discarded the resumed editor");
-    const save = root.querySelector('[type="submit"]');
+    const save = form.querySelector('[type="submit"]');
     assert(!save.disabled, "previous save left the editor disabled");
     request = submit(save);
     assert(calls.at(-1)[1].id === "created", "resaving would create a duplicate run");
@@ -267,15 +397,66 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     delaySave = false;
     await submit(save);
     assert(calls.at(-1)[1].fields.prompt === "edited after returning", "resumed editor did not save edits");
+
+    // Built-in run editor omits the prompt agent panel and preserves scope.
     root.querySelector('[data-id="scan"] [data-edit]').click();
-    assert(el("scopeMode").value === "all" && el("enabled").checked &&
+    assert(!root.querySelector(".run-agent-panel"), "built-in run should not render prompt agent");
+    const scanForm = root.querySelector("form.run-form");
+    assert(scanForm.elements.namedItem("scopeMode").value === "all" && scanForm.elements.namedItem("enabled").checked &&
         root.querySelector('[data-repository][value="org/two"]').checked, "lost built-in scope");
     root.querySelector('[data-repository][value="org/one"]').click();
-    await submit();
+    await dispatch(scanForm, "onsubmit", () => scanForm.requestSubmit());
     const [builtInUrl, builtIn] = calls.at(-1);
     assert(builtInUrl.endsWith("template") && builtIn.id === "scan" && builtIn.enabled &&
         Object.keys(builtIn.fields).length === 0 && builtIn.scope.mode === "all" &&
         builtIn.scope.repos.join() === "org/one,org/two", "wrong built-in exceptions");
+
+    // Repository-local override mode: shared lock, verification-only unlock + partial apply.
+    const localRoot = document.createElement("section");
+    document.body.append(localRoot);
+    const localCalls = [];
+    const localApi = async (path, opts) => {
+        if (!opts) {
+            return {
+                runs: [{
+                    id: "docs", name: "Docs", builtin: false, enabled: true,
+                    prompt: "shared prompt", verification: "", mode: "report",
+                    allow_network: null, allow_containers: null,
+                    defaults: {prompt: "shared prompt", verification: "", mode: "report", allow_network: null, allow_containers: null},
+                    overrides: {},
+                }],
+                policy: {allow_network: true, allow_containers: false},
+            };
+        }
+        localCalls.push([path, JSON.parse(opts.body)]);
+        if (path.endsWith("chat")) return {reply: "Suggested both.", prompt: "new prompt", verification: "pytest -q"};
+        return {id: "docs"};
+    };
+    const localUi = window.SadocRuns.init(localRoot, "org/one", localApi, String, () => true);
+    await localUi.refresh();
+    localRoot.querySelector('[data-edit]').click();
+    const localForm = localRoot.querySelector("form.run-form");
+    const localChatForm = localRoot.querySelector("[data-chat-form]");
+    const localChatInput = localChatForm.elements.namedItem("message");
+    assert(localChatInput.disabled && localRoot.querySelector('[data-pub-mode="pr"]').disabled,
+           "shared fields should start locked in repo override mode");
+    const inheritVerification = localRoot.querySelector('[data-inherit="verification"]');
+    inheritVerification.checked = false;
+    inheritVerification.dispatchEvent(new Event("change"));
+    assert(!localChatInput.disabled, "unlocking verification did not enable prompt agent");
+    localChatInput.value = "Add pytest verification";
+    localChatInput.dispatchEvent(new Event("input"));
+    await dispatch(localChatForm, "onsubmit", () => localChatForm.requestSubmit());
+    localRoot.querySelector("[data-apply]").click();
+    assert(localForm.elements.namedItem("prompt").value === "shared prompt" &&
+        localForm.elements.namedItem("verification").value === "pytest -q",
+        "partial apply did not respect shared prompt lock");
+    await dispatch(localForm, "onsubmit", () => localForm.requestSubmit());
+    const [overrideUrl, overrideBody] = localCalls.at(-1);
+    assert(overrideUrl.endsWith("override") && overrideBody.repo === "org/one" &&
+        overrideBody.fields.verification === "pytest -q" && !("prompt" in overrideBody.fields),
+        "wrong repository override payload");
+
     document.querySelector("output").textContent = "passed";
 })().catch(err => document.querySelector("output").textContent = String(err));
 </script>

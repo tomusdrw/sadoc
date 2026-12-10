@@ -2013,6 +2013,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/config/save": "save",
             "/api/config/chat": "chat",
             "/api/runs/draft": "draft",
+            "/api/runs/chat": "run_chat",
             "/api/runs/template": "template",
             "/api/runs/override": "override",
         }.get(path)
