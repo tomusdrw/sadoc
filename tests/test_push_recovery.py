@@ -503,3 +503,21 @@ def test_transient_llm_outage_defers_quietly_without_failure_email(
     escalated_alert = project.worker.notify.call_args.args[0]
     assert escalated_alert.failure_context is None
     assert escalated_alert.incident_scope == "model server"
+
+    # Once the model responds on a cached-setup run (even if skipped), the incident resolves.
+    if not during_discovery:
+        claim = project.state.observe_incident(
+            escalated_alert.dedupe_key, "o/r", escalated_alert.incident_scope
+        )
+        project.state.finish_incident_delivery(escalated_alert.dedupe_key, claim, True)
+        monkeypatch.setattr(
+            project.session, "prompt", lambda self, text, **kw: TurnResult(text="ok", settled=True)
+        )
+        recovered = project.worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+        assert recovered.status == "skipped"
+        assert (
+            project.state.observe_incident(
+                escalated_alert.dedupe_key, "o/r", escalated_alert.incident_scope
+            )
+            is not None
+        )

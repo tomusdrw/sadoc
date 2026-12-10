@@ -60,12 +60,11 @@ assert.equal(big.code, 0, big.output);
 // An empty EOF on the helper socket returns an error and closes cleanly instead of stalling.
 const emptyReply = await run(`python3 -c '
 import os, socket
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5)
-s.connect(os.environ["SADOC_CONTAINER_SOCKET"])
-s.shutdown(socket.SHUT_WR)
-data = s.recv(4096)
-s.close()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    s.connect(os.environ["SADOC_CONTAINER_SOCKET"])
+    s.shutdown(socket.SHUT_WR)
+    data = s.recv(4096)
 print(data.decode())
 '`);
 assert.equal(emptyReply.code, 0, emptyReply.output);

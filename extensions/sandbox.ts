@@ -400,10 +400,10 @@ export function startContainerHelper(): void {
 	const server = createServer({ allowHalfOpen: true }, (conn) => {
 		const chunks: Buffer[] = [];
 		let total = 0;
-		let done = false;
-		const finishWith = (payload: { code: number; stdout: string; stderr: string }) => {
-			if (done) return;
-			done = true;
+		let readDone = false;
+		const finishReadError = (payload: { code: number; stdout: string; stderr: string }) => {
+			if (readDone) return;
+			readDone = true;
 			clearTimeout(readDeadline);
 			chunks.length = 0;
 			try {
@@ -416,42 +416,43 @@ export function startContainerHelper(): void {
 		// Bound the body read so a stalled or dribbling client cannot retain
 		// memory or hold an open socket indefinitely.
 		const readDeadline = setTimeout(() => {
-			finishWith({ code: 1, stdout: "", stderr: "sadoc: request timed out\n" });
+			finishReadError({ code: 1, stdout: "", stderr: "sadoc: request timed out\n" });
 		}, 15_000);
 		readDeadline.unref();
 		conn.on("data", (chunk: Buffer) => {
-			if (done) return;
+			if (readDone) return;
 			total += chunk.length;
 			if (total > 256 * 1024) {
-				finishWith({ code: 1, stdout: "", stderr: "sadoc: request too large\n" });
+				finishReadError({ code: 1, stdout: "", stderr: "sadoc: request too large\n" });
 				return;
 			}
 			chunks.push(chunk);
 		});
 		conn.on("end", () => {
-			clearTimeout(readDeadline);
-			if (done) return;
-			done = true;
-			if (chunks.length > 0) {
-				handleContainerRequest(conn, Buffer.concat(chunks));
-			} else {
-				try {
-					conn.once("finish", () => conn.destroy());
-					conn.end(JSON.stringify({ code: 1, stdout: "", stderr: "sadoc: broken request\n" }));
-				} catch {
-					conn.destroy();
-				}
+			if (readDone) return;
+			if (chunks.length === 0) {
+				finishReadError({ code: 1, stdout: "", stderr: "sadoc: broken request\n" });
+				return;
 			}
+			readDone = true;
+			clearTimeout(readDeadline);
+			const body = Buffer.concat(chunks);
+			chunks.length = 0;
+			handleContainerRequest(conn, body);
 		});
 		conn.on("close", () => {
 			clearTimeout(readDeadline);
-			done = true;
-			chunks.length = 0;
+			if (!readDone) {
+				readDone = true;
+				chunks.length = 0;
+			}
 		});
 		conn.on("error", () => {
 			clearTimeout(readDeadline);
-			done = true;
-			chunks.length = 0;
+			if (!readDone) {
+				readDone = true;
+				chunks.length = 0;
+			}
 			/* the agent went away mid-request */
 		});
 	});

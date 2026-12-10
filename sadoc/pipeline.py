@@ -2280,6 +2280,7 @@ class Worker:
                             read_only=True,
                         )
                         impact = assessment.text.strip()
+                        self.state.resolve_incidents(result.repo, "model server")
                         self.state.log(
                             "major-update impact assessment",
                             repo=result.repo,
@@ -2319,6 +2320,7 @@ class Worker:
                             MANIFESTS=", ".join(sorted({u.manifest for u in updates})),
                         )
                         bump_text = self._prompt(session, bump_prompt).text
+                        self.state.resolve_incidents(result.repo, "model server")
                         self.state.log(f"bump done: {bump_text[:400]}", repo=f"{owner}/{repo}")
                         result.changes = git.changed_files()
                     work_notes = bump_text
