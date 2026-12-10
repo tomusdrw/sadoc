@@ -168,6 +168,34 @@ def _revision(path: Path, raw: bytes | None) -> str:
     return digest.hexdigest()
 
 
+def _strip_json_fences(content: str) -> str:
+    content = content.strip()
+    if content.startswith("```") and content.endswith("```"):
+        header, sep, body = content.partition("\n")
+        if sep and header.strip().lower() in ("```", "```json"):
+            return body[:-3].strip()
+    return content
+
+
+def _validate_chat_messages(history: object, *, require_user: bool) -> list[dict[str, str]]:
+    if not isinstance(history, list) or len(history) > MAX_CHAT_MESSAGES:
+        raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation.")
+    turns: list[dict[str, str]] = []
+    for turn in history:
+        if (
+            not isinstance(turn, dict)
+            or turn.get("role") not in ("user", "assistant")
+            or not isinstance(turn.get("content"), str)
+            or not turn["content"].strip()
+            or len(turn["content"]) > MAX_MESSAGE_CHARS
+        ):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation message.")
+        turns.append({"role": turn["role"], "content": turn["content"]})
+    if require_user and (not turns or turns[-1]["role"] != "user"):
+        raise EditorError(HTTPStatus.BAD_REQUEST, "A user message is required.")
+    return turns
+
+
 class ConfigEditor:
     def __init__(self, path: Path, cfg: config.Config):
         self.path = path.absolute()
@@ -248,24 +276,10 @@ class ConfigEditor:
         _draft_bytes(text)
         history = body.get("messages")
         repair = body.get("repair", False)
-        if (
-            not isinstance(history, list)
-            or len(history) > MAX_CHAT_MESSAGES
-            or type(repair) is not bool
-        ):
+        if type(repair) is not bool:
             raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation.")
-        messages = [{"role": "system", "content": _INSTRUCTIONS}]
-        for turn in history:
-            if (
-                not isinstance(turn, dict)
-                or turn.get("role") not in ("user", "assistant")
-                or not isinstance(turn.get("content"), str)
-                or not 0 < len(turn["content"]) <= MAX_MESSAGE_CHARS
-            ):
-                raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid conversation message.")
-            messages.append({"role": turn["role"], "content": turn["content"]})
-        if not repair and (not history or history[-1]["role"] != "user"):
-            raise EditorError(HTTPStatus.BAD_REQUEST, "A user message is required.")
+        turns = _validate_chat_messages(history, require_user=not repair)
+        messages = [{"role": "system", "content": _INSTRUCTIONS}, *turns]
 
         previous = (self._read_bytes(self.path.resolve()) or b"").decode("utf-8", errors="replace")
         error = _validation_error(text, previous)
@@ -340,9 +354,7 @@ class ConfigEditor:
         try:
             if len(raw) > _MAX_COMPLETION_BYTES:
                 raise ValueError("oversized completion")
-            content = json.loads(raw)["choices"][0]["message"]["content"].strip()
-            if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
-                content = content.split("\n", 1)[1][:-3]
+            content = _strip_json_fences(json.loads(raw)["choices"][0]["message"]["content"])
             response = json.loads(content)
             reply, proposal = response["reply"], response["text"]
             if not isinstance(reply, str) or not reply.strip():
@@ -366,6 +378,17 @@ request needs one. Immediately before that section put the exact standalone
 line <!-- verification -->, even when the heading is in another language.
 Do not perform the task or decide publication, scheduling or sandbox settings."""
 
+_RUN_CHAT_INSTRUCTIONS = """You help the operator draft and refine a recurring repository task for Sadoc.
+Reply in the user's language. Return ONLY a JSON object with:
+- "reply": brief conversational response, explanation of changes, or clarifying question
+- "prompt": the complete proposed "Task and expected outcome" prompt (string), or null if discussing or asking a question
+- "verification": the complete proposed optional verification instructions (string), or null if unchanged or not needed
+The latest draft in the request is authoritative. Preserve the operator's intent and manual edits.
+When proposing a prompt, organize it concisely into Task and Expected outcome sections with headings in the user's language.
+Put verification instructions in the "verification" field rather than inside "prompt". Return "" for "verification" only if asked to clear it.
+Do not perform the task or decide publication, repository scope, scheduling or sandbox settings.
+The operator reviews proposals in the conversation and applies them to the form separately."""
+
 
 class RunEditor:
     def __init__(self, path: Path, cfg: config.Config):
@@ -377,6 +400,8 @@ class RunEditor:
     def handle(self, action: str, body: dict) -> dict:
         if action == "draft":
             return self._draft(body.get("description"))
+        if action == "run_chat":
+            return self._chat(body)
         key = body.get("id")
         if key is not None and not isinstance(key, str):
             raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run identifier.")
@@ -437,22 +462,9 @@ class RunEditor:
                 raise EditorError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         return {"id": key}
 
-    def _draft(self, description: object) -> dict:
-        if (
-            not isinstance(description, str)
-            or not len(description.strip()) > 0
-            or len(description) > MAX_MESSAGE_CHARS
-        ):
-            raise EditorError(HTTPStatus.BAD_REQUEST, "Describe the task in 1 to 4000 characters.")
-        if _contains_credentials(description, self.secret_names):
-            raise EditorError(
-                HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the description."
-            )
+    def _run_pi(self, instructions: str, message: str, *, busy_message: str):
         if not self.draft_lock.acquire(blocking=False):
-            raise EditorError(
-                HTTPStatus.CONFLICT,
-                "A draft is already being generated. Try again after it finishes.",
-            )
+            raise EditorError(HTTPStatus.CONFLICT, busy_message)
         try:
             with TemporaryDirectory(prefix="sadoc-draft-") as directory:
                 root = Path(directory)
@@ -474,11 +486,11 @@ class RunEditor:
                         "--no-context-files",
                         "--no-prompt-templates",
                         "--system-prompt",
-                        _RUN_DRAFT_INSTRUCTIONS,
+                        instructions,
                     ],
                 ) as session:
-                    result = session.prompt(
-                        description, report_only=True, idle_timeout=_DRAFT_IDLE_SECONDS
+                    return session.prompt(
+                        message, report_only=True, idle_timeout=_DRAFT_IDLE_SECONDS
                     )
         except PiInactivityTimeout:
             raise EditorError(
@@ -514,6 +526,23 @@ class RunEditor:
             raise EditorError(HTTPStatus.BAD_GATEWAY, message) from None
         finally:
             self.draft_lock.release()
+
+    def _draft(self, description: object) -> dict:
+        if (
+            not isinstance(description, str)
+            or not len(description.strip()) > 0
+            or len(description) > MAX_MESSAGE_CHARS
+        ):
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Describe the task in 1 to 4000 characters.")
+        if _contains_credentials(description, self.secret_names):
+            raise EditorError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "Remove credentials from the description."
+            )
+        result = self._run_pi(
+            _RUN_DRAFT_INSTRUCTIONS,
+            description,
+            busy_message="A draft is already being generated. Try again after it finishes.",
+        )
         prompt = result.text.strip()
         if len(prompt) > 16000:
             raise EditorError(
@@ -521,3 +550,70 @@ class RunEditor:
                 "The generated prompt exceeded 16000 characters. Try again with a narrower task.",
             )
         return {"prompt": prompt}
+
+    def _chat(self, body: dict) -> dict:
+        raw_draft = body.get("draft")
+        if not isinstance(raw_draft, dict) or set(raw_draft) - {"name", "prompt", "verification"}:
+            raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run draft.")
+        draft = {}
+        for key, limit in (("name", 160), ("prompt", 16000), ("verification", 16000)):
+            value = raw_draft.get(key, "")
+            if not isinstance(value, str) or len(value) > limit:
+                raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run draft.")
+            draft[key] = value
+
+        turns = _validate_chat_messages(body.get("messages"), require_user=True)
+
+        if any(_contains_credentials(value, self.secret_names) for value in draft.values()) or any(
+            _contains_credentials(turn["content"], self.secret_names) for turn in turns
+        ):
+            raise EditorError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "Remove credentials from the draft and conversation before contacting the agent.",
+            )
+
+        payload = json.dumps(
+            {
+                "draft": draft,
+                "conversation": turns[:-1],
+                "request": turns[-1]["content"],
+            },
+            ensure_ascii=False,
+        )
+        result = self._run_pi(
+            _RUN_CHAT_INSTRUCTIONS,
+            payload,
+            busy_message="The run prompt agent is already responding. Try again after it finishes.",
+        )
+        if result.stop_reason != "stop":
+            raise EditorError(HTTPStatus.BAD_GATEWAY, "The model returned an incomplete response.")
+        try:
+            response = json.loads(_strip_json_fences(result.text))
+            if not isinstance(response, dict):
+                raise ValueError("expected JSON object")
+            reply = response["reply"]
+            proposed_prompt = response.get("prompt")
+            proposed_verification = response.get("verification")
+            if not isinstance(reply, str) or not reply.strip():
+                raise ValueError("empty reply")
+            if proposed_prompt is not None:
+                if not isinstance(proposed_prompt, str) or len(proposed_prompt) > 16000:
+                    raise ValueError("invalid prompt proposal")
+                proposed_prompt = proposed_prompt.strip() or None
+            if proposed_verification is not None:
+                if not isinstance(proposed_verification, str) or len(proposed_verification) > 16000:
+                    raise ValueError("invalid verification proposal")
+                proposed_verification = proposed_verification.strip()
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
+            ) from None
+        return {
+            "reply": reply.strip()[:MAX_MESSAGE_CHARS],
+            "prompt": proposed_prompt if proposed_prompt != draft["prompt"].strip() else None,
+            "verification": (
+                proposed_verification
+                if proposed_verification != draft["verification"].strip()
+                else None
+            ),
+        }
