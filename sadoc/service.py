@@ -476,6 +476,19 @@ class Service:
         return True
 
 
+def _model_base_urls(cfg) -> tuple[str, ...]:
+    urls: list[str] = []
+    base_model = getattr(cfg, "base_model", None)
+    if getattr(base_model, "base_url", None):
+        urls.append(str(base_model.base_url))
+    models = getattr(cfg, "models", None)
+    if isinstance(models, dict):
+        for spec in models.values():
+            if getattr(spec, "base_url", None):
+                urls.append(str(spec.base_url))
+    return tuple(dict.fromkeys(urls))
+
+
 def serve(worker, *, config_path: Path | None = None):
     state = worker.state
     with state.path.with_name(state.path.name + ".serve.lock").open("a") as lock:
@@ -491,7 +504,23 @@ def serve(worker, *, config_path: Path | None = None):
         workspaces.recover(worker.cfg.workdir)
         queue = Queue(state.conn)
         queue.recover()
-        hub = ActivityHub() if worker.cfg.service.ui else None
+        secret_names = (
+            tuple(worker.cfg.notify_secret_names())
+            if hasattr(worker.cfg, "notify_secret_names")
+            else ()
+        )
+        base_urls = _model_base_urls(worker.cfg)
+        if isinstance(state, State):
+            state.recover_interrupted_pi_streams(secret_names=secret_names, extra_redact=base_urls)
+        hub = (
+            ActivityHub(
+                db_path=state.path,
+                secret_names=secret_names,
+                redacted_values=base_urls,
+            )
+            if worker.cfg.service.ui
+            else None
+        )
         ui_server: UIServer | None = None
         original_log = worker.log
         original_pi_handler = getattr(worker, "pi_event_handler", None)
