@@ -202,6 +202,8 @@ comment_signoff = "\n\n— Sadoc"
 # [repos."my-owner/my-repo"]
 # priority = 5  # Queue priority adjustment, -10 to 10 (default 0).
 # verify = "npm ci --no-audit && npm run typecheck && npm test"
+# minimum_release_age_days = 7  # Use 0 for immediate updates in this repo.
+# exempt_security_fixes = false  # Apply the wait to security fixes here too.
 # hold_major = ["npm:typescript"]  # Defer an incompatible major upgrade.
 #
 # [repos."other-repo"]

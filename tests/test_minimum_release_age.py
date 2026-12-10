@@ -19,9 +19,10 @@ from sadoc.state import State
         'exempt_security_fixes = "false"',
     ],
 )
-def test_invalid_scope(setting):
+@pytest.mark.parametrize("section", ["scope", 'repos."o/r"'])
+def test_invalid_policy(setting, section):
     with pytest.raises(ConfigError):
-        parse("[scope]\n" + setting)
+        parse(f"[{section}]\n" + setting)
 
 
 def test_age_and_first_observation(tmp_path, monkeypatch):
@@ -116,3 +117,47 @@ def test_action_age_follows_full_release_and_default_skips_lookup(tmp_path, monk
     cfg.minimum_release_age_days = 2
     assert worker.detect_repo("o", "r", "main") == []
     published.assert_called_once_with("action", "actions/checkout", "v5.1.1")
+
+
+def test_repo_overrides_resolve_each_setting_independently(tmp_path, monkeypatch):
+    cfg = parse("""
+        [scope]
+        minimum_release_age_days = 3
+        exempt_security_fixes = true
+        [repos.lib]
+        exempt_security_fixes = false
+        [repos."one/lib"]
+        minimum_release_age_days = 0
+        [repos."two/lib"]
+        minimum_release_age_days = 7
+        [repos."three/lib"]
+        exempt_security_fixes = true
+    """)
+    update = Update(
+        "one/lib",
+        "package.json",
+        "npm",
+        "pkg",
+        "deps",
+        "runtime",
+        "1.0.0",
+        "1.0.1",
+        "patch",
+        "1.0.0",
+    )
+    monkeypatch.setattr(detect, "detect_repo", lambda *a, **kw: [update])
+    published = Mock(return_value=datetime.fromtimestamp(100, UTC))
+    monkeypatch.setattr(registry, "release_time", published)
+    monkeypatch.setattr("time.time", lambda: 101)
+    worker = Worker(cfg, Mock(), State(tmp_path / "state.db"))
+    worker.adv_cache.advisories_for = Mock(
+        return_value=[{"ghsa": "A", "range": "< 1.0.1", "patched": "1.0.1"}]
+    )
+    assert worker.detect_repo("one", "lib", "main") == [update]
+    published.assert_not_called()
+    assert worker.detect_repo("two", "lib", "main") == []
+    assert worker.detect_repo("three", "lib", "main") == [update]
+    assert worker.detect_repo("other", "app", "main") == [update]
+    monkeypatch.setattr("time.time", lambda: 100 + 3 * 86400)
+    assert worker.detect_repo("other", "lib", "main") == [update]
+    assert worker.detect_repo("two", "lib", "main") == []

@@ -556,9 +556,10 @@ class Worker:
     # ------------------------------------------------------------- detect
     def detect_repo(self, owner: str, repo: str, branch: str) -> list[Update]:
         key = f"{owner}/{repo}"
-        overrides = self.cfg.repos.get(key, {})
-        legacy = self.cfg.repos.get(repo, {})
-        holds = set(overrides.get("hold_major", legacy.get("hold_major", ())))
+        overrides = self.cfg.repos.get(repo, {}) | self.cfg.repos.get(key, {})
+        holds = set(overrides.get("hold_major", ()))
+        days = overrides.get("minimum_release_age_days", self.cfg.minimum_release_age_days)
+        exempt = overrides.get("exempt_security_fixes", self.cfg.exempt_security_fixes)
         updates = detect.detect_repo(
             self.gh,
             owner,
@@ -577,12 +578,11 @@ class Worker:
                     repo=key,
                     level="warning",
                 )
-            elif self._release_is_eligible(update):
+            elif self._release_is_eligible(update, days, exempt):
                 selected.append(update)
         return selected
 
-    def _release_is_eligible(self, update: Update) -> bool:
-        days = self.cfg.minimum_release_age_days
+    def _release_is_eligible(self, update: Update, days: int, exempt_security_fixes: bool) -> bool:
         if days == 0:
             return True
         source, name = registry.registry_target(update.ecosystem, update.name)
@@ -593,7 +593,7 @@ class Worker:
         since = published.timestamp() if published else first_seen
         if now - since >= days * 86400:
             return True
-        if not self.cfg.exempt_security_fixes:
+        if not exempt_security_fixes:
             return False
         current = _exact_current_version(update)
         if not current or semver.parse(current) is None:
@@ -1118,13 +1118,13 @@ class Worker:
                             report_only=True,
                             stage="discover-report",
                         )
-                for field, key in (
+                for label, key in (
                     ("SETUP", "setup_command"),
                     ("PREREQUISITES", "prerequisites"),
                     ("CI_ONLY", "ci_only"),
                     ("NOTES", "notes"),
                 ):
-                    result[key] = _report_value(fields.get(field, ""), shell=field == "SETUP")
+                    result[key] = _report_value(fields.get(label, ""), shell=label == "SETUP")
                 command = _report_value(fields.get("VERIFY", ""), shell=True)
                 if node_recovery and previous:
                     command = previous["verify_command"]

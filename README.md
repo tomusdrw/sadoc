@@ -397,6 +397,19 @@ by default and requires an advisory affecting the installed version or an exact 
 with a patched version reached by the proposed update. Set `exempt_security_fixes`
 to `false` to apply the wait to security fixes too.
 
+Either setting can be overridden independently for a repository. For example,
+to wait seven days for routine updates in one repo and inherit the global
+security exemption:
+
+```toml
+[repos."my-owner/my-repo"]
+minimum_release_age_days = 7
+```
+
+For each setting, Sadoc checks the owner-qualified entry first, then the legacy
+repository-name entry, then `[scope]`. An explicit age of `0` disables the wait
+for that repo.
+
 PR tables show the target release date in UTC. An unavailable publication date appears as
 `Unknown`, including for Docker tags without an original publication timestamp.
 
