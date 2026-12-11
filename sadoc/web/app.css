@@ -645,6 +645,15 @@ html[data-theme="dark"] .masthead-mark {
   background: var(--paper-raised);
 }
 
+.config-reference { display: block; margin-top: 12px; }
+.config-reference summary { cursor: pointer; font-weight: 600; }
+.config-reference .config-help { margin: 10px 0; }
+.config-reference details { border-top: 1px solid var(--rule); padding: 6px 0; }
+.config-reference details summary, .config-reference dt { font-family: var(--font-mono); }
+.config-reference dl { margin: 8px 0; }
+.config-reference dt { font-weight: 600; overflow-wrap: anywhere; }
+.config-reference dd { margin: 2px 0 10px; }
+
 .config-panel-head, .config-actions {
   display: flex;
   align-items: center;

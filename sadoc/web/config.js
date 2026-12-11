@@ -101,6 +101,37 @@
       }
     }
 
+    function isRecord(value) {
+      return value !== null && typeof value === "object" && !Array.isArray(value);
+    }
+
+    function showReference(reference) {
+      const container = $("config-reference-sections");
+      container.textContent = "";
+      const sections = isRecord(reference) ? Object.entries(reference) : [];
+      const available = sections.length > 0 && sections.every(([, settings]) =>
+        isRecord(settings) && Object.values(settings).every((description) => typeof description === "string")
+      );
+      $("config-reference").classList.toggle("hidden", !available);
+      if (!available) return;
+
+      for (const [section, settings] of sections) {
+        const group = document.createElement("details");
+        const heading = document.createElement("summary");
+        heading.textContent = section === "top level" ? "Top level" : `[${section}]`;
+        const list = document.createElement("dl");
+        for (const [key, description] of Object.entries(settings)) {
+          const term = document.createElement("dt");
+          term.textContent = key;
+          const definition = document.createElement("dd");
+          definition.textContent = description;
+          list.append(term, definition);
+        }
+        group.append(heading, list);
+        container.append(group);
+      }
+    }
+
     async function load(force = false) {
       if (busy || (revision !== null && !force)) return;
       if (editor.value !== savedText && !window.confirm("Discard your draft and reload from disk?")) return;
@@ -113,6 +144,7 @@
         if (typeof data?.text !== "string" || typeof data.revision !== "string" || typeof data.writable !== "boolean") {
           throw new Error("Unexpected configuration response.");
         }
+        showReference(data.reference);
         revision = data.revision;
         editor.value = data.text;
         paint();

@@ -471,7 +471,7 @@ sqlite3 ~/.sadoc/state.db \
 
 ## Configuration
 
-See [`config.example.toml`](config.example.toml) for the annotated reference. The
+In the status UI, open **Configuration → Configuration reference** to browse the settings by TOML section. The configuration agent uses the same reference and your current draft to explain a setting or propose an edit. You review and save proposed changes in the editor. For a starting file, copy [the annotated example](config.example.toml). The
 options that matter most:
 
 | Option | Meaning |
