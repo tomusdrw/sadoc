@@ -1,6 +1,7 @@
 """HTTP contract for configuration edits and model-proposed repairs."""
 
 import json
+import subprocess
 import threading
 import time
 import urllib.error
@@ -203,6 +204,45 @@ def test_chat_reports_model_failure(monkeypatch, failure, status, diagnostic):
         _request_completion(ModelSpec(), [{"role": "user", "content": "Help"}])
     assert caught.value.status == status
     assert diagnostic in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"startup message\n{}",
+        b"null",
+        b'{"reply": "ok"}',
+        b'{"reply": "ok", "text": []}',
+        b'{"error": "failure", "status": "invalid"}',
+        b'{"error": [], "status": 504}',
+        b'{"error": "failure", "status": 200}',
+    ],
+)
+def test_invalid_child_output_returns_bad_gateway(tmp_path, monkeypatch, output):
+    child = subprocess.CompletedProcess([], 0, stdout=output)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: child)
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    with pytest.raises(EditorError, match="unreadable response") as caught:
+        editor._complete([])
+    assert caught.value.status == 502
+
+
+def test_child_crash_logs_redacted_diagnostic(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("MODEL_API_KEY", "example-secret-value")
+
+    def crash(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            1, [], stderr=b"TypeError: could not process example-secret-value"
+        )
+
+    monkeypatch.setattr(subprocess, "run", crash)
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    with pytest.raises(EditorError, match="request failed") as caught:
+        editor._complete([])
+    assert caught.value.status == 502
+    assert "TypeError: could not process [REDACTED]" in caplog.text
+    assert "example-secret-value" not in caplog.text
+    assert "TypeError" not in str(caught.value)
 
 
 def test_chat_deadline_closes_trickling_response_and_allows_retry(tmp_path, model, monkeypatch):

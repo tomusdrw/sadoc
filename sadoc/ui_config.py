@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -36,6 +37,7 @@ from .piworker import (
 )
 from .run_catalog import RunCatalog
 from .sanitize import contains_credentials as _contains_credentials
+from .sanitize import redact_secrets
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CHAT_MESSAGES = 12
@@ -325,14 +327,46 @@ class ConfigEditor:
             )
         except subprocess.TimeoutExpired:
             raise _config_model_timeout() from None
-        except (OSError, subprocess.CalledProcessError):
+        except subprocess.CalledProcessError as exc:
+            diagnostic = redact_secrets(
+                (exc.stderr or b"").decode(errors="replace"), secret_names=self.secret_names
+            )
+            logging.getLogger(__name__).error(
+                "Configuration agent exited with code %s: %s", exc.returncode, diagnostic[-4096:]
+            )
             raise EditorError(
                 HTTPStatus.BAD_GATEWAY, "The configuration agent request failed."
             ) from None
-        answer = json.loads(result.stdout)
-        if "error" in answer:
-            raise EditorError(HTTPStatus(answer["status"]), answer["error"])
-        return answer["reply"], answer["text"]
+        except OSError:
+            logging.getLogger(__name__).exception("Could not start the configuration agent")
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The configuration agent request failed."
+            ) from None
+        try:
+            answer = json.loads(result.stdout)
+            if not isinstance(answer, dict):
+                raise ValueError("invalid agent response")
+            if "error" in answer:
+                status, message = answer["status"], answer["error"]
+                if type(status) is not int or status not in (502, 504):
+                    raise ValueError("invalid agent status")
+                if not isinstance(message, str) or not message.strip():
+                    raise ValueError("invalid agent error")
+                raise EditorError(HTTPStatus(status), message)
+            return _completion_fields(answer)
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The configuration agent returned an unreadable response."
+            ) from None
+
+
+def _completion_fields(answer: dict) -> tuple[str, str | None]:
+    reply, proposal = answer["reply"], answer["text"]
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("empty reply")
+    if proposal is not None and not isinstance(proposal, str):
+        raise ValueError("invalid proposal")
+    return reply.strip()[:MAX_MESSAGE_CHARS], proposal
 
 
 def _config_model_timeout() -> EditorError:
@@ -381,13 +415,7 @@ def _request_completion(model: config.ModelSpec, messages: list[dict]) -> tuple[
         if len(raw) > _MAX_COMPLETION_BYTES:
             raise ValueError("oversized completion")
         content = _strip_json_fences(json.loads(raw)["choices"][0]["message"]["content"])
-        response = json.loads(content)
-        reply, proposal = response["reply"], response["text"]
-        if not isinstance(reply, str) or not reply.strip():
-            raise ValueError("empty reply")
-        if proposal is not None and not isinstance(proposal, str):
-            raise ValueError("invalid proposal")
-        return reply.strip()[:MAX_MESSAGE_CHARS], proposal
+        return _completion_fields(json.loads(content))
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
         raise EditorError(
             HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
