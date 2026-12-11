@@ -6,6 +6,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -43,7 +44,11 @@ def model():
             assert self.path == "/v1/chat/completions"
             assert self.headers.get("Authorization") is None
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            content = json.dumps(replies.pop(0))
+            reply = replies.pop(0)
+            if isinstance(reply, HTTPStatus):
+                self.send_error(reply)
+                return
+            content = json.dumps(reply)
             body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
             self.send_response(200)
             self.end_headers()
@@ -225,6 +230,29 @@ def test_invalid_child_output_returns_bad_gateway(tmp_path, monkeypatch, output)
     with pytest.raises(EditorError, match="unreadable response") as caught:
         editor._complete([])
     assert caught.value.status == 502
+
+
+@pytest.mark.parametrize(
+    ("model_status", "editor_status", "message"),
+    [
+        (
+            HTTPStatus.GATEWAY_TIMEOUT,
+            504,
+            "The model endpoint reported a timeout (HTTP 504). Try again.",
+        ),
+        (HTTPStatus.SERVICE_UNAVAILABLE, 502, "The model endpoint returned HTTP 503."),
+    ],
+)
+def test_chat_relays_child_error_to_http_client(
+    editor, model, model_status, editor_status, message
+):
+    url, _ = editor
+    _, _, replies = model
+    replies.append(model_status)
+    body = {"text": "", "messages": [{"role": "user", "content": "Help"}]}
+    status, result = call(url, "/api/config/chat", body)
+    assert status == editor_status
+    assert result["error"] == message
 
 
 def test_child_crash_logs_redacted_diagnostic(tmp_path, monkeypatch, caplog):
