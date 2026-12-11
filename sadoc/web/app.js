@@ -304,7 +304,7 @@
       }
       if (!resp.ok) {
         const error = await resp.json().catch(() => ({}));
-        throw new Error(error.error || `HTTP ${resp.status}`);
+        throw Object.assign(new Error(error.error || `HTTP ${resp.status}`), {status: resp.status});
       }
       return await resp.json();
     } finally {

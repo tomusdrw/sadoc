@@ -255,6 +255,28 @@ def test_chat_relays_child_error_to_http_client(
     assert result["error"] == message
 
 
+def test_configuration_conversation_keeps_model_timeout(editor, model):
+    url, _ = editor
+    _, _, replies = model
+    replies.append(HTTPStatus.GATEWAY_TIMEOUT)
+    endpoint = "/api/config/conversation"
+    status, transcript = call(url, endpoint, {"text": "", "message": "Help"})
+    assert status == 200
+    turn_id = transcript["turns"][0]["id"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status, transcript = call(url, endpoint)
+        assert status == 200
+        (turn,) = transcript["turns"]
+        if turn["error"]:
+            assert turn["id"] == turn_id
+            assert turn["error"] == "The model endpoint reported a timeout (HTTP 504). Try again."
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("The background model timeout did not reach the conversation")
+
+
 def test_child_crash_logs_redacted_diagnostic(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("MODEL_API_KEY", "example-secret-value")
 
@@ -390,3 +412,134 @@ def test_reference_guides_chat_and_accepts_documented_overrides(editor, model):
     assert reference["scope"]["minimum_release_age_days"] in instructions
     assert reference['repos."owner/name"']["exempt_security_fixes"] in instructions
     assert path.read_text() == draft
+
+
+def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from test_ui_live_wire_browser import (
+        _close_chromium,
+        _find_chromium,
+        _launch_chromium_page,
+        _short_temp_base,
+    )
+
+    browser = _find_chromium()
+    if not browser:
+        pytest.skip("Chromium is required for the conversation reload test")
+    started, finish = threading.Event(), threading.Event()
+
+    def respond(self, messages):
+        started.set()
+        assert finish.wait(15)
+        return "Use two workers.", "[run]\nworkers = 2"
+
+    monkeypatch.setattr(ConfigEditor, "_complete", respond)
+    url, path = editor
+    with TemporaryDirectory(prefix="sd-chat-", dir=_short_temp_base()) as profile:
+        proc, page = _launch_chromium_page(browser, Path(profile))
+        try:
+            page._send_cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": "delete URLSearchParams.prototype.size"},
+            )
+            page.navigate(url)
+            page.evaluate(
+                'fetch("/api/auth", {method:"POST", headers:{"Content-Type":"application/json"},'
+                f'body:JSON.stringify({{token:"{TOKEN}"}})}})'
+            )
+            page.navigate(url)
+            open_config = """document.querySelector('.index-tab[data-view="config"]').click()"""
+            page.evaluate(open_config)
+            page.wait_for('!document.querySelector("#config-message").disabled')
+            page.evaluate("""
+                const input = document.querySelector("#config-message");
+                input.value = "Change the worker count";
+                input.dispatchEvent(new Event("input"));
+            """)
+            for modifier in ["shiftKey", "isComposing"]:
+                assert page.evaluate(
+                    'input.dispatchEvent(new KeyboardEvent("keydown", '
+                    f'{{key:"Enter", cancelable:true, {modifier}:true}}))'
+                )
+            assert not started.is_set()
+            page.evaluate('input.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter"}))')
+            assert started.wait(3)
+            page.reload()
+            page.evaluate(open_config)
+            page.wait_for(
+                'document.querySelector("#config-messages").textContent.includes("worker count")'
+            )
+            assert page.evaluate('document.querySelector("#config-message").readOnly')
+            page.wait_for(
+                """performance.getEntriesByType("resource").some(({name}) => {
+                    const url = new URL(name);
+                    return url.pathname === "/api/config/conversation" && url.searchParams.get("known");
+                })"""
+            )
+            page.evaluate("""
+                const draft = document.querySelector("#config-text");
+                const original = draft.value;
+                draft.value = "[run]\\nworkers = 42";
+                draft.dispatchEvent(new Event("input"));
+                document.querySelector("#config-save").click();
+            """)
+            page.wait_for(
+                'document.querySelector("#config-status").textContent.includes("Automatic repair could not start")'
+            )
+            page.evaluate('draft.value = original; draft.dispatchEvent(new Event("input"));')
+            finish.set()
+            page.wait_for(
+                'document.querySelector("#config-messages").textContent.includes("Use two workers.")'
+            )
+            page.evaluate('document.querySelector("#config-messages button").click()')
+            assert (
+                page.evaluate('document.querySelector("#config-text").value')
+                == "[run]\nworkers = 2"
+            )
+            assert "workers = 1" in path.read_text()
+            assert page.exceptions == []
+        finally:
+            finish.set()
+            _close_chromium(proc, page)
+
+
+def test_rejected_secrets_never_enter_conversation(editor, monkeypatch):
+    url, path = editor
+    endpoint = "/api/config/conversation"
+    monkeypatch.setenv("SADOC_TEST_MAIL_CREDENTIAL", "test-mail-password")
+    for body in [
+        {"message": "test-mail-password", "text": path.read_text()},
+        {"message": "Review this", "text": "# test-mail-password"},
+    ]:
+        assert call(url, endpoint, body)[0] == 422
+    assert call(url, endpoint)[1]["turns"] == []
+
+
+def test_reopening_chat_db_recovers_completed_and_interrupted_turns(editor, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from sadoc.ui_chat import CHAT_SCHEMA
+
+    url, path = editor
+    with closing(sqlite3.connect(path.parent / "state.db")) as conn, conn:
+        conn.executescript(CHAT_SCHEMA)
+        conn.executemany(
+            "INSERT INTO editor_chat(scope,message,draft,result) VALUES('config', ?, '', ?)",
+            [("First", json.dumps({"reply": "Done", "text": None})), ("Second", None)],
+        )
+    status, transcript = call(url, "/api/config/conversation")
+    assert status == 200
+    first, second = transcript["turns"]
+    assert first["result"]["reply"] == "Done"
+    assert second["message"] == "Second" and "restarted" in second["error"]
+
+    monkeypatch.setattr("sadoc.ui_chat.CHAT_PAGE_SIZE", 1)
+    endpoint = "/api/config/conversation"
+    _, newest = call(url, endpoint)
+    assert newest["turns"] == [second] and newest["has_earlier"]
+    assert call(url, endpoint + "?known=" + newest["version"])[1] == {"unchanged": True}
+    _, earlier = call(url, endpoint + "?before=" + str(second["id"]))
+    assert earlier["turns"] == [first] and not earlier["has_earlier"]

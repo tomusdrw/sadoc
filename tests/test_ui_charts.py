@@ -698,6 +698,7 @@ const sandbox = {
 sandbox.window = sandbox;
 
 (async () => {
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "chat.js"), "utf8"), sandbox);
   vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
   vm.runInNewContext(appJs, sandbox, { filename: "app.js" });
   await new Promise((r) => setTimeout(r, 30));

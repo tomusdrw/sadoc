@@ -107,13 +107,17 @@
     let policy;
     let repos;
     let revision = 0;
-    let generation = 0;
     let pendingSave;
-    let cancelChat = null;
+    // A history entry survives reloads. A fresh navigation starts its own draft,
+    // including tabs opened from a page that already has an unsaved run.
+    const navigationType = performance.getEntriesByType("navigation")[0]?.type;
+    let draftId = navigationType === "reload" || navigationType === "back_forward"
+      ? history.state?.sadocRunDraft : null;
+    let refreshChat;
     const post = (action, data) => api("/api/runs/" + action, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Sadoc-Action": "config"},
       body: JSON.stringify(data),
-    }, (action === "draft" || action === "chat") ? (10 * 60 + 15) * 1000 : 15000);
+    });
     const option = (value, label, selected) =>
       `<option value="${esc(value)}"${selected === value ? " selected" : ""}>${esc(label)}</option>`;
 
@@ -136,7 +140,7 @@
         if (!active() || seq !== revision) return;
         policy = data.policy;
         repos = data.repos;
-        cancelChat = null;
+        refreshChat = null;
         root.classList.remove("is-editing");
         root.innerHTML = `<div class="run-list-head"><h3>Scheduled runs</h3>
           ${repo ? '<button type="button" class="tool-btn" data-jump="runs">Manage runs</button>' :
@@ -166,8 +170,13 @@
 
     function edit(run) {
       ++revision;
-      ++generation;
       let runId = run?.id ?? null;
+      if (!runId && !draftId) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        draftId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        history.replaceState({...history.state, sadocRunDraft: draftId}, "");
+      }
+      const conversationId = runId ?? draftId;
       const local = Boolean(repo);
       const builtin = Boolean(run?.builtin);
       const defaults = (local ? run.defaults : run) || {name: "", prompt: "", verification: "", mode: "report",
@@ -324,7 +333,8 @@
           <h4 class="run-agent-title" id="${fieldId("agent-title")}">Prompt agent</h4>
           <button type="button" class="inline-action" data-chat-clear hidden>Clear</button>
         </header>
-        <p class="config-help">Describe the task or ask for refinements. The agent sees your current draft. Keep credentials out of prompts.</p>
+        <p class="config-help">Describe the task or ask for refinements. The agent sees your current draft. Keep credentials out of prompts. Enter to send, Shift+Enter for a new line.</p>
+        <button type="button" class="inline-action" data-chat-earlier hidden>Load earlier messages</button>
         <div class="run-messages" data-chat-messages role="log" aria-label="Conversation">
           <p class="run-messages-empty" data-chat-empty>Paste rough notes or describe what Sadoc should check or change. Iterate over multiple turns and apply the proposed prompt when ready.</p>
         </div>
@@ -407,8 +417,7 @@
         input("verification").oninput = syncVerificationMeta;
       }
 
-      const updateAssistant = builtin ? null : setupChatAssistant(root, form, input, inherit, local, syncVerificationMeta);
-      cancelChat = updateAssistant;
+      const updateAssistant = builtin ? null : setupChatAssistant(root, form, input, local, syncVerificationMeta, conversationId);
 
       for (const key of keys) {
         const control = input(key);
@@ -464,8 +473,12 @@
             await post("override", {repo, id: runId, fields});
             Object.assign(run.overrides, fields);
           } else {
-            const result = await post("template", {id: runId, fields, enabled: input("enabled").checked, scope: getScope()});
+            const result = await post("template", {id: runId, draft_id: runId === null ? conversationId : undefined, fields, enabled: input("enabled").checked, scope: getScope()});
             runId = result.id;
+            if (draftId === conversationId) {
+              draftId = null;
+              history.replaceState({...history.state, sadocRunDraft: null}, "");
+            }
           }
           if (!active() || !form.isConnected || seq !== revision) return;
           root.replaceChildren();
@@ -482,7 +495,7 @@
       };
     }
 
-    function setupChatAssistant(container, form, input, inherit, local, syncVerificationMeta) {
+    function setupChatAssistant(container, form, input, local, syncVerificationMeta, conversationId) {
       const chatForm = container.querySelector("[data-chat-form]");
       const chatInput = chatForm.elements.namedItem("message");
       const chatSend = chatForm.querySelector("[data-chat-send]");
@@ -493,8 +506,8 @@
       const promptEl = input("prompt");
       const verificationEl = input("verification");
       const verificationDisclosure = form.querySelector("[data-verification-disclosure]");
-      const history = [];
-      let busy = false;
+      let hasTurns = false;
+      let busy = true;
 
       function setStatus(text, error = false, isBusy = false) {
         chatStatus.textContent = text;
@@ -513,7 +526,7 @@
         chatInput.disabled = locked;
         chatInput.readOnly = busy;
         chatSend.disabled = busy || locked || !chatInput.value.trim();
-        clearBtn.hidden = history.length === 0 || busy;
+        clearBtn.hidden = !hasTurns || busy;
         for (const button of messagesEl.querySelectorAll("[data-apply]")) {
           button.disabled = busy;
         }
@@ -623,80 +636,54 @@
         }
 
         messagesEl.append(turn);
-        messagesEl.scrollTop = messagesEl.scrollHeight;
       }
 
-      clearBtn.onclick = () => {
-        if (busy) return;
-        history.length = 0;
-        for (const node of [...messagesEl.querySelectorAll(".run-turn")]) node.remove();
-        emptyEl.hidden = false;
-        setStatus("");
-        syncChatControls();
-      };
-
+      const chat = window.SadocChat.connect({
+        earlier: container.querySelector("[data-chat-earlier]"),
+        log: messagesEl,
+        request: (body, query) => {
+          const params = new URLSearchParams(query);
+          params.set("id", conversationId);
+          if (local) params.set("repo", repo);
+          const action = "conversation?" + params;
+          if (body === undefined) return api("/api/runs/" + action);
+          return post(action, body);
+        },
+        attached: () => form.isConnected,
+        status: setStatus,
+        controls: locked => { busy = locked; syncChatControls(); },
+        render: turns => {
+          messagesEl.replaceChildren(emptyEl);
+          hasTurns = turns.length > 0;
+          emptyEl.hidden = hasTurns;
+          for (const turn of turns) {
+            appendTurn("You", turn.message);
+            if (turn.error) appendTurn("Error", turn.error);
+            if (turn.result) appendTurn("Agent", turn.result.reply, turn.result);
+          }
+        },
+      });
+      clearBtn.onclick = () => chat.refresh({clear: true});
       promptEl.addEventListener("input", clearAppliedMarks);
       verificationEl.addEventListener("input", clearAppliedMarks);
-
       chatInput.oninput = syncChatControls;
-      chatInput.onkeydown = event => {
-        if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !chatSend.disabled) {
-          event.preventDefault();
-          chatForm.requestSubmit();
-        }
-      };
+      window.SadocChat.keyboard(chatInput, chatForm, chatSend);
 
       chatForm.onsubmit = async event => {
         event.preventDefault();
         const message = chatInput.value.trim();
         if (busy || (promptEl.disabled && verificationEl.disabled) || !message) return;
-        const seq = ++generation;
-        busy = true;
-        syncChatControls();
-        setStatus("The agent is responding…", false, true);
-        const requestTurn = {role: "user", content: message};
         const draft = {
           name: !local ? (input("name")?.value || "") : "",
           prompt: promptEl.value,
           verification: verificationEl.value,
         };
-        try {
-          const data = await post("chat", {
-            draft,
-            messages: [...history.slice(-10), requestTurn],
-          });
-          if (!active() || !form.isConnected || seq !== generation) return;
-          if (typeof data?.reply !== "string" || !data.reply.trim() ||
-              (data.prompt !== null && data.prompt !== undefined && typeof data.prompt !== "string") ||
-              (data.verification !== null && data.verification !== undefined && typeof data.verification !== "string")) {
-            throw Error("Unexpected agent response.");
-          }
-          history.push(requestTurn, {role: "assistant", content: data.reply});
-          if (history.length > 12) history.splice(0, history.length - 12);
-          appendTurn("You", message);
-          chatInput.value = "";
-          const proposal = (typeof data.prompt === "string" || typeof data.verification === "string")
-            ? {prompt: data.prompt ?? null, verification: data.verification ?? null}
-            : null;
-          appendTurn("Agent", data.reply, proposal);
-          setStatus("");
-        } catch (error) {
-          if (active() && form.isConnected && seq === generation) {
-            setStatus(error.message, true);
-          }
-        } finally {
-          if (seq === generation) {
-            busy = false;
-            if (active() && form.isConnected) syncChatControls();
-          }
-        }
-      };
-
-      return () => {
-        ++generation;
-        busy = false;
+        if (await chat.refresh({draft, message})) chatInput.value = "";
         syncChatControls();
       };
+      refreshChat = chat.refresh;
+      refreshChat();
+      return syncChatControls;
     }
 
     return {
@@ -704,13 +691,10 @@
         const save = root.querySelector('form.run-form [type="submit"]');
         if (!save) return list();
         save.disabled = pendingSave === save;
+        return refreshChat?.();
       },
       leave() {
         ++revision;
-        ++generation;
-        if (cancelChat) cancelChat();
-        const chatStatus = root.querySelector("[data-chat-status]");
-        if (chatStatus) chatStatus.textContent = "";
       },
     };
   }

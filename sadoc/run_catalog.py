@@ -195,7 +195,7 @@ class RunCatalog:
     def enabled(self, repo, key):
         return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)
 
-    def save_template(self, key, fields, *, enabled=None, scope=None):
+    def save_template(self, key, fields, *, enabled=None, scope=None, draft_id=None):
         builtin = key in BUILTINS
         _validate(
             fields,
@@ -218,8 +218,15 @@ class RunCatalog:
             ):
                 raise ValueError("Invalid repository scope")
             members = sorted({_repo_name(repo) for repo in scope["repos"]})
-        if key is None:
-            key = uuid.uuid4().hex
+        creating = key is None
+        if draft_id is not None and (
+            not creating
+            or not isinstance(draft_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", draft_id)
+        ):
+            raise ValueError("Invalid new run identifier")
+        if creating:
+            key = draft_id or uuid.uuid4().hex
         activation = {}
         if enabled is not None:
             activation["enabled"] = enabled
@@ -227,11 +234,15 @@ class RunCatalog:
             activation["scope_mode"] = scope["mode"]
         with self.conn:
             if not builtin:
-                self.conn.execute(
-                    """INSERT INTO run_templates(id,fields) VALUES (?,?)
-                       ON CONFLICT(id) DO UPDATE SET fields=excluded.fields""",
+                # A new editor already uses its future template ID for chat. A stale
+                # or repeated create must never overwrite a previously saved run.
+                conflict = "DO NOTHING" if creating else "DO UPDATE SET fields=excluded.fields"
+                inserted = self.conn.execute(
+                    "INSERT INTO run_templates(id,fields) VALUES (?,?) ON CONFLICT(id) " + conflict,
                     (key, json.dumps(fields)),
                 )
+                if not inserted.rowcount:
+                    raise ValueError("This draft was already saved. Open it from the Runs page.")
             if activation:
                 self.conn.execute(
                     """INSERT INTO run_activation(id,fields) VALUES (?,?)

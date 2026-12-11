@@ -53,6 +53,7 @@ from .state import (
     read_pi_stream_by_id,
     upsert_pi_stream,
 )
+from .ui_chat import EditorChats, run_chat_scope
 from .ui_config import MAX_REQUEST_BYTES, ConfigEditor, EditorError, RunEditor
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
@@ -63,6 +64,7 @@ _STATIC_FILES: dict[str, tuple[Path, str]] = {
     "/index.html": (_WEB_DIR / "index.html", "text/html; charset=utf-8"),
     "/assets/app.css": (_WEB_DIR / "app.css", "text/css; charset=utf-8"),
     "/assets/app.js": (_WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "/assets/chat.js": (_WEB_DIR / "chat.js", "application/javascript; charset=utf-8"),
     "/assets/runs.js": (_WEB_DIR / "runs.js", "application/javascript; charset=utf-8"),
     "/assets/config.js": (_WEB_DIR / "config.js", "application/javascript; charset=utf-8"),
     "/assets/charts.js": (_WEB_DIR / "charts.js", "application/javascript; charset=utf-8"),
@@ -2112,6 +2114,7 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.refresh_prs = refresh_prs
         self.request_run = request_run
         self.config_editor = config_editor
+        self.chats = EditorChats(reader.db_path)
         self.run_editor = RunEditor(reader.db_path, reader.cfg)
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
@@ -2407,6 +2410,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_sse(query)
             return
 
+        if path in ("/api/config/conversation", "/api/runs/conversation"):
+            self._handle_config("conversation", head_only=head_only)
+            return
+
         if path == "/api/runs":
             self._handle_config("list", repo=self._str_param(query, "repo"), head_only=head_only)
             return
@@ -2622,7 +2629,23 @@ class _Handler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN,
                     "Remote configuration access requires a UI token or a configured trusted proxy.",
                 )
-            if action == "list":
+            if action in ("conversation", "send_turn"):
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+                if parsed.path.startswith("/api/config/"):
+                    if editor is None:
+                        raise EditorError(HTTPStatus.NOT_FOUND, "Configuration editor unavailable.")
+                    scope = "config"
+                else:
+                    scope = run_chat_scope(
+                        self._str_param(query, "id"), self._str_param(query, "repo")
+                    )
+                    editor = self.server.run_editor
+            if action == "conversation":
+                result = self.server.chats.read(
+                    scope, self._str_param(query, "known"), self._int_param(query, "before", 0)
+                )
+            elif action == "list":
                 result = self.server.run_editor.handle("list", {"repo": repo})
             elif action == "read":
                 result = editor.read()
@@ -2640,7 +2663,9 @@ class _Handler(BaseHTTPRequestHandler):
                     raise EditorError(
                         HTTPStatus.BAD_REQUEST, "Invalid configuration request."
                     ) from None
-                if action == "save":
+                if action == "send_turn":
+                    result = self.server.chats.submit(scope, editor, body)
+                elif action == "save":
                     result = editor.save(body)
                 elif action == "chat":
                     result = editor.chat(body)
@@ -2688,6 +2713,8 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         config_action = {
+            "/api/config/conversation": "send_turn",
+            "/api/runs/conversation": "send_turn",
             "/api/config/save": "save",
             "/api/config/chat": "chat",
             "/api/runs/draft": "draft",

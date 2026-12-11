@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 from http import HTTPStatus
 from http.client import HTTPException
 from pathlib import Path
@@ -257,6 +258,9 @@ class ConfigEditor:
                 temporary.unlink(missing_ok=True)
 
     def chat(self, body: dict) -> dict:
+        return self.prepare_chat(body)()
+
+    def prepare_chat(self, body: dict):
         text = body.get("text")
         _draft_bytes(text)
         history = body.get("messages")
@@ -292,6 +296,9 @@ class ConfigEditor:
                 ),
             }
         )
+        return partial(self._finish_chat, messages, previous, text, repair)
+
+    def _finish_chat(self, messages, previous, text, repair):
         if not self.chat_lock.acquire(blocking=False):
             raise EditorError(HTTPStatus.CONFLICT, "The configuration agent is already responding.")
         try:
@@ -455,7 +462,7 @@ class RunEditor:
         if action == "draft":
             return self._draft(body.get("description"))
         if action == "run_chat":
-            return self._chat(body)
+            return self.prepare_chat(body)()
         key = body.get("id")
         if key is not None and not isinstance(key, str):
             raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run identifier.")
@@ -506,7 +513,11 @@ class RunEditor:
                         raise ValueError("Choose a schedule and repository scope for this run.")
                     return {
                         "id": catalog.save_template(
-                            key, fields, enabled=body["enabled"], scope=body["scope"]
+                            key,
+                            fields,
+                            enabled=body["enabled"],
+                            scope=body["scope"],
+                            draft_id=body.get("draft_id"),
                         )
                     }
                 if isinstance(fields, dict) and "enabled" in fields:
@@ -605,7 +616,7 @@ class RunEditor:
             )
         return {"prompt": prompt}
 
-    def _chat(self, body: dict) -> dict:
+    def prepare_chat(self, body: dict):
         raw_draft = body.get("draft")
         if not isinstance(raw_draft, dict) or set(raw_draft) - {"name", "prompt", "verification"}:
             raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run draft.")
@@ -634,6 +645,9 @@ class RunEditor:
             },
             ensure_ascii=False,
         )
+        return partial(self._finish_chat, payload, draft)
+
+    def _finish_chat(self, payload, draft):
         result = self._run_pi(
             _RUN_CHAT_INSTRUCTIONS,
             payload,

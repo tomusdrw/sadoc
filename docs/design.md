@@ -799,15 +799,19 @@ rule stores inclusions. The instance enabled flag gates either rule. Saving the
 template, flag and repository selection uses one SQLite transaction and preserves
 repository-specific prompt, verification and sandbox overrides.
 
-The run editor pairs the form with a right-hand conversational Prompt agent
-(`POST /api/runs/chat`, alongside legacy single-turn `POST /api/runs/draft`),
-mirroring the Configuration page's `ConfigEditor.chat` layout. `RunEditor._chat`
-runs an isolated, tool-free `PiSession` against `base_model` with scrubbed
-credentials, empty workspace, and no network or containers; it validates both
-draft fields and conversation history for credentials before invoking `pi`,
-shares `draft_lock` to serialize requests, and never mutates the catalog or
-overwrites form inputs until the operator explicitly clicks `Apply to editor`
-and saves.
+The Configuration and Runs editors post messages to their respective
+`/conversation` endpoints. Sadoc validates the input, records the turn in
+SQLite, and processes it independently of the HTTP connection. Reopening the
+editor loads the most recent 25 turns. Earlier messages and proposals remain
+available in pages until the operator clears the conversation. While a turn is
+pending, the editor polls for its result. Each new-run editor allocates a run ID
+and keeps it across reloads. The first save uses that ID, so a pending reply
+stays with its run. Each repository override has its own conversation.
+
+The run prompt agent uses an isolated, tool-free `PiSession` with the base
+model, a scrubbed environment and an empty workspace. The operator chooses
+**Apply to editor** to use a proposal and **Save** to commit it. The synchronous
+`/api/runs/chat` and single-turn `/api/runs/draft` endpoints remain available.
 
 `RunCatalog.list(repo)` supplies the dashboard with the latest result.
 `RunCatalog.for_cycle(repo, cycle)` checks the specific work window when building
