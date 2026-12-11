@@ -1181,6 +1181,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         let badConfigBody = false;
         let configReference = {run: {workers: "Parallel workers."}};
         let hangChat = false;
+        const chatTimers = [];
         let hangRefresh = false;
 
         function makeOverview() {
@@ -1209,7 +1210,10 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
-          setTimeout: (callback, delay) => setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay),
+          setTimeout: (callback, delay) => {
+            if (hangChat) chatTimers.push(delay);
+            return setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay);
+          },
           clearTimeout,
           setInterval: () => 0,
           clearInterval: () => {},
@@ -1417,7 +1421,8 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           input.value = "Use two workers instead.";
           hangChat = true;
           await chat.dispatch("submit", { preventDefault() {} });
-          assert.match(elementsById.get("config-chat-status").textContent, /timed out/);
+          assert.equal(chatTimers[0], 15_000);
+          assert.match(elementsById.get("config-chat-status").textContent, /browser timed out after 15 seconds/i);
           assert.equal(input.value, "Use two workers instead.");
           assert.equal(elementsById.get("config-send").disabled, false);
           hangChat = false;

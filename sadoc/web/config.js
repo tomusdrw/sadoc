@@ -77,7 +77,8 @@
         options.headers = { "Content-Type": "application/json", "X-Sadoc-Action": "config" };
         options.body = JSON.stringify(body);
       }
-      const timer = setTimeout(() => controller.abort(), 15000);
+      // Conversation requests return snapshots while the model runs on the server.
+      const timer = setTimeout(() => controller.abort(), 15_000);
       try {
         const response = await fetch(path, options);
         if (response.status === 401) onUnauthorized();
@@ -94,7 +95,9 @@
         }
         return data;
       } catch (error) {
-        if (controller.signal.aborted) throw new Error("The request timed out. Try again.");
+        if (controller.signal.aborted) {
+          throw new Error("The browser timed out after 15 seconds waiting for Sadoc to respond.");
+        }
         throw error;
       } finally {
         clearTimeout(timer);
