@@ -23,7 +23,16 @@ _EXAMPLE = {
     "verification": "Repeat the documented installation in a clean environment and run "
     "the getting-started command, if provided.",
 }
-RUN_SCHEMA = """
+CHAT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS editor_chat (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, message TEXT NOT NULL,
+    draft TEXT, result TEXT, error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_editor_chat_scope ON editor_chat(scope,id);
+"""
+RUN_SCHEMA = (
+    CHAT_SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS run_templates (
     id TEXT PRIMARY KEY, fields TEXT NOT NULL
 );
@@ -44,6 +53,7 @@ CREATE TABLE IF NOT EXISTS custom_previews (
 );
 CREATE INDEX IF NOT EXISTS idx_custom_executions_cycle ON custom_executions(repo,cycle,id);
 """
+)
 
 
 _UPSERT_OVERRIDE = """
@@ -195,7 +205,7 @@ class RunCatalog:
     def enabled(self, repo, key):
         return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)
 
-    def save_template(self, key, fields, *, enabled=None, scope=None):
+    def save_template(self, key, fields, *, enabled=None, scope=None, adopt_chat=False):
         builtin = key in BUILTINS
         _validate(
             fields,
@@ -218,7 +228,8 @@ class RunCatalog:
             ):
                 raise ValueError("Invalid repository scope")
             members = sorted({_repo_name(repo) for repo in scope["repos"]})
-        if key is None:
+        creating = key is None
+        if creating:
             key = uuid.uuid4().hex
         activation = {}
         if enabled is not None:
@@ -226,6 +237,10 @@ class RunCatalog:
         if scope is not None:
             activation["scope_mode"] = scope["mode"]
         with self.conn:
+            if creating and adopt_chat:
+                self.conn.execute(
+                    "UPDATE editor_chat SET scope=? WHERE scope='run:'", ("run:" + key,)
+                )
             if not builtin:
                 self.conn.execute(
                     """INSERT INTO run_templates(id,fields) VALUES (?,?)

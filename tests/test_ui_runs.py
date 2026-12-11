@@ -272,16 +272,19 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     js = Path(__file__).resolve().parents[1] / "sadoc/web/runs.js"
     html = tmp_path / "test.html"
     html.write_text(
-        f'<main></main><output id="result">incomplete</output><script src="{js.as_uri()}"></script>'
+        f'<main></main><output id="result">incomplete</output><script src="{js.with_name("chat.js").as_uri()}"></script>'
+        f'<script src="{js.as_uri()}"></script>'
         + """
 <script>
 (async () => {
     const assert = (condition, message) => {if (!condition) throw Error(message)};
     const root = document.querySelector("main");
     const calls = [], pending = [];
+    let turns = [];
     let delaySave = false;
     let active = true;
     const api = async (path, opts) => {
+        if (path.includes("/conversation") && !opts) return {turns};
         if (!opts) {
             assert(path === "/api/runs", "global editor requested a repository");
             return {
@@ -291,7 +294,16 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             };
         }
         calls.push([path, JSON.parse(opts.body)]);
-        if (path.endsWith("chat") || delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
+        if (path.endsWith("conversation")) {
+            const {message, clear} = JSON.parse(opts.body);
+            if (clear) turns = [];
+            else {
+                const result = await new Promise((ok, fail) => pending.push({ok,fail}));
+                turns.push({id: turns.length + 1, message, result});
+            }
+            return {turns};
+        }
+        if (delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
         return {id: "saved"};
     };
     const {refresh, leave} = window.SadocRuns.init(root, null, api, String, () => active);
@@ -299,6 +311,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     root.querySelector('[data-new]').click();
     assert(root.querySelector(".run-editor-layout") && root.querySelector(".run-agent-panel"),
            "missing two-column editor + prompt agent layout");
+    await refresh();
     const form = root.querySelector("form.run-form");
     const chatForm = root.querySelector("[data-chat-form]");
     const el = (name) => form.elements.namedItem(name);
@@ -319,7 +332,11 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     function sendChat(text) {
         chatInput.value = text;
         chatInput.dispatchEvent(new Event("input"));
-        return dispatch(chatForm, "onsubmit", () => chatForm.requestSubmit());
+        const newline = new KeyboardEvent("keydown", {key:"Enter", shiftKey:true, cancelable:true});
+        assert(chatInput.dispatchEvent(newline), "Shift+Enter should insert a newline");
+        return dispatch(chatForm, "onsubmit", () => {
+            chatInput.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", cancelable:true}));
+        });
     }
     function submit(button) {
         return dispatch(form, "onsubmit", () => button ? button.click() : form.requestSubmit());
@@ -346,7 +363,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     pending.shift().ok({reply: "Drafted a prompt and verification.", prompt: "generated", verification: "pytest"});
     await request;
     assert(el("prompt").value === "", "chat silently overwrote editor before apply");
-    assert(calls.at(-1)[0].endsWith("chat") && calls.at(-1)[1].draft.name === "Docs", "chat payload missing draft");
+    assert(calls.at(-1)[0].endsWith("conversation") && calls.at(-1)[1].draft.name === "Docs", "chat payload missing draft");
     const firstApply = root.querySelector("[data-apply]");
     firstApply.click();
     assert(firstApply.textContent === "Applied ✓", "applied mark missing");
@@ -359,7 +376,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     assert(firstApply.textContent === "Apply to editor", "manual edit did not clear applied mark");
     request = sendChat("Make it stricter");
     const [, secondChat] = calls.at(-1);
-    assert(secondChat.draft.prompt === "edited by hand" && secondChat.messages.length === 3,
+    assert(secondChat.draft.prompt === "edited by hand" && secondChat.after === 1,
            "follow-up turn missing history or latest draft");
     pending.shift().ok({reply: "Tightened wording.", prompt: "suggestion", verification: null});
     await request;
@@ -377,19 +394,20 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     assert(el("prompt").value === "suggestion" && root.textContent.includes("pi unavailable"),
            "failure lost draft");
 
-    // Navigation mid-chat discards stale response and unlocks composer on return.
+    // A turn continues when the operator switches views.
     request = sendChat("Refine while navigating");
     active = false;
     leave();
     active = true;
     await refresh();
-    assert(!chatInput.readOnly, "composer remained locked after leaving mid-chat");
+    assert(chatInput.readOnly, "a second turn could start while the first was pending");
     pending.shift().ok({reply: "left page", prompt: "left page", verification: null});
     await request;
-    assert(!root.textContent.includes("left page"), "navigation accepted stale chat response");
-    assert(calls.every(([path]) => path.endsWith("chat")), "chat wrote to catalog");
+    assert(root.textContent.includes("left page") && !chatInput.readOnly, "navigation lost the reply");
+    assert(calls.every(([path]) => path.endsWith("conversation")), "chat wrote to catalog");
 
-    root.querySelector('[data-chat-clear]').click();
+    const clear = root.querySelector('[data-chat-clear]');
+    await dispatch(clear, "onclick", () => clear.click());
     assert(root.querySelectorAll(".run-turn").length === 0 && !root.querySelector("[data-chat-empty]").hidden,
            "clear did not reset conversation");
 
@@ -442,6 +460,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     document.body.append(localRoot);
     const localCalls = [];
     const localApi = async (path, opts) => {
+        if (path.includes("conversation?") && !opts) return {turns: []};
         if (!opts) {
             return {
                 runs: [{
@@ -455,12 +474,14 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             };
         }
         localCalls.push([path, JSON.parse(opts.body)]);
-        if (path.endsWith("chat")) return {reply: "Suggested both.", prompt: "new prompt", verification: "pytest -q"};
+        if (path.includes("conversation?")) return {turns: [{id: 1, message: "Add pytest verification",
+          result: {reply: "Suggested both.", prompt: "new prompt", verification: "pytest -q"}}]};
         return {id: "docs"};
     };
     const localUi = window.SadocRuns.init(localRoot, "org/one", localApi, String, () => true);
     await localUi.refresh();
     localRoot.querySelector('[data-edit]').click();
+    await localUi.refresh();
     const localForm = localRoot.querySelector("form.run-form");
     const localChatForm = localRoot.querySelector("[data-chat-form]");
     const localChatInput = localChatForm.elements.namedItem("message");
@@ -524,3 +545,69 @@ def test_custom_jobs_counted_and_searchable_in_queue(tmp_path):
     assert [job["kind"] for job in queue["items"]] == ["custom"]
     assert queue["summary"]["by_kind"]["custom"] == 1
     assert reader.overview()["counts"]["queue_by_kind"]["custom"] == 1
+
+
+def test_new_run_keeps_pending_conversation_when_saved(ui, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from sadoc.ui_config import RunEditor
+
+    release = threading.Event()
+    calls = []
+
+    def respond(self, instructions, payload, **kwargs):
+        calls.append(json.loads(payload))
+        assert release.wait(5)
+        return SimpleNamespace(stop_reason="stop", text='{"reply":"Ready","prompt":"Run tests"}')
+
+    monkeypatch.setattr(RunEditor, "_run_pi", respond)
+    endpoint = "/conversation"
+    body = {"message": "Draft the task", "draft": {}}
+    assert call(ui, endpoint, auth=False)[0] == 401
+    assert call(ui, endpoint, body, header=False)[0] == 403
+    try:
+        status, pending = call(ui, endpoint, body)
+        assert status == 200
+        turn = pending["turns"][0]
+        assert turn["message"] == body["message"] and turn["error"] is turn["result"] is None
+        assert call(ui, endpoint, body)[0] == 409
+        assert call(ui, endpoint, {"clear": True, "after": turn["id"]})[0] == 409
+        _, saved = call(
+            ui,
+            "/template",
+            {
+                "adopt_chat": True,
+                "fields": {"name": "Docs", "prompt": "Check docs"},
+                "enabled": False,
+                "scope": {"mode": "all", "repos": []},
+            },
+        )
+        saved_path = endpoint + "?id=" + saved["id"]
+        assert call(ui, endpoint)[1]["turns"] == []
+        assert call(ui, saved_path + "&repo=a/one")[1]["turns"] == []
+        assert call(ui, saved_path)[1] == pending
+        assert call(ui, saved_path + "&known=" + pending["version"])[1] == {"unchanged": True}
+    finally:
+        release.set()
+
+    def completed():
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            turns = call(ui, saved_path)[1]["turns"]
+            if turns[-1]["result"]:
+                return turns
+            time.sleep(0.01)
+        pytest.fail("No reply in the saved run's conversation")
+
+    assert completed()[0]["result"]["prompt"] == "Run tests"
+    assert call(ui, saved_path, {"clear": True})[0] == 409
+    assert call(ui, saved_path, {**body, "message": "Next", "after": turn["id"]})[0] == 200
+    latest = completed()[-1]["id"]
+    assert calls[-1]["conversation"] == [
+        {"role": "user", "content": "Draft the task"},
+        {"role": "assistant", "content": "Ready"},
+    ]
+    assert call(ui, saved_path, {"clear": True, "after": latest}) == (200, {"turns": []})
+    assert call(ui, saved_path)[1]["turns"] == []

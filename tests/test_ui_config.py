@@ -261,3 +261,107 @@ def test_reference_guides_chat_and_accepts_documented_overrides(editor, model):
     assert reference["scope"]["minimum_release_age_days"] in instructions
     assert reference['repos."owner/name"']["exempt_security_fixes"] in instructions
     assert path.read_text() == draft
+
+
+def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from test_ui_live_wire_browser import (
+        _close_chromium,
+        _find_chromium,
+        _launch_chromium_page,
+        _short_temp_base,
+    )
+
+    from sadoc.ui_config import ConfigEditor
+
+    browser = _find_chromium()
+    if not browser:
+        pytest.skip("Chromium is required for the conversation reload test")
+    started, finish = threading.Event(), threading.Event()
+
+    def respond(self, messages):
+        started.set()
+        assert finish.wait(15)
+        return "Use two workers.", "[run]\nworkers = 2"
+
+    monkeypatch.setattr(ConfigEditor, "_complete", respond)
+    url, path = editor
+    with TemporaryDirectory(prefix="sd-chat-", dir=_short_temp_base()) as profile:
+        proc, page = _launch_chromium_page(browser, Path(profile))
+        try:
+            page.navigate(url)
+            page.evaluate(
+                'fetch("/api/auth", {method:"POST", headers:{"Content-Type":"application/json"},'
+                f'body:JSON.stringify({{token:"{TOKEN}"}})}})'
+            )
+            page.navigate(url)
+            open_config = """document.querySelector('.index-tab[data-view="config"]').click()"""
+            page.evaluate(open_config)
+            page.wait_for('!document.querySelector("#config-message").disabled')
+            page.evaluate("""
+                const input = document.querySelector("#config-message");
+                input.value = "Change the worker count";
+                input.dispatchEvent(new Event("input"));
+            """)
+            for modifier in ["shiftKey", "isComposing"]:
+                assert page.evaluate(
+                    'input.dispatchEvent(new KeyboardEvent("keydown", '
+                    f'{{key:"Enter", cancelable:true, {modifier}:true}}))'
+                )
+            assert not started.is_set()
+            page.evaluate('input.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter"}))')
+            assert started.wait(3)
+            page.reload()
+            page.evaluate(open_config)
+            page.wait_for(
+                'document.querySelector("#config-messages").textContent.includes("worker count")'
+            )
+            assert page.evaluate('document.querySelector("#config-message").readOnly')
+            finish.set()
+            page.wait_for(
+                'document.querySelector("#config-messages").textContent.includes("Use two workers.")'
+            )
+            page.evaluate('document.querySelector("#config-messages button").click()')
+            assert (
+                page.evaluate('document.querySelector("#config-text").value')
+                == "[run]\nworkers = 2"
+            )
+            assert "workers = 1" in path.read_text()
+            assert page.exceptions == []
+        finally:
+            finish.set()
+            _close_chromium(proc, page)
+
+
+def test_rejected_secrets_never_enter_conversation(editor, monkeypatch):
+    url, path = editor
+    endpoint = "/api/config/conversation"
+    monkeypatch.setenv("SADOC_TEST_MAIL_CREDENTIAL", "test-mail-password")
+    for body in [
+        {"message": "test-mail-password", "text": path.read_text()},
+        {"message": "Review this", "text": "# test-mail-password"},
+    ]:
+        assert call(url, endpoint, body)[0] == 422
+    assert call(url, endpoint)[1]["turns"] == []
+
+
+def test_reopening_chat_db_recovers_completed_and_interrupted_turns(editor):
+    import sqlite3
+    from contextlib import closing
+
+    from sadoc.run_catalog import CHAT_SCHEMA
+
+    url, path = editor
+    with closing(sqlite3.connect(path.parent / "state.db")) as conn, conn:
+        conn.executescript(CHAT_SCHEMA)
+        conn.executemany(
+            "INSERT INTO editor_chat(scope,message,draft,result) VALUES('config', ?, '', ?)",
+            [("First", json.dumps({"reply": "Done", "text": None})), ("Second", None)],
+        )
+    status, transcript = call(url, "/api/config/conversation")
+    assert status == 200
+    first, second = transcript["turns"]
+    assert first["result"]["reply"] == "Done"
+    assert second["message"] == "Second" and "restarted" in second["error"]

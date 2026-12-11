@@ -1,0 +1,121 @@
+"""Durable conversations for the operator's configuration and run editors."""
+
+import json
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from http import HTTPStatus
+from threading import Lock, Thread
+
+from .run_catalog import CHAT_SCHEMA
+from .ui_config import EditorError
+
+
+def run_chat_scope(key, repo):
+    if not re.fullmatch(r"[\w-]{0,160}", key) or (
+        repo and (not key or not re.fullmatch(r"[\w.-]{1,100}/[\w.-]{1,100}", repo))
+    ):
+        raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run conversation.")
+    return f"repo:{repo.lower()}:{key}" if repo else "run:" + key
+
+
+class EditorChats:
+    def __init__(self, path):
+        self.path = path
+        self.ready = False
+        self.lock = Lock()
+
+    @contextmanager
+    def _connect(self):
+        with closing(sqlite3.connect(self.path, timeout=5)) as conn:
+            conn.row_factory = sqlite3.Row
+            with self.lock:
+                if not self.ready:
+                    conn.executescript(CHAT_SCHEMA)
+                    with conn:
+                        conn.execute(
+                            "UPDATE editor_chat SET error='Sadoc restarted before the agent finished.' "
+                            "WHERE result IS NULL AND error IS NULL"
+                        )
+                    self.ready = True
+            with conn:
+                yield conn
+
+    def read(self, scope, known=""):
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            last = conn.execute(
+                "SELECT id, result IS NOT NULL OR error IS NOT NULL AS finished FROM editor_chat "
+                "WHERE scope=? ORDER BY id DESC LIMIT 1",
+                (scope,),
+            ).fetchone()
+            version = f"{last['id']}.{last['finished']}" if last else "empty"
+            if version == known:
+                return {"unchanged": True}
+            rows = conn.execute(
+                "SELECT id,message,draft,result,error FROM editor_chat WHERE scope=? ORDER BY id",
+                (scope,),
+            )
+            return {
+                "version": version,
+                "turns": [
+                    {**row, "result": json.loads(row["result"]) if row["result"] else None}
+                    for row in rows
+                ],
+            }
+
+    def submit(self, scope, editor, body):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM editor_chat WHERE scope=? AND result IS NULL AND error IS NULL",
+                (scope,),
+            ).fetchone():
+                raise EditorError(HTTPStatus.CONFLICT, "The agent is already responding.")
+            latest = conn.execute(
+                "SELECT coalesce(MAX(id), 0) FROM editor_chat WHERE scope=?", (scope,)
+            ).fetchone()
+            if body.get("after", 0) != latest[0]:
+                raise EditorError(
+                    HTTPStatus.CONFLICT, "The conversation changed. Review the latest messages."
+                )
+            if body.get("clear") is True:
+                conn.execute("DELETE FROM editor_chat WHERE scope=?", (scope,))
+                return {"turns": []}
+            rows = conn.execute(
+                "SELECT message, result FROM editor_chat WHERE scope=? AND result IS NOT NULL "
+                "ORDER BY id DESC LIMIT 5",
+                (scope,),
+            ).fetchall()
+            messages = []
+            for row in reversed(rows):
+                messages.extend(
+                    [
+                        {"role": "user", "content": row["message"]},
+                        {"role": "assistant", "content": json.loads(row["result"])["reply"]},
+                    ]
+                )
+            message = body.get("message")
+            messages.append({"role": "user", "content": message})
+            # Validate the draft and messages, including credentials, before storing anything.
+            complete = editor.prepare_chat({**body, "messages": messages})
+            turn = conn.execute(
+                "INSERT INTO editor_chat(scope,message,draft) VALUES(?,?,?)",
+                (scope, message, body.get("text") if scope == "config" else None),
+            ).lastrowid
+        Thread(target=self._finish, args=(turn, complete), daemon=True).start()
+        return self.read(scope)
+
+    def _finish(self, turn, complete):
+        result = error = None
+        try:
+            result = json.dumps(complete())
+        except EditorError as exc:
+            error = str(exc)
+        except Exception:
+            error = "The agent could not finish this request."
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE editor_chat SET result=?, error=? WHERE id=? AND error IS NULL",
+                (result, error, turn),
+            )

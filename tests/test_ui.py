@@ -1115,6 +1115,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             value: "",
             children: [],
             append(...children) { this.children.push(...children); },
+            replaceChildren(...children) { this.children = children; },
             disabled: false,
             scrollTop: 0,
             scrollLeft: 0,
@@ -1175,6 +1176,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const savedTOML = "[run]\\nworkers = 1\\n";
         const invalidTOML = "[run]\\nworkers = 4\\n";
         const fixedTOML = "[run]\\nworkers = 3\\n";
+        const configTurns = [];
         const configError = "run.workers must be an integer from 1 to 3";
         let badConfigBody = false;
         let configReference = {run: {workers: "Parallel workers."}};
@@ -1248,7 +1250,8 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 }
                 return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: configReference }) };
               }
-              if (url === "/api/config/chat" && hangChat) {
+              if (url.endsWith("/conversation") && !payload) return {ok: true, json: async () => ({turns: configTurns})};
+              if (url.endsWith("/conversation") && hangChat) {
                 assert.ok(options.signal, "the chat request must be abortable");
                 return new Promise((resolve, reject) => {
                   options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
@@ -1257,9 +1260,12 @@ def test_ui_frontend_shortcuts_and_budget_meter():
               if (url === "/api/config/save" && payload.text === invalidTOML) {
                 return { ok: false, status: 422, json: async () => ({ error: configError, location: { line: 2, column: 1 } }) };
               }
-              const body = url === "/api/config/chat"
-                ? { reply: "Use three workers.", text: fixedTOML }
-                : { revision: "second" };
+              if (url.endsWith("/conversation")) {
+                configTurns.push({id: configTurns.length + 1, message: payload.message, draft: payload.text,
+                  result: {reply: "Use three workers.", text: fixedTOML}});
+                return {ok: true, json: async () => ({turns: configTurns})};
+              }
+              const body = { revision: "second" };
               return { ok: true, json: async () => body };
             }
             const body = url.startsWith("/api/overview")
@@ -1272,6 +1278,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         sandbox.window = sandbox;
 
         async function run() {
+          vm.runInNewContext(fs.readFileSync(path.join(webDir, "chat.js"), "utf8"), sandbox);
           vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
           vm.runInNewContext(js, sandbox, { filename: "app.js" });
           await new Promise((r) => setTimeout(r, 25));
@@ -1370,22 +1377,22 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           const editor = elementsById.get("config-editor");
           await editor.dispatch("submit", { preventDefault() {} });
           assert.deepEqual(configCalls.map((call) => call.url),
-            ["/api/config", "/api/config/save", "/api/config/chat"]);
-          assert.equal(configCalls[2].payload.repair, true);
-          assert.equal(configCalls[2].payload.text, invalidTOML);
+            ["/api/config", "/api/config/conversation", "/api/config/save", "/api/config/conversation"]);
+          assert.equal(configCalls[3].payload.repair, true);
+          assert.equal(configCalls[3].payload.text, invalidTOML);
           assert.match(highlight.innerHTML, /toml-error/);
           assert.equal(draft.getAttribute("aria-invalid"), "true");
           const turns = elementsById.get("config-messages").children;
-          assert.equal(turns[0].children[1].textContent, configError);
+          assert.ok(turns[0].children[1].textContent.includes(configError));
           assert.equal(turns[1].children[1].textContent, "Use three workers.");
           const proposal = turns[1].children[2];
           assert.equal(proposal.children[1].textContent, fixedTOML);
           await proposal.children[2].dispatch("click");
           assert.equal(draft.value, fixedTOML);
           assert.doesNotMatch(highlight.innerHTML, /toml-error/);
-          assert.equal(configCalls.length, 3);
+          assert.equal(configCalls.length, 4);
           await editor.dispatch("submit", { preventDefault() {} });
-          assert.deepEqual(configCalls[3].payload, { text: fixedTOML, revision: "first" });
+          assert.deepEqual(configCalls[4].payload, { text: fixedTOML, revision: "first" });
 
           badConfigBody = true;
           await elementsById.get("config-reload").dispatch("click");
@@ -1415,7 +1422,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(elementsById.get("config-send").disabled, false);
           hangChat = false;
           await chat.dispatch("submit", { preventDefault() {} });
-          assert.equal(configCalls.at(-1).payload.messages.at(-1).content, "Use two workers instead.");
+          assert.equal(configCalls.at(-1).payload.message, "Use two workers instead.");
           assert.equal(input.value, "");
         }
 
@@ -2144,6 +2151,7 @@ def test_ui_frontend_live_wire_pi_streaming():
         sandbox._liveFetchCount = 0;
 
         async function run() {
+          vm.runInNewContext(fs.readFileSync(path.join(webDir, "chat.js"), "utf8"), sandbox);
           vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
           vm.runInNewContext(js, sandbox, { filename: "app.js" });
           await new Promise((r) => setTimeout(r, 25));
@@ -2993,6 +3001,7 @@ def test_ui_frontend_persisted_pi_hydration_restart_and_attempt_timeline():
         };
 
         async function run() {
+          vm.runInNewContext(fs.readFileSync(path.join(webDir, "chat.js"), "utf8"), sandbox);
           vm.runInNewContext(configJs, sandbox, { filename: "config.js" });
           vm.runInNewContext(js, sandbox, { filename: "app.js" });
           await new Promise((r) => setTimeout(r, 30));

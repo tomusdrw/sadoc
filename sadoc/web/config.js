@@ -35,7 +35,7 @@
     const highlight = $("config-highlight");
     const input = $("config-message");
     const conversation = $("config-messages");
-    const history = [];
+    let chatBusy = true;
     let revision = null;
     let savedText = "";
     let preserveCrlf = false;
@@ -56,9 +56,10 @@
       const loaded = revision !== null;
       editor.disabled = !loaded;
       input.disabled = !loaded;
-      input.readOnly = busy;
+      input.readOnly = busy || chatBusy;
+      $("config-chat-clear").disabled = busy || chatBusy;
       $("config-save").disabled = busy || !writable || editor.value === savedText;
-      $("config-send").disabled = busy || !loaded || !input.value.trim();
+      $("config-send").disabled = busy || chatBusy || !loaded || !input.value.trim();
       $("config-reload").disabled = busy;
     }
 
@@ -76,8 +77,7 @@
         options.headers = { "Content-Type": "application/json", "X-Sadoc-Action": "config" };
         options.body = JSON.stringify(body);
       }
-      // Allow the server's model request to finish within its own timeout first.
-      const timer = setTimeout(() => controller.abort(), path === "/api/config/chat" ? 60000 : 15000);
+      const timer = setTimeout(() => controller.abort(), 15000);
       try {
         const response = await fetch(path, options);
         if (response.status === 401) onUnauthorized();
@@ -133,7 +133,8 @@
     }
 
     async function load(force = false) {
-      if (busy || (revision !== null && !force)) return;
+      if (busy) return;
+      if (revision !== null && !force) return chat.refresh();
       if (editor.value !== savedText && !window.confirm("Discard your draft and reload from disk?")) return;
       busy = true;
       if (force) editor.readOnly = true;
@@ -145,6 +146,7 @@
           throw new Error("Unexpected configuration response.");
         }
         showReference(data.reference);
+        await chat.refresh();
         revision = data.revision;
         editor.value = data.text;
         paint();
@@ -180,7 +182,7 @@
         apply.type = "button";
         apply.textContent = "Apply to editor";
         apply.addEventListener("click", () => {
-          if (busy || editor.value !== draft) {
+          if (busy || chatBusy || editor.value !== draft) {
             status("config-chat-status", "The draft has changed. Ask the agent to update its proposal.", true);
             return;
           }
@@ -202,33 +204,28 @@
       return preserveCrlf ? draft.replace(/\n/g, "\r\n") : draft;
     }
 
+    const chat = window.SadocChat.connect({
+      request: (body, known) => request("/api/config/conversation" + (known ? "?" + new URLSearchParams({known}) : ""), body),
+      attached: () => true,
+      controls: locked => { chatBusy = locked; syncControls(); },
+      status: (text, error) => status("config-chat-status", text, error),
+      render: turns => {
+        conversation.replaceChildren();
+        $("config-chat-clear").hidden = !turns.length;
+        for (const turn of turns) {
+          appendTurn("You", turn.message);
+          if (turn.error) appendTurn("Error", turn.error);
+          if (turn.result) appendTurn("Agent", turn.result.reply, turn.result.text, turn.draft.replace(/\r\n?/g, "\n"));
+        }
+      },
+    });
+
     async function ask(draft, message, repair) {
-      const requestTurn = {
-        role: "user",
-        content: repair ? "Propose a repair for the configuration that failed validation." : message,
-      };
-      status("config-chat-status", repair ? "The agent is preparing a repair…" : "The agent is responding…");
-      try {
-        const data = await request("/api/config/chat", {
-          text: draftText(draft),
-          messages: [...history.slice(-10), requestTurn],
-          repair,
-        });
-        if (typeof data?.reply !== "string" || (data.text !== null && typeof data.text !== "string")) {
-          throw new Error("Unexpected agent response.");
-        }
-        history.push(requestTurn, { role: "assistant", content: data.reply });
-        if (history.length > 12) history.splice(0, history.length - 12);
-        if (!repair) {
-          appendTurn("You", message);
-          input.value = "";
-        }
-        appendTurn("Agent", data.reply, data.text, draft);
-        status("config-chat-status", "");
-      } catch (error) {
-        status("config-chat-status", error.message, true);
-      }
+      if (await chat.refresh({text: draftText(draft), message, repair}) && !repair) input.value = "";
     }
+
+    $("config-chat-clear").addEventListener("click", () => chat.refresh({clear: true}));
+    window.SadocChat.keyboard(input, $("config-chat"), $("config-send"));
 
     $("config-editor").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -249,8 +246,7 @@
         status("config-status", location ? `Line ${location.line} · ${error.message}` : error.message, true);
         if (error.status === 422) {
           if (editor.value === draft) paint(location ?? {});
-          appendTurn("Validation", error.message);
-          await ask(draft, "", true);
+          await ask(draft, "Propose a repair for the configuration that failed validation. " + error.message, true);
         }
       } finally {
         busy = false;
@@ -261,7 +257,7 @@
     $("config-chat").addEventListener("submit", async (event) => {
       event.preventDefault();
       const message = input.value.trim();
-      if (busy || revision === null || !message) return;
+      if (busy || chatBusy || revision === null || !message) return;
       busy = true;
       syncControls();
       try {
