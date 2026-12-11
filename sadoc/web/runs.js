@@ -108,7 +108,11 @@
     let repos;
     let revision = 0;
     let pendingSave;
-    let postingNewRunChat;
+    // A history entry survives reloads. A fresh navigation starts its own draft,
+    // including tabs opened from a page that already has an unsaved run.
+    const navigationType = performance.getEntriesByType("navigation")[0]?.type;
+    let draftId = navigationType === "reload" || navigationType === "back_forward"
+      ? history.state?.sadocRunDraft : null;
     let refreshChat;
     const post = (action, data) => api("/api/runs/" + action, {
       method: "POST", headers: {"Content-Type": "application/json", "X-Sadoc-Action": "config"},
@@ -167,6 +171,12 @@
     function edit(run) {
       ++revision;
       let runId = run?.id ?? null;
+      if (!runId && !draftId) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        draftId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        history.replaceState({...history.state, sadocRunDraft: draftId}, "");
+      }
+      const conversationId = runId ?? draftId;
       const local = Boolean(repo);
       const builtin = Boolean(run?.builtin);
       const defaults = (local ? run.defaults : run) || {name: "", prompt: "", verification: "", mode: "report",
@@ -324,6 +334,7 @@
           <button type="button" class="inline-action" data-chat-clear hidden>Clear</button>
         </header>
         <p class="config-help">Describe the task or ask for refinements. The agent sees your current draft. Keep credentials out of prompts. Enter to send, Shift+Enter for a new line.</p>
+        <button type="button" class="inline-action" data-chat-earlier hidden>Load earlier messages</button>
         <div class="run-messages" data-chat-messages role="log" aria-label="Conversation">
           <p class="run-messages-empty" data-chat-empty>Paste rough notes or describe what Sadoc should check or change. Iterate over multiple turns and apply the proposed prompt when ready.</p>
         </div>
@@ -406,7 +417,7 @@
         input("verification").oninput = syncVerificationMeta;
       }
 
-      const updateAssistant = builtin ? null : setupChatAssistant(root, form, input, local, syncVerificationMeta, () => runId);
+      const updateAssistant = builtin ? null : setupChatAssistant(root, form, input, local, syncVerificationMeta, conversationId);
 
       for (const key of keys) {
         const control = input(key);
@@ -440,7 +451,7 @@
         event.preventDefault();
         const seq = revision;
         const save = form.querySelector('[type="submit"]');
-        if (pendingSave === save || postingNewRunChat === form) return;
+        if (pendingSave === save) return;
         const fields = {};
         if (!local && !builtin) fields.name = input("name").value;
         for (const key of keys) {
@@ -462,8 +473,12 @@
             await post("override", {repo, id: runId, fields});
             Object.assign(run.overrides, fields);
           } else {
-            const result = await post("template", {id: runId, adopt_chat: runId === null, fields, enabled: input("enabled").checked, scope: getScope()});
+            const result = await post("template", {id: runId, draft_id: runId === null ? conversationId : undefined, fields, enabled: input("enabled").checked, scope: getScope()});
             runId = result.id;
+            if (draftId === conversationId) {
+              draftId = null;
+              history.replaceState({...history.state, sadocRunDraft: null}, "");
+            }
           }
           if (!active() || !form.isConnected || seq !== revision) return;
           root.replaceChildren();
@@ -480,7 +495,7 @@
       };
     }
 
-    function setupChatAssistant(container, form, input, local, syncVerificationMeta, getRunId) {
+    function setupChatAssistant(container, form, input, local, syncVerificationMeta, conversationId) {
       const chatForm = container.querySelector("[data-chat-form]");
       const chatInput = chatForm.elements.namedItem("message");
       const chatSend = chatForm.querySelector("[data-chat-send]");
@@ -621,29 +636,18 @@
         }
 
         messagesEl.append(turn);
-        messagesEl.scrollTop = messagesEl.scrollHeight;
       }
 
       const chat = window.SadocChat.connect({
-        request: async (body, known) => {
-          const params = new URLSearchParams();
-          if (getRunId()) params.set("id", getRunId());
+        earlier: container.querySelector("[data-chat-earlier]"),
+        log: messagesEl,
+        request: (body, query) => {
+          const params = new URLSearchParams(query);
+          params.set("id", conversationId);
           if (local) params.set("repo", repo);
-          if (known) params.set("known", known);
           const action = "conversation" + (params.size ? "?" + params : "");
           if (body === undefined) return api("/api/runs/" + action);
-          if (getRunId()) return post(action, body);
-          // The first save moves the conversation. Submit these two writes in order.
-          const save = form.querySelector('[type="submit"]');
-          if (pendingSave === save) throw Error("The new run is being saved.");
-          postingNewRunChat = form;
-          save.disabled = true;
-          try {
-            return await post(action, body);
-          } finally {
-            if (postingNewRunChat === form) postingNewRunChat = null;
-            save.disabled = false;
-          }
+          return post(action, body);
         },
         attached: () => form.isConnected,
         status: setStatus,
@@ -686,7 +690,7 @@
       refresh() {
         const save = root.querySelector('form.run-form [type="submit"]');
         if (!save) return list();
-        save.disabled = pendingSave === save || postingNewRunChat === save.form;
+        save.disabled = pendingSave === save;
         return refreshChat?.();
       },
       leave() {

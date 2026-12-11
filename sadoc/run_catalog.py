@@ -23,16 +23,7 @@ _EXAMPLE = {
     "verification": "Repeat the documented installation in a clean environment and run "
     "the getting-started command, if provided.",
 }
-CHAT_SCHEMA = """
-CREATE TABLE IF NOT EXISTS editor_chat (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, message TEXT NOT NULL,
-    draft TEXT, result TEXT, error TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_editor_chat_scope ON editor_chat(scope,id);
-"""
-RUN_SCHEMA = (
-    CHAT_SCHEMA
-    + """
+RUN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_templates (
     id TEXT PRIMARY KEY, fields TEXT NOT NULL
 );
@@ -53,7 +44,6 @@ CREATE TABLE IF NOT EXISTS custom_previews (
 );
 CREATE INDEX IF NOT EXISTS idx_custom_executions_cycle ON custom_executions(repo,cycle,id);
 """
-)
 
 
 _UPSERT_OVERRIDE = """
@@ -205,7 +195,7 @@ class RunCatalog:
     def enabled(self, repo, key):
         return next((run["enabled"] for run in self._runs(repo=repo, key=key)), False)
 
-    def save_template(self, key, fields, *, enabled=None, scope=None, adopt_chat=False):
+    def save_template(self, key, fields, *, enabled=None, scope=None, draft_id=None):
         builtin = key in BUILTINS
         _validate(
             fields,
@@ -229,24 +219,30 @@ class RunCatalog:
                 raise ValueError("Invalid repository scope")
             members = sorted({_repo_name(repo) for repo in scope["repos"]})
         creating = key is None
+        if draft_id is not None and (
+            not creating
+            or not isinstance(draft_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", draft_id)
+        ):
+            raise ValueError("Invalid new run identifier")
         if creating:
-            key = uuid.uuid4().hex
+            key = draft_id or uuid.uuid4().hex
         activation = {}
         if enabled is not None:
             activation["enabled"] = enabled
         if scope is not None:
             activation["scope_mode"] = scope["mode"]
         with self.conn:
-            if creating and adopt_chat:
-                self.conn.execute(
-                    "UPDATE editor_chat SET scope=? WHERE scope='run:'", ("run:" + key,)
-                )
             if not builtin:
-                self.conn.execute(
-                    """INSERT INTO run_templates(id,fields) VALUES (?,?)
-                       ON CONFLICT(id) DO UPDATE SET fields=excluded.fields""",
+                # A new editor already uses its future template ID for chat. A stale
+                # or repeated create must never overwrite a previously saved run.
+                conflict = "DO NOTHING" if creating else "DO UPDATE SET fields=excluded.fields"
+                inserted = self.conn.execute(
+                    "INSERT INTO run_templates(id,fields) VALUES (?,?) ON CONFLICT(id) " + conflict,
                     (key, json.dumps(fields)),
                 )
+                if not inserted.rowcount:
+                    raise ValueError("This draft was already saved. Open it from the Runs page.")
             if activation:
                 self.conn.execute(
                     """INSERT INTO run_activation(id,fields) VALUES (?,?)

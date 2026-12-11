@@ -441,7 +441,7 @@ class RunEditor:
                             fields,
                             enabled=body["enabled"],
                             scope=body["scope"],
-                            adopt_chat=body.get("adopt_chat") is True,
+                            draft_id=body.get("draft_id"),
                         )
                     }
                 if isinstance(fields, dict) and "enabled" in fields:

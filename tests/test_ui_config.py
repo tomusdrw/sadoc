@@ -319,6 +319,17 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
                 'document.querySelector("#config-messages").textContent.includes("worker count")'
             )
             assert page.evaluate('document.querySelector("#config-message").readOnly')
+            page.evaluate("""
+                const draft = document.querySelector("#config-text");
+                const original = draft.value;
+                draft.value = "[run]\\nworkers = 42";
+                draft.dispatchEvent(new Event("input"));
+                document.querySelector("#config-save").click();
+            """)
+            page.wait_for(
+                'document.querySelector("#config-status").textContent.includes("Automatic repair could not start")'
+            )
+            page.evaluate('draft.value = original; draft.dispatchEvent(new Event("input"));')
             finish.set()
             page.wait_for(
                 'document.querySelector("#config-messages").textContent.includes("Use two workers.")'
@@ -347,11 +358,11 @@ def test_rejected_secrets_never_enter_conversation(editor, monkeypatch):
     assert call(url, endpoint)[1]["turns"] == []
 
 
-def test_reopening_chat_db_recovers_completed_and_interrupted_turns(editor):
+def test_reopening_chat_db_recovers_completed_and_interrupted_turns(editor, monkeypatch):
     import sqlite3
     from contextlib import closing
 
-    from sadoc.run_catalog import CHAT_SCHEMA
+    from sadoc.ui_chat import CHAT_SCHEMA
 
     url, path = editor
     with closing(sqlite3.connect(path.parent / "state.db")) as conn, conn:
@@ -365,3 +376,11 @@ def test_reopening_chat_db_recovers_completed_and_interrupted_turns(editor):
     first, second = transcript["turns"]
     assert first["result"]["reply"] == "Done"
     assert second["message"] == "Second" and "restarted" in second["error"]
+
+    monkeypatch.setattr("sadoc.ui_chat.CHAT_PAGE_SIZE", 1)
+    endpoint = "/api/config/conversation"
+    _, newest = call(url, endpoint)
+    assert newest["turns"] == [second] and newest["has_earlier"]
+    assert call(url, endpoint + "?known=" + newest["version"])[1] == {"unchanged": True}
+    _, earlier = call(url, endpoint + "?before=" + str(second["id"]))
+    assert earlier["turns"] == [first] and not earlier["has_earlier"]

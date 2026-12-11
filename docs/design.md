@@ -802,9 +802,11 @@ repository-specific prompt, verification and sandbox overrides.
 The Configuration and Runs editors post messages to their respective
 `/conversation` endpoints. Sadoc validates the input, records the turn in
 SQLite, and processes it independently of the HTTP connection. Reopening the
-editor loads the messages and proposals. While a turn is pending, the editor
-polls for its result. Saving a new run moves its conversation to the saved run
-in the same transaction. Each repository override has its own conversation.
+editor loads the most recent 25 turns. Earlier messages and proposals remain
+available in pages until the operator clears the conversation. While a turn is
+pending, the editor polls for its result. Each new-run editor allocates a run ID
+and keeps it across reloads. The first save uses that ID, so a pending reply
+stays with its run. Each repository override has its own conversation.
 
 The run prompt agent uses an isolated, tool-free `PiSession` with the base
 model, a scrubbed environment and an empty workspace. The operator chooses

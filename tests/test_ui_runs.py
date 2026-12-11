@@ -284,7 +284,12 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     let delaySave = false;
     let active = true;
     const api = async (path, opts) => {
-        if (path.includes("/conversation") && !opts) return {turns};
+        function page() {
+            const before = new URL(path, "http://localhost").searchParams.get("before");
+            const rows = before ? turns.filter(turn => turn.id < Number(before)) : turns;
+            return {turns: rows.slice(-1), has_earlier: rows.length > 1};
+        }
+        if (path.includes("/conversation") && !opts) return page();
         if (!opts) {
             assert(path === "/api/runs", "global editor requested a repository");
             return {
@@ -294,14 +299,14 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
             };
         }
         calls.push([path, JSON.parse(opts.body)]);
-        if (path.endsWith("conversation")) {
+        if (path.includes("/conversation?")) {
             const {message, clear} = JSON.parse(opts.body);
             if (clear) turns = [];
             else {
                 const result = await new Promise((ok, fail) => pending.push({ok,fail}));
                 turns.push({id: turns.length + 1, message, result});
             }
-            return {turns};
+            return page();
         }
         if (delaySave) return await new Promise((ok, fail) => pending.push({ok,fail}));
         return {id: "saved"};
@@ -363,7 +368,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     pending.shift().ok({reply: "Drafted a prompt and verification.", prompt: "generated", verification: "pytest"});
     await request;
     assert(el("prompt").value === "", "chat silently overwrote editor before apply");
-    assert(calls.at(-1)[0].endsWith("conversation") && calls.at(-1)[1].draft.name === "Docs", "chat payload missing draft");
+    assert(calls.at(-1)[0].includes("/conversation?") && calls.at(-1)[1].draft.name === "Docs", "chat payload missing draft");
     const firstApply = root.querySelector("[data-apply]");
     firstApply.click();
     assert(firstApply.textContent === "Applied ✓", "applied mark missing");
@@ -381,6 +386,10 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     pending.shift().ok({reply: "Tightened wording.", prompt: "suggestion", verification: null});
     await request;
     assert(el("prompt").value === "edited by hand", "manual edits overwritten");
+    const earlier = root.querySelector("[data-chat-earlier]");
+    assert(!earlier.hidden && root.querySelectorAll("[data-apply]").length === 1, "initial page is unbounded");
+    await dispatch(earlier, "onclick", () => earlier.click());
+    assert(earlier.hidden, "oldest page offered another page");
     const applyButtons = root.querySelectorAll("[data-apply]");
     assert(applyButtons.length === 2, "missing second turn proposal");
     applyButtons[1].click();
@@ -404,7 +413,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     pending.shift().ok({reply: "left page", prompt: "left page", verification: null});
     await request;
     assert(root.textContent.includes("left page") && !chatInput.readOnly, "navigation lost the reply");
-    assert(calls.every(([path]) => path.endsWith("conversation")), "chat wrote to catalog");
+    assert(calls.every(([path]) => path.includes("/conversation?")), "chat wrote to catalog");
 
     const clear = root.querySelector('[data-chat-clear]');
     await dispatch(clear, "onclick", () => clear.click());
@@ -415,6 +424,8 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
     delaySave = true;
     request = submit();
     const [url, body] = calls.at(-1);
+    const draftId = new URL(calls[0][0], "http://localhost").searchParams.get("id");
+    assert(/^[a-f0-9]{32}$/.test(draftId) && draftId === body.draft_id, "saving switched conversations");
     assert(url.endsWith("template") && body.fields.prompt === "suggestion" &&
         body.fields.verification === "pytest" && body.fields.name === "Docs" &&
         body.fields.mode === "report" && !("enabled" in body.fields) && body.enabled === false &&
@@ -563,7 +574,9 @@ def test_new_run_keeps_pending_conversation_when_saved(ui, monkeypatch):
         return SimpleNamespace(stop_reason="stop", text='{"reply":"Ready","prompt":"Run tests"}')
 
     monkeypatch.setattr(RunEditor, "_run_pi", respond)
-    endpoint = "/conversation"
+    draft_id = "1" * 32
+    endpoint = "/conversation?id=" + draft_id
+    other = "/conversation?id=" + "2" * 32
     body = {"message": "Draft the task", "draft": {}}
     assert call(ui, endpoint, auth=False)[0] == 401
     assert call(ui, endpoint, body, header=False)[0] == 403
@@ -574,18 +587,20 @@ def test_new_run_keeps_pending_conversation_when_saved(ui, monkeypatch):
         assert turn["message"] == body["message"] and turn["error"] is turn["result"] is None
         assert call(ui, endpoint, body)[0] == 409
         assert call(ui, endpoint, {"clear": True, "after": turn["id"]})[0] == 409
-        _, saved = call(
-            ui,
-            "/template",
-            {
-                "adopt_chat": True,
-                "fields": {"name": "Docs", "prompt": "Check docs"},
-                "enabled": False,
-                "scope": {"mode": "all", "repos": []},
-            },
-        )
-        saved_path = endpoint + "?id=" + saved["id"]
-        assert call(ui, endpoint)[1]["turns"] == []
+        assert call(ui, other)[1]["turns"] == []
+        assert call(ui, other, {**body, "message": "A separate draft"})[0] == 200
+        template = {
+            "draft_id": draft_id,
+            "fields": {"name": "Docs", "prompt": "Check docs"},
+            "enabled": False,
+            "scope": {"mode": "all", "repos": []},
+        }
+        _, saved = call(ui, "/template", template)
+        assert call(ui, "/template", template)[0] == 400
+        assert call(ui, "/template", {**template, "draft_id": "scan"})[0] == 400
+        assert saved["id"] == draft_id
+        saved_path = "/conversation?id=" + saved["id"]
+        assert call(ui, other)[1]["turns"][0]["message"] == "A separate draft"
         assert call(ui, saved_path + "&repo=a/one")[1]["turns"] == []
         assert call(ui, saved_path)[1] == pending
         assert call(ui, saved_path + "&known=" + pending["version"])[1] == {"unchanged": True}
@@ -611,3 +626,53 @@ def test_new_run_keeps_pending_conversation_when_saved(ui, monkeypatch):
     ]
     assert call(ui, saved_path, {"clear": True, "after": latest}) == (200, {"turns": []})
     assert call(ui, saved_path)[1]["turns"] == []
+
+
+def test_new_run_tabs_have_independent_conversations_after_reload(ui):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from test_ui_live_wire_browser import (
+        _close_chromium,
+        _find_chromium,
+        _launch_chromium_page,
+        _short_temp_base,
+    )
+
+    browser = _find_chromium()
+    if not browser:
+        pytest.skip("Chromium is required for the new-run tab isolation test")
+    with TemporaryDirectory(prefix="sd-runs-", dir=_short_temp_base()) as profile:
+        proc, page = _launch_chromium_page(browser, Path(profile))
+        try:
+            page.navigate(ui)
+            page.evaluate(
+                'fetch("/api/auth", {method:"POST", headers:{"Content-Type":"application/json"},'
+                'body:JSON.stringify({token:"test-runs"})})'
+            )
+            page.navigate(ui)
+
+            def open_new(tab):
+                doc = f"{tab}.document"
+                page.wait_for(
+                    f'{doc}.querySelector("#last-sync")?.textContent.startsWith("Synced")'
+                )
+                page.evaluate(f"""{doc}.querySelector('.index-tab[data-view="runs"]').click()""")
+                page.wait_for(f'Boolean({doc}.querySelector("[data-new]"))')
+                page.evaluate(f'{doc}.querySelector("[data-new]").click()')
+                return page.wait_for(f"{tab}.history.state?.sadocRunDraft")
+
+            first = open_new("window")
+            page._send_cmd(
+                "Runtime.evaluate",
+                {
+                    "expression": "window.other = window.open(location.href); void 0",
+                    "userGesture": True,
+                },
+            )
+            assert open_new("window.other") != first
+            page.reload()
+            assert open_new("window") == first
+            assert page.exceptions == []
+        finally:
+            _close_chromium(proc, page)

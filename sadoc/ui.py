@@ -2642,7 +2642,9 @@ class _Handler(BaseHTTPRequestHandler):
                     )
                     editor = self.server.run_editor
             if action == "conversation":
-                result = self.server.chats.read(scope, self._str_param(query, "known"))
+                result = self.server.chats.read(
+                    scope, self._str_param(query, "known"), self._int_param(query, "before", 0)
+                )
             elif action == "list":
                 result = self.server.run_editor.handle("list", {"repo": repo})
             elif action == "read":

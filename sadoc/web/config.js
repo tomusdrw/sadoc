@@ -197,7 +197,6 @@
         turn.append(details);
       }
       conversation.append(turn);
-      conversation.scrollTop = conversation.scrollHeight;
     }
 
     function draftText(draft) {
@@ -205,7 +204,12 @@
     }
 
     const chat = window.SadocChat.connect({
-      request: (body, known) => request("/api/config/conversation" + (known ? "?" + new URLSearchParams({known}) : ""), body),
+      request: (body, query) => {
+        const params = new URLSearchParams(query);
+        return request("/api/config/conversation" + (params.size ? "?" + params : ""), body);
+      },
+      earlier: $("config-chat-earlier"),
+      log: conversation,
       attached: () => true,
       controls: locked => { chatBusy = locked; syncControls(); },
       status: (text, error) => status("config-chat-status", text, error),
@@ -243,10 +247,15 @@
         status("config-status", "Saved to disk.");
       } catch (error) {
         const location = error.location;
-        status("config-status", location ? `Line ${location.line} · ${error.message}` : error.message, true);
+        const diagnostic = location ? `Line ${location.line} · ${error.message}` : error.message;
+        status("config-status", diagnostic, true);
         if (error.status === 422) {
           if (editor.value === draft) paint(location ?? {});
-          await ask(draft, "Propose a repair for the configuration that failed validation. " + error.message, true);
+          if (chatBusy) {
+            status("config-status", diagnostic + " Automatic repair could not start. Save again when the conversation is ready.", true);
+          } else {
+            await ask(draft, "Propose a repair for the configuration that failed validation. " + error.message, true);
+          }
         }
       } finally {
         busy = false;

@@ -7,13 +7,21 @@ from contextlib import closing, contextmanager
 from http import HTTPStatus
 from threading import Lock, Thread
 
-from .run_catalog import CHAT_SCHEMA
 from .ui_config import EditorError
+
+CHAT_PAGE_SIZE = 25
+CHAT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS editor_chat (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, message TEXT NOT NULL,
+    draft TEXT, result TEXT, error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_editor_chat_scope ON editor_chat(scope,id);
+"""
 
 
 def run_chat_scope(key, repo):
-    if not re.fullmatch(r"[\w-]{0,160}", key) or (
-        repo and (not key or not re.fullmatch(r"[\w.-]{1,100}/[\w.-]{1,100}", repo))
+    if not re.fullmatch(r"[\w-]{1,160}", key) or (
+        repo and not re.fullmatch(r"[\w.-]{1,100}/[\w.-]{1,100}", repo)
     ):
         raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run conversation.")
     return f"repo:{repo.lower()}:{key}" if repo else "run:" + key
@@ -41,7 +49,7 @@ class EditorChats:
             with conn:
                 yield conn
 
-    def read(self, scope, known=""):
+    def read(self, scope, known="", before=0):
         with self._connect() as conn:
             conn.execute("BEGIN")
             last = conn.execute(
@@ -50,17 +58,22 @@ class EditorChats:
                 (scope,),
             ).fetchone()
             version = f"{last['id']}.{last['finished']}" if last else "empty"
-            if version == known:
+            if not before and version == known:
                 return {"unchanged": True}
+            end = last["id"] if last else 0
+            if before:
+                end = min(end, max(0, before - 1))
             rows = conn.execute(
-                "SELECT id,message,draft,result,error FROM editor_chat WHERE scope=? ORDER BY id",
-                (scope,),
-            )
+                "SELECT id,message,draft,result,error FROM editor_chat WHERE scope=? AND id<=? "
+                "ORDER BY id DESC LIMIT ?",
+                (scope, end, CHAT_PAGE_SIZE + 1),
+            ).fetchall()
             return {
                 "version": version,
+                "has_earlier": len(rows) > CHAT_PAGE_SIZE,
                 "turns": [
                     {**row, "result": json.loads(row["result"]) if row["result"] else None}
-                    for row in rows
+                    for row in reversed(rows[:CHAT_PAGE_SIZE])
                 ],
             }
 
