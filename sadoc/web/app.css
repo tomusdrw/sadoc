@@ -2089,6 +2089,17 @@ table.data-table {
   align-items: center;
 }
 
+.unsafe-live-warning {
+  color: var(--danger);
+}
+
+html:not([data-live-mode="unsafe"]) .unsafe-live-warning,
+html:not([data-live-mode="disabled"]) .live-disabled,
+html[data-live-mode="disabled"] :is(#overview-wire-hint, #overview-logs, #live-task-bar, #wire-panes, [data-jump="logs"], #log-reasoning-btn, #log-autoscroll-btn),
+html[data-job-actions="disabled"] [data-run] {
+  display: none;
+}
+
 kbd {
   font-family: var(--font-mono);
   font-size: 10px;
@@ -2528,7 +2539,8 @@ a:focus-visible {
     grid-template-columns: 1fr;
     gap: 3px;
   }
-  .folio-foot {
+  .folio-foot > span,
+  html:not([data-live-mode="unsafe"]) .folio-foot {
     display: none;
   }
 }

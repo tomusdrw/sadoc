@@ -29,6 +29,7 @@ from sadoc.ui import ActivityHub, UIServer
 @pytest.fixture(autouse=True)
 def _clear_ui_env(monkeypatch):
     monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
+    monkeypatch.delenv("SADOC_UI_UNSAFE_LIVE", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUSTED_PROXIES", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
     monkeypatch.delenv("SADOC_UI_ALLOWED_HOSTS", raising=False)
@@ -237,7 +238,6 @@ def test_ui_serves_assets_healthz_and_security_headers(tmp_path):
             "/api/attempts",
             "/api/events",
             "/api/notifications",
-            "/api/logs",
         ):
             status, data = _get_json(f"{url}{endpoint}")
             assert status == 200
@@ -250,7 +250,8 @@ def test_ui_serves_assets_healthz_and_security_headers(tmp_path):
         server.stop()
 
 
-def test_ui_api_projections_for_populated_database(tmp_path):
+def test_ui_api_projections_for_populated_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     db_path = tmp_path / "state.db"
     state = _seed_state(db_path)
     state.close()
@@ -335,7 +336,8 @@ def test_ui_api_projections_for_populated_database(tmp_path):
         server.stop()
 
 
-def test_sse_stream_delivers_live_events_and_closes_cleanly(tmp_path):
+def test_sse_stream_delivers_live_events_and_closes_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
     hub = ActivityHub()
     server = UIServer(cfg, tmp_path / "empty.db", hub)
@@ -397,6 +399,7 @@ def test_sse_stream_delivers_live_events_and_closes_cleanly(tmp_path):
 
 
 def test_serve_runs_ui_captures_logs_and_cleans_up(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     cfg = Config(
         state_db=tmp_path / "state.db",
         workdir=tmp_path / "work",
@@ -547,7 +550,8 @@ def test_ui_rejects_dns_rebinding_host_and_cross_origin(tmp_path):
         server.stop()
 
 
-def test_hub_set_phase_broadcasts_error_clear_and_enforces_subscriber_cap(tmp_path):
+def test_hub_set_phase_broadcasts_error_clear_and_enforces_subscriber_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     hub = ActivityHub(max_subscribers=1)
     sub = hub.subscribe()
     assert sub is not None
@@ -637,21 +641,18 @@ def test_bounded_sql_lists_preserve_counts_and_deterministic_order(tmp_path):
         server.stop()
 
 
-def test_non_loopback_bind_requires_ui_token_and_auth_protects_api(tmp_path):
+def test_ui_token_auth_protects_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     from sadoc import piworker
 
     assert "SADOC_UI_TOKEN" in piworker.SECRET_PATTERNS
-
-    cfg_wild = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
-    srv_unauth = UIServer(cfg_wild, tmp_path / "empty.db", ActivityHub(), auth_token="")
-    with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
-        srv_unauth.start()
 
     cfg_local = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
     server = UIServer(cfg_local, tmp_path / "empty.db", ActivityHub(), auth_token="top-secret")
     url = server.start()
     parsed = urlparse(url)
     try:
+        assert b'data-live-mode="token"' in _get_raw(url)[2]
         # Unauthenticated /healthz returns minimal ok without phase/uptime; /api/* is 401.
         status, health = _get_json(f"{url}/healthz")
         assert status == 200
@@ -822,24 +823,57 @@ def test_events_and_attempts_enforce_bounded_time_window(tmp_path):
         server.stop()
 
 
+@pytest.mark.parametrize("setting, enabled", [(None, False), ("0", False), ("yes", True)])
+def test_tokenless_http_live_previews(tmp_path, monkeypatch, setting, enabled):
+    if setting is not None:
+        monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", setting)
+    cfg = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
+    hub = ActivityHub()
+    hub.job_started({"key": "scan:r", "repo": "r", "kind": "scan", "priority": 1})
+    hub.record_log("current service log")
+    submit = Mock()
+    server = UIServer(cfg, tmp_path / "empty.db", hub, request_run=submit)
+    server.start()
+    url = f"http://127.0.0.1:{server.port}"
+    try:
+        mode = b"unsafe" if enabled else b"disabled"
+        for path in ("/", "/index.html"):
+            assert b'data-live-mode="' + mode + b'"' in _get_raw(url + path)[2]
+        status, overview = _get_json(url + "/api/overview")
+        assert status == 200
+        assert ("current service log" in json.dumps(overview)) == enabled
+        if enabled:
+            assert _get_json(url + "/api/logs")[1]["items"][0]["message"] == "current service log"
+            assert _get_json(url + "/api/live")[0] == 200
+        else:
+            for path in (
+                "/api/stream",
+                "/api/logs",
+                "/api/live",
+                "/api/live?stream_id=1",
+                "/api/live/history",
+                "/api/attempts/1/pi",
+            ):
+                for method in ("GET", "HEAD"):
+                    req = urllib.request.Request(url + path, method=method)
+                    with pytest.raises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(req, timeout=5)
+                    assert err.value.code == 403
+        for path, action in (("/api/run", "run"), ("/api/prs/refresh", "refresh")):
+            req = urllib.request.Request(url + path, data=b"{}", headers={"X-Sadoc-Action": action})
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(req, timeout=5)
+            assert err.value.code == 403
+        submit.assert_not_called()
+    finally:
+        server.stop()
+
+
 def test_ui_trust_proxy_auth_allows_non_loopback_without_token(tmp_path, monkeypatch):
     monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
     cfg = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
 
-    # 1. Default refuses non-loopback without token.
-    with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
-        UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
-
-    # 2. Explicit falsy values still refuse.
-    for falsy in ("0", "false", "no", ""):
-        monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", falsy)
-        with pytest.raises(ValueError, match="SADOC_UI_TOKEN"):
-            UIServer(cfg, tmp_path / "empty.db", ActivityHub()).start()
-
-    # 3. Truthy SADOC_UI_TRUST_PROXY_AUTH allows non-loopback without token,
-    # still blocks unconfigured hostnames (DNS rebinding defense), and accepts
-    # IP literals plus hostnames explicitly listed in SADOC_UI_ALLOWED_HOSTS.
     monkeypatch.setenv("SADOC_UI_TRUST_PROXY_AUTH", "1")
     monkeypatch.setenv("SADOC_UI_ALLOWED_HOSTS", "nori-local.tailnet.ts.net, *.ignored.example")
     server = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
@@ -1119,7 +1153,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const document = {
           hidden: false,
           activeElement: null,
-          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          documentElement: makeEl("html", { "data-theme": "parchment", "data-live-mode": "unsafe", "data-job-actions": "enabled" }),
           body: makeEl("body"),
           createElement: (tag) => makeEl(tag),
           getElementById: (id) => elementsById.get(id) || null,
@@ -1842,6 +1876,7 @@ def test_service_and_worker_forward_stage_tagged_pi_events(tmp_path, monkeypatch
 
 
 def test_service_serve_recovers_interrupted_pi_stream_and_hydrates_live_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     from sadoc.live_pi import build_persisted_record
     from sadoc.pipeline import Worker
 
@@ -2015,7 +2050,7 @@ def test_ui_frontend_live_wire_pi_streaming():
         const document = {
           hidden: false,
           activeElement: null,
-          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          documentElement: makeEl("html", { "data-theme": "parchment", "data-live-mode": "unsafe", "data-job-actions": "enabled" }),
           body: makeEl("body"),
           createElement: (tag) => makeEl(tag),
           getElementById: (id) => elementsById.get(id) || null,
@@ -2703,6 +2738,7 @@ def test_persisted_pi_api_restart_attempt_timeline_and_legacy_db_compat(tmp_path
     legacy_st.conn.commit()
     legacy_st.close()
 
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     legacy_server = UIServer(cfg, legacy_db, ActivityHub())
     legacy_url = legacy_server.start()
     try:
@@ -2814,7 +2850,7 @@ def test_ui_frontend_persisted_pi_hydration_restart_and_attempt_timeline():
         const document = {
           hidden: false,
           activeElement: null,
-          documentElement: makeEl("html", { "data-theme": "parchment" }),
+          documentElement: makeEl("html", { "data-theme": "parchment", "data-live-mode": "unsafe", "data-job-actions": "enabled" }),
           body: makeEl("body"),
           createElement: (tag) => makeEl(tag),
           getElementById: (id) => elementsById.get(id) || null,

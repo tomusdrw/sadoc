@@ -375,6 +375,46 @@ def _close_chromium(proc: subprocess.Popen[str], page: _CDPPage | None) -> None:
         stderr_thread.join(timeout=2)
 
 
+def test_tokenless_dashboard_without_live_previews(tmp_path, monkeypatch):
+    browser = _find_chromium()
+    if not browser:
+        pytest.skip("Chromium/Chrome is required for the dashboard browser test")
+    for var in (*_BROWSER_ENV_VARS, "SADOC_UI_UNSAFE_LIVE"):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg = Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0))
+    server = UIServer(cfg, tmp_path / "empty.db", ActivityHub())
+    server.start()
+    url = f"http://127.0.0.1:{server.port}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="sd-ui-", dir=_short_temp_base()) as short_dir:
+            proc, page = _launch_chromium_page(browser, Path(short_dir))
+            try:
+                for _ in range(2):
+                    page.navigate(url)
+                    page.wait_for(
+                        'document.getElementById("conn-indicator")?.dataset.state === "disabled"'
+                        ' && document.getElementById("last-sync").textContent.startsWith("Synced")',
+                        desc="dashboard loaded with previews disabled",
+                    )
+                    assert page.evaluate(
+                        'document.querySelector("#auth-backdrop").offsetHeight === 0'
+                    )
+                    assert page.evaluate(
+                        'document.querySelector(".live-disabled").offsetHeight > 0'
+                    )
+                    assert page.evaluate(
+                        'document.querySelector(".unsafe-live-warning").offsetHeight === 0'
+                    )
+                assert page.request_count("/api/stream") == page.live_request_count() == 0
+                assert page.exceptions == []
+                assert page.console_errors == []
+            finally:
+                _close_chromium(proc, page)
+    finally:
+        server.stop()
+
+
 def test_live_wire_browser_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     browser = _find_chromium()
     if not browser:
@@ -383,6 +423,7 @@ def test_live_wire_browser_end_to_end(tmp_path: Path, monkeypatch: pytest.Monkey
     for var in _BROWSER_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
 
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
     db_path = tmp_path / "state.db"
     State(db_path).close()
 
@@ -403,6 +444,13 @@ def test_live_wire_browser_end_to_end(tmp_path: Path, monkeypatch: pytest.Monkey
                 desc="live SSE connection and initial overview sync",
             )
 
+            assert page.evaluate('document.querySelector(".unsafe-live-warning").offsetHeight > 0')
+            page.navigate(url)
+            page.wait_for(
+                'document.getElementById("conn-indicator")?.dataset.state === "live"',
+                desc="tokenless live stream reconnected after reload",
+            )
+            assert page.evaluate('document.querySelector("#auth-backdrop").offsetHeight === 0')
             # 1. Initial idle state
             assert (
                 page.evaluate(

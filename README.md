@@ -108,6 +108,12 @@ requests (including verification output and agent transcripts), and reviewing
 repositories and build recipes. Configure `[service].ui`, `ui_host`, and `ui_port`
 in `config.toml`, or override them with `sadoc serve --host ... --port ...` /
 `--no-ui`.
+Live Wire is off when `SADOC_UI_TOKEN` is unset. On a trusted network, set
+`SADOC_UI_UNSAFE_LIVE=1` in the service environment to enable live logs, agent
+output and saved Live Wire timelines over HTTP. The dashboard shows an unsafe-mode
+warning in its footer. A configured token always takes precedence. Browser sign-in
+with a token uses a secure session cookie and requires HTTPS or localhost.
+
 The same command works from a checkout. Run `sadoc status` against the same
 database to see due times in the service time zone, overdue work, cost estimates
 and scheduling reasons. Queue output shows 100 jobs per page in job-key order. Follow the printed

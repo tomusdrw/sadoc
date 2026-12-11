@@ -24,6 +24,9 @@
     return ["split", "pi", "logs"].includes(raw) ? raw : "split";
   }
 
+  const liveMode = document.documentElement.dataset.liveMode;
+  const livePreviews = liveMode === "unsafe" || liveMode === "token";
+  const jobActions = document.documentElement.dataset.jobActions === "enabled";
   const METRICS_POLL_TTL_MS = 30000;
 
   const state = {
@@ -267,6 +270,7 @@
   };
 
   function showAuthGate(message = "") {
+    if (liveMode !== "token") return;
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -323,6 +327,13 @@
   async function manualRefresh() {
     const button = $("refresh-btn");
     if (button.disabled) return;
+    if (!jobActions) {
+      if (state.drawer?.type === "pr") {
+        const { repo, number } = state.drawer.data.pr;
+        return openPrDrawer(repo, number);
+      }
+      return refreshActiveView({ forceMetrics: true });
+    }
     if (state.drawer?.type === "pr") {
       return refreshDrawerStatus(state.drawer);
     }
@@ -389,6 +400,7 @@
   }
 
   async function refreshLive({ force = false } = {}) {
+    if (!livePreviews) return;
     const token = ++reqSeq.live;
     try {
       const data = normalizePiState(await apiJson("/api/live"));
@@ -1051,6 +1063,7 @@
   }
 
   function renderOverviewLogs() {
+    if (!livePreviews) return;
     renderOverviewPi();
     const el = $("overview-logs");
     const tail = state.logs.slice(-40);
@@ -1349,6 +1362,7 @@
   }
 
   function renderConsole() {
+    if (!livePreviews) return;
     const el = $("console-output");
     const lvl = state.filters.logLevel;
     const q = state.filters.activitySearch.trim().toLowerCase();
@@ -1573,7 +1587,8 @@
         link.href = safe;
         link.classList.remove("hidden");
       }
-      await refreshDrawerStatus(state.drawer);
+      if (jobActions) await refreshDrawerStatus(state.drawer);
+      else renderPrDrawer();
     } catch (err) {
       if (token !== reqSeq.drawer) return;
       $("drawer-body").innerHTML = `<div class="empty-state">Could not load PR details: ${esc(err.message)}</div>`;
@@ -1994,6 +2009,11 @@
   function connectSSE() {
     if (state.eventSource) state.eventSource.close();
     const conn = $("conn-indicator");
+    if (!livePreviews) {
+      conn.dataset.state = "disabled";
+      $("conn-label").textContent = "Live previews off";
+      return;
+    }
     conn.dataset.state = "connecting";
     $("conn-label").textContent = "Connecting";
 

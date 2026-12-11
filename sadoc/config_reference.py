@@ -40,7 +40,7 @@ REFERENCE = {
         "min_interval_hours": "Shortest planned scan interval, in whole hours. Minimum 1, default 12.",
         "max_interval_hours": "Longest planned scan interval, in whole hours. Must be at least min_interval_hours. Default 720.",
         "ui": "Serve the status UI alongside the scheduler. Default true.",
-        "ui_host": 'Bind address. Default "127.0.0.1". Set SADOC_UI_TOKEN in the service environment for non-loopback access.',
+        "ui_host": 'Bind address. Default "127.0.0.1". Live previews require SADOC_UI_TOKEN or SADOC_UI_UNSAFE_LIVE=1 in the service environment.',
         "ui_port": "UI port from 0 to 65535. Default 8765. Use 0 for an OS-assigned port.",
     },
     "timeouts": {
