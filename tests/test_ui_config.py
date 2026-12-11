@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,7 +11,7 @@ import pytest
 
 from sadoc.config import Config, ModelSpec, Service, load
 from sadoc.ui import ActivityHub, UIServer
-from sadoc.ui_config import ConfigEditor, EditorError
+from sadoc.ui_config import ConfigEditor, EditorError, _request_completion
 
 TOKEN = "config-ui-test"
 
@@ -192,17 +193,53 @@ def test_chat_uses_history_and_refuses_invalid_model_output(editor, model):
         (urllib.error.URLError(ConnectionRefusedError()), 502, "Could not reach"),
     ],
 )
-def test_chat_reports_model_failure(tmp_path, monkeypatch, failure, status, diagnostic):
+def test_chat_reports_model_failure(monkeypatch, failure, status, diagnostic):
     def fail(request, timeout):
         assert timeout == 15 * 60
         raise failure
 
     monkeypatch.setattr(urllib.request, "urlopen", fail)
-    editor = ConfigEditor(tmp_path / "config.toml", Config())
     with pytest.raises(EditorError) as caught:
-        editor.chat({"text": "", "messages": [{"role": "user", "content": "Help"}]})
+        _request_completion(ModelSpec(), [{"role": "user", "content": "Help"}])
     assert caught.value.status == status
     assert diagnostic in str(caught.value)
+
+
+def test_chat_deadline_closes_trickling_response_and_allows_retry(tmp_path, model, monkeypatch):
+    disconnected = threading.Event()
+
+    class SlowModel(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    time.sleep(0.05)
+            except ConnectionError:
+                disconnected.set()
+
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    body = {"text": "", "messages": [{"role": "user", "content": "Help"}]}
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowModel) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            editor.model.base_url = f"http://127.0.0.1:{server.server_port}"
+            with monkeypatch.context() as patch:
+                patch.setattr("sadoc.ui_config._CONFIG_MODEL_TIMEOUT_MINUTES", 2 / 60)
+                with pytest.raises(EditorError, match="timed out") as caught:
+                    editor.chat(body)
+            assert caught.value.status == 504
+            assert disconnected.wait(2)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    editor.model.base_url, _, replies = model
+    replies.append({"reply": "Ready.", "text": None})
+    assert editor.chat(body)["reply"] == "Ready."
 
 
 def test_config_requires_auth_and_action_header(editor, model, monkeypatch):
