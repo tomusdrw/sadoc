@@ -196,10 +196,16 @@ use the [recipe replay guide](recipe-replay.md).
      connections from other peers. The deploy script automatically joins
      `$NORI_PUBLISH_NETWORK`, and Nori enforces admin login on the assigned port
      while scrubbing its session cookies before forwarding to Sadoc.
+   - **Live Wire on a trusted HTTP network (including Tailscale):** Leave
+     `SADOC_UI_TOKEN` unset. The dashboard works with live previews disabled.
+     To enable them, set `SADOC_UI_UNSAFE_LIVE=1` in Nori's service environment
+     and redeploy. Anyone who can reach the dashboard through Nori can then
+     read the service log, live Pi output and saved Pi timelines. Sadoc shows
+     an unsafe-mode warning at the bottom of the page. Nori can still require
+     its own login on the published port.
    - **Direct / external reverse proxy:** Set `ui_host = "0.0.0.0"` in
      `config.toml`, set `SADOC_UI_TOKEN` in Nori's encrypted environment editor
-     (non-loopback binds are refused without `SADOC_UI_TOKEN` or
-     `SADOC_UI_TRUST_PROXY_AUTH=1`), and terminate TLS in front of the service
+     and terminate TLS in front of the service
      (session cookies carry `HttpOnly; Secure; SameSite=Strict`). When behind a
      reverse proxy with `SADOC_UI_TOKEN`, also set `SADOC_UI_TRUSTED_PROXIES`
      (comma-separated proxy IPs/CIDRs, e.g. `127.0.0.1,172.17.0.0/16`) so

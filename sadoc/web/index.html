@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="parchment">
+<html lang="en" data-theme="parchment" data-live-mode="{{live_mode}}" data-job-actions="{{job_actions}}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -188,6 +188,7 @@
                 <button class="inline-action inline-action-dark" data-jump="logs" type="button">Expand →</button>
               </header>
               <div class="wire-pi-preview hidden clickable" id="overview-pi-status" data-jump="logs" role="button" tabindex="0" aria-label="Live Pi agent activity"></div>
+              <p class="live-disabled empty-state">Live previews are disabled.</p>
               <div class="terminal terminal-rail" id="overview-logs"></div>
             </section>
           </aside>
@@ -294,6 +295,7 @@
         </div>
 
         <div class="wire-frame wire-frame-full" id="panel-console">
+          <p class="live-disabled empty-state">Live previews are disabled.</p>
           <div class="wire-live-head hidden" id="live-task-bar">
             <div class="wire-live-status">
               <span class="wire-live-dot" id="pi-status-dot" data-state="idle" aria-hidden="true"></span>
@@ -389,6 +391,7 @@
 
     <span id="view-title" class="sr-only" aria-live="polite">Ledger</span>
     <footer class="folio-foot mono">
+      <strong class="unsafe-live-warning">Unsafe mode · Anyone with access to this dashboard can read live logs and agent output without a Sadoc UI token.</strong>
       <span>Keys: <kbd>1</kbd>–<kbd>7</kbd> views · <kbd>/</kbd> filter · <kbd>r</kbd> refresh · <kbd>Esc</kbd> close</span>
     </footer>
   </div>

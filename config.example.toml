@@ -44,10 +44,9 @@ timezone = "UTC"  # IANA zone, e.g. "Europe/Warsaw"
 # Bounds on each repository's planned interval between dependency scans.
 min_interval_hours = 12
 max_interval_hours = 720
-# Live status UI served alongside `sadoc serve`. Binding to a non-loopback
-# address such as "0.0.0.0" requires setting `SADOC_UI_TOKEN` in the service
-# environment (e.g. ~/.sadoc/secrets.env). Set `ui = false` (or `--no-ui`) to
-# disable the UI completely.
+# Status UI served alongside `sadoc serve`. The dashboard works without a token.
+# Live Wire requires SADOC_UI_TOKEN or an explicit SADOC_UI_UNSAFE_LIVE=1 in
+# the service environment. The latter allows live output over HTTP.
 ui = true
 ui_host = "127.0.0.1"
 ui_port = 8765

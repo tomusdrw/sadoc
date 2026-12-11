@@ -94,6 +94,7 @@ ORDER BY
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
+UI_UNSAFE_LIVE_ENV = "SADOC_UI_UNSAFE_LIVE"
 UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
 UI_TRUST_PROXY_AUTH_ENV = "SADOC_UI_TRUST_PROXY_AUTH"
 UI_ALLOWED_HOSTS_ENV = "SADOC_UI_ALLOWED_HOSTS"
@@ -892,7 +893,8 @@ class ActivityHub:
 class StateReader:
     """Read-only SQLite projections backing the dashboard API."""
 
-    def __init__(self, db_path: Path, cfg: Config, hub: ActivityHub):
+    def __init__(self, db_path: Path, cfg: Config, hub: ActivityHub, *, live_previews: bool = True):
+        self.live_previews = live_previews
         self.db_path = Path(db_path)
         self.cfg = cfg
         self.hub = hub
@@ -949,6 +951,9 @@ class StateReader:
                 "reasoning": spec.reasoning,
             }
         snap = self.hub.snapshot()
+        if not self.live_previews and snap["active_job"]:
+            # The current step can contain a service log line or live Pi output.
+            snap["active_job"].pop("step", None)
         return {
             **snap,
             "window": window_str,
@@ -1560,6 +1565,10 @@ class StateReader:
     def _attach_attempt_pi_meta(
         self, conn: sqlite3.Connection | None, attempts: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        if not self.live_previews:
+            for attempt in attempts:
+                attempt["has_pi_stream"] = False
+            return attempts
         if not attempts:
             return attempts
         live = self.hub.pi_snapshot()
@@ -2108,6 +2117,9 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.trusted_proxies = trusted_proxies
         self.trust_proxy_auth = bool(trust_proxy_auth)
         self.allowed_hosts = allowed_hosts
+        self.allow_job_actions = bool(
+            auth_token or trust_proxy_auth or is_loopback_host(server_address[0])
+        )
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
@@ -2337,9 +2349,16 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
             cache = "public, max-age=3600" if path == "/assets/logo.png" else "no-cache"
-            self._send_bytes(
-                file_path.read_bytes(), content_type, cache_control=cache, head_only=head_only
-            )
+            body = file_path.read_bytes()
+            if path in ("/", "/index.html"):
+                mode = "disabled"
+                if self.server.reader.live_previews:
+                    mode = "token" if self.server.auth_token else "unsafe"
+                body = body.replace(b"{{live_mode}}", mode.encode("ascii"))
+                body = body.replace(
+                    b"{{job_actions}}", b"enabled" if self.server.allow_job_actions else b"disabled"
+                )
+            self._send_bytes(body, content_type, cache_control=cache, head_only=head_only)
             return
 
         if path == "/healthz":
@@ -2366,6 +2385,18 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
 
+        reader = self.server.reader
+        if not reader.live_previews and (
+            path in ("/api/stream", "/api/logs", "/api/live", "/api/live/history")
+            or (path.startswith("/api/attempts/") and path.endswith("/pi"))
+        ):
+            self._send_json(
+                {"error": "Live previews are disabled."},
+                status=HTTPStatus.FORBIDDEN,
+                head_only=head_only,
+            )
+            return
+
         if path == "/api/stream":
             if head_only:
                 self.send_response(HTTPStatus.OK)
@@ -2375,8 +2406,6 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._handle_sse(query)
             return
-
-        reader = self.server.reader
 
         if path == "/api/runs":
             self._handle_config("list", repo=self._str_param(query, "repo"), head_only=head_only)
@@ -2696,6 +2725,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return
             self.server.clear_auth_failures(client_ip)
+            if path in ("/api/run", "/api/prs/refresh") and not self.server.allow_job_actions:
+                self._send_json(
+                    {"error": "Remote job controls require authentication."},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
             if path == "/api/prs/refresh":
                 if self.headers.get("X-Sadoc-Action") != "refresh":
                     self._send_json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
@@ -2851,17 +2886,16 @@ class UIServer:
             os.environ.get(UI_ALLOWED_HOSTS_ENV, "") if allowed_hosts is None else allowed_hosts
         )
         self.allowed_hosts = _parse_allowed_hosts(raw_allowed_hosts)
-        self.reader = StateReader(self.db_path, cfg, hub)
+        unsafe_live = os.environ.get(UI_UNSAFE_LIVE_ENV, "").strip().lower() in _TRUTHY_ENV_VALUES
+        self.reader = StateReader(
+            self.db_path, cfg, hub, live_previews=bool(self.auth_token) or unsafe_live
+        )
         self._httpd: _SadocHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> str:
         host = self.cfg.service.ui_host
         port = self.cfg.service.ui_port
-        if not is_loopback_host(host) and not self.auth_token and not self.trust_proxy_auth:
-            raise ValueError(
-                f"refusing to bind UI to non-loopback address {host!r} without {UI_TOKEN_ENV}"
-            )
         self._httpd = _SadocHTTPServer(
             (host, port),
             self.reader,
