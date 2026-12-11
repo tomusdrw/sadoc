@@ -10,6 +10,7 @@ import pytest
 
 from sadoc.config import Config, ModelSpec, Service, load
 from sadoc.ui import ActivityHub, UIServer
+from sadoc.ui_config import ConfigEditor, EditorError
 
 TOKEN = "config-ui-test"
 
@@ -179,6 +180,29 @@ def test_chat_uses_history_and_refuses_invalid_model_output(editor, model):
     assert requests[0]["messages"][1:3] == history[:2]
     assert json.loads(requests[0]["messages"][-1]["content"])["request"] == "Use two."
     assert load(path).run_workers == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "diagnostic"),
+    [
+        (TimeoutError(), 504, "timed out waiting for the model (limit: 15 minutes)"),
+        (urllib.error.URLError(TimeoutError()), 504, "timed out waiting for the model"),
+        (urllib.error.HTTPError("", 504, "", {}, None), 504, "reported a timeout (HTTP 504)"),
+        (urllib.error.HTTPError("", 503, "", {}, None), 502, "endpoint returned HTTP 503"),
+        (urllib.error.URLError(ConnectionRefusedError()), 502, "Could not reach"),
+    ],
+)
+def test_chat_reports_model_failure(tmp_path, monkeypatch, failure, status, diagnostic):
+    def fail(request, timeout):
+        assert timeout == 15 * 60
+        raise failure
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    with pytest.raises(EditorError) as caught:
+        editor.chat({"text": "", "messages": [{"role": "user", "content": "Help"}]})
+    assert caught.value.status == status
+    assert diagnostic in str(caught.value)
 
 
 def test_config_requires_auth_and_action_header(editor, model, monkeypatch):

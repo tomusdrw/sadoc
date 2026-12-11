@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 import tomllib
+import urllib.error
 import urllib.request
 from contextlib import closing
 from http import HTTPStatus
@@ -39,6 +40,7 @@ MAX_MESSAGE_CHARS = 4000
 # JSON escaping can take up to six bytes per byte of draft or conversation text.
 MAX_REQUEST_BYTES = 6 * (MAX_CONFIG_BYTES + MAX_CHAT_MESSAGES * MAX_MESSAGE_CHARS * 4) + 4096
 _MAX_COMPLETION_BYTES = 512 * 1024
+_CONFIG_MODEL_TIMEOUT_MINUTES = 15
 _INSTRUCTIONS = """You help the operator edit Sadoc's TOML configuration.
 Reply in the user's language. Return a JSON object with "reply" (brief explanation)
 and "text" (the complete proposed TOML, or null if discussing or asking a question).
@@ -323,9 +325,28 @@ class ConfigEditor:
                 data=json.dumps(payload).encode(),
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(request, timeout=50) as response:
+            with urllib.request.urlopen(
+                request, timeout=_CONFIG_MODEL_TIMEOUT_MINUTES * 60
+            ) as response:
                 raw = response.read(_MAX_COMPLETION_BYTES + 1)
-        except (AttributeError, OSError, HTTPException, ValueError):
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT):
+                raise EditorError(
+                    HTTPStatus.GATEWAY_TIMEOUT,
+                    f"The model endpoint reported a timeout (HTTP {exc.code}). Try again.",
+                ) from None
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, f"The model endpoint returned HTTP {exc.code}."
+            ) from None
+        except (AttributeError, OSError, HTTPException, ValueError) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(cause, TimeoutError):
+                raise EditorError(
+                    HTTPStatus.GATEWAY_TIMEOUT,
+                    f"Sadoc timed out waiting for the model "
+                    f"(limit: {_CONFIG_MODEL_TIMEOUT_MINUTES} minutes). Try again.",
+                ) from None
             raise EditorError(
                 HTTPStatus.BAD_GATEWAY, "Could not reach the configured model."
             ) from None

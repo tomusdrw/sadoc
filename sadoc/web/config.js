@@ -76,8 +76,10 @@
         options.headers = { "Content-Type": "application/json", "X-Sadoc-Action": "config" };
         options.body = JSON.stringify(body);
       }
-      // Allow the server's model request to finish within its own timeout first.
-      const timer = setTimeout(() => controller.abort(), path === "/api/config/chat" ? 60000 : 15000);
+      // Give Sadoc a minute to return its 15-minute model timeout to the editor.
+      const isChat = path === "/api/config/chat";
+      const timeoutMs = isChat ? 16 * 60_000 : 15_000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await fetch(path, options);
         if (response.status === 401) onUnauthorized();
@@ -94,7 +96,11 @@
         }
         return data;
       } catch (error) {
-        if (controller.signal.aborted) throw new Error("The request timed out. Try again.");
+        if (controller.signal.aborted) {
+          throw new Error(isChat
+            ? "The browser timed out after 16 minutes waiting for Sadoc to reply. Try again."
+            : "The request timed out. Try again.");
+        }
         throw error;
       } finally {
         clearTimeout(timer);

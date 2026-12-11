@@ -1207,7 +1207,10 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
-          setTimeout: (callback, delay) => setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay),
+          setTimeout: (callback, delay) => {
+            if (hangChat) assert.equal(delay, 16 * 60_000);
+            return setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay);
+          },
           clearTimeout,
           setInterval: () => 0,
           clearInterval: () => {},
@@ -1410,7 +1413,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           input.value = "Use two workers instead.";
           hangChat = true;
           await chat.dispatch("submit", { preventDefault() {} });
-          assert.match(elementsById.get("config-chat-status").textContent, /timed out/);
+          assert.match(elementsById.get("config-chat-status").textContent, /browser timed out after 16 minutes/i);
           assert.equal(input.value, "Use two workers instead.");
           assert.equal(elementsById.get("config-send").disabled, false);
           hangChat = false;
