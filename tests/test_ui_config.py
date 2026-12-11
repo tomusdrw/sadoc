@@ -324,8 +324,10 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
             )
             assert page.evaluate('document.querySelector("#config-message").readOnly')
             page.wait_for(
-                """performance.getEntriesByType("resource").some(({name}) =>
-                   name.includes("/api/config/conversation?known="))"""
+                """performance.getEntriesByType("resource").some(({name}) => {
+                    const url = new URL(name);
+                    return url.pathname === "/api/config/conversation" && url.searchParams.get("known");
+                })"""
             )
             page.evaluate("""
                 const draft = document.querySelector("#config-text");
