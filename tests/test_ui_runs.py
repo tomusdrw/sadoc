@@ -278,6 +278,7 @@ def test_run_form_preserves_edits_and_saves_only_on_submit(tmp_path):
 <script>
 (async () => {
     const assert = (condition, message) => {if (!condition) throw Error(message)};
+    delete URLSearchParams.prototype.size;
     const root = document.querySelector("main");
     const calls = [], pending = [];
     let turns = [];

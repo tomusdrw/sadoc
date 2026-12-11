@@ -205,8 +205,8 @@
 
     const chat = window.SadocChat.connect({
       request: (body, query) => {
-        const params = new URLSearchParams(query);
-        return request("/api/config/conversation" + (params.size ? "?" + params : ""), body);
+        const params = new URLSearchParams(query).toString();
+        return request("/api/config/conversation" + (params ? "?" + params : ""), body);
       },
       earlier: $("config-chat-earlier"),
       log: conversation,

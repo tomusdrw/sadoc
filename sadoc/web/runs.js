@@ -645,7 +645,7 @@
           const params = new URLSearchParams(query);
           params.set("id", conversationId);
           if (local) params.set("repo", repo);
-          const action = "conversation" + (params.size ? "?" + params : "");
+          const action = "conversation?" + params;
           if (body === undefined) return api("/api/runs/" + action);
           return post(action, body);
         },

@@ -291,6 +291,10 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
     with TemporaryDirectory(prefix="sd-chat-", dir=_short_temp_base()) as profile:
         proc, page = _launch_chromium_page(browser, Path(profile))
         try:
+            page._send_cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": "delete URLSearchParams.prototype.size"},
+            )
             page.navigate(url)
             page.evaluate(
                 'fetch("/api/auth", {method:"POST", headers:{"Content-Type":"application/json"},'
@@ -319,6 +323,10 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
                 'document.querySelector("#config-messages").textContent.includes("worker count")'
             )
             assert page.evaluate('document.querySelector("#config-message").readOnly')
+            page.wait_for(
+                """performance.getEntriesByType("resource").some(({name}) =>
+                   name.includes("/api/config/conversation?known="))"""
+            )
             page.evaluate("""
                 const draft = document.querySelector("#config-text");
                 const original = draft.value;
