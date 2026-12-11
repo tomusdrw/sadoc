@@ -1,15 +1,19 @@
 """HTTP contract for configuration edits and model-proposed repairs."""
 
 import json
+import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from sadoc.config import Config, ModelSpec, Service, load
 from sadoc.ui import ActivityHub, UIServer
+from sadoc.ui_config import ConfigEditor, EditorError, _request_completion
 
 TOKEN = "config-ui-test"
 
@@ -40,7 +44,11 @@ def model():
             assert self.path == "/v1/chat/completions"
             assert self.headers.get("Authorization") is None
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            content = json.dumps(replies.pop(0))
+            reply = replies.pop(0)
+            if isinstance(reply, HTTPStatus):
+                self.send_error(reply)
+                return
+            content = json.dumps(reply)
             body = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
             self.send_response(200)
             self.end_headers()
@@ -179,6 +187,127 @@ def test_chat_uses_history_and_refuses_invalid_model_output(editor, model):
     assert requests[0]["messages"][1:3] == history[:2]
     assert json.loads(requests[0]["messages"][-1]["content"])["request"] == "Use two."
     assert load(path).run_workers == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "diagnostic"),
+    [
+        (TimeoutError(), 504, "timed out waiting for the model (limit: 15 minutes)"),
+        (urllib.error.URLError(TimeoutError()), 504, "timed out waiting for the model"),
+        (urllib.error.HTTPError("", 504, "", {}, None), 504, "reported a timeout (HTTP 504)"),
+        (urllib.error.HTTPError("", 503, "", {}, None), 502, "endpoint returned HTTP 503"),
+        (urllib.error.URLError(ConnectionRefusedError()), 502, "Could not reach"),
+    ],
+)
+def test_chat_reports_model_failure(monkeypatch, failure, status, diagnostic):
+    def fail(request, timeout):
+        assert timeout == 15 * 60
+        raise failure
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    with pytest.raises(EditorError) as caught:
+        _request_completion(ModelSpec(), [{"role": "user", "content": "Help"}])
+    assert caught.value.status == status
+    assert diagnostic in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"startup message\n{}",
+        b"null",
+        b'{"reply": "ok"}',
+        b'{"reply": "ok", "text": []}',
+        b'{"error": "failure", "status": "invalid"}',
+        b'{"error": [], "status": 504}',
+        b'{"error": "failure", "status": 200}',
+    ],
+)
+def test_invalid_child_output_returns_bad_gateway(tmp_path, monkeypatch, output):
+    child = subprocess.CompletedProcess([], 0, stdout=output)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: child)
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    with pytest.raises(EditorError, match="unreadable response") as caught:
+        editor._complete([])
+    assert caught.value.status == 502
+
+
+@pytest.mark.parametrize(
+    ("model_status", "editor_status", "message"),
+    [
+        (
+            HTTPStatus.GATEWAY_TIMEOUT,
+            504,
+            "The model endpoint reported a timeout (HTTP 504). Try again.",
+        ),
+        (HTTPStatus.SERVICE_UNAVAILABLE, 502, "The model endpoint returned HTTP 503."),
+    ],
+)
+def test_chat_relays_child_error_to_http_client(
+    editor, model, model_status, editor_status, message
+):
+    url, _ = editor
+    _, _, replies = model
+    replies.append(model_status)
+    body = {"text": "", "messages": [{"role": "user", "content": "Help"}]}
+    status, result = call(url, "/api/config/chat", body)
+    assert status == editor_status
+    assert result["error"] == message
+
+
+def test_child_crash_logs_redacted_diagnostic(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("MODEL_API_KEY", "example-secret-value")
+
+    def crash(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            1, [], stderr=b"TypeError: could not process example-secret-value"
+        )
+
+    monkeypatch.setattr(subprocess, "run", crash)
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    with pytest.raises(EditorError, match="request failed") as caught:
+        editor._complete([])
+    assert caught.value.status == 502
+    assert "TypeError: could not process [REDACTED]" in caplog.text
+    assert "example-secret-value" not in caplog.text
+    assert "TypeError" not in str(caught.value)
+
+
+def test_chat_deadline_closes_trickling_response_and_allows_retry(tmp_path, model, monkeypatch):
+    disconnected = threading.Event()
+
+    class SlowModel(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    time.sleep(0.05)
+            except ConnectionError:
+                disconnected.set()
+
+    editor = ConfigEditor(tmp_path / "config.toml", Config())
+    body = {"text": "", "messages": [{"role": "user", "content": "Help"}]}
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowModel) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            editor.model.base_url = f"http://127.0.0.1:{server.server_port}"
+            with monkeypatch.context() as patch:
+                patch.setattr("sadoc.ui_config._CONFIG_MODEL_TIMEOUT_MINUTES", 2 / 60)
+                with pytest.raises(EditorError, match="timed out") as caught:
+                    editor.chat(body)
+            assert caught.value.status == 504
+            assert disconnected.wait(2)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    editor.model.base_url, _, replies = model
+    replies.append({"reply": "Ready.", "text": None})
+    assert editor.chat(body)["reply"] == "Ready."
 
 
 def test_config_requires_auth_and_action_header(editor, model, monkeypatch):

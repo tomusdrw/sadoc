@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import stat
+import subprocess
+import sys
 import tomllib
+import urllib.error
 import urllib.request
 from contextlib import closing
+from dataclasses import asdict
 from http import HTTPStatus
 from http.client import HTTPException
 from pathlib import Path
@@ -32,6 +37,7 @@ from .piworker import (
 )
 from .run_catalog import RunCatalog
 from .sanitize import contains_credentials as _contains_credentials
+from .sanitize import redact_secrets
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CHAT_MESSAGES = 12
@@ -39,6 +45,7 @@ MAX_MESSAGE_CHARS = 4000
 # JSON escaping can take up to six bytes per byte of draft or conversation text.
 MAX_REQUEST_BYTES = 6 * (MAX_CONFIG_BYTES + MAX_CHAT_MESSAGES * MAX_MESSAGE_CHARS * 4) + 4096
 _MAX_COMPLETION_BYTES = 512 * 1024
+_CONFIG_MODEL_TIMEOUT_MINUTES = 15
 _INSTRUCTIONS = """You help the operator edit Sadoc's TOML configuration.
 Reply in the user's language. Return a JSON object with "reply" (brief explanation)
 and "text" (the complete proposed TOML, or null if discussing or asking a question).
@@ -307,43 +314,112 @@ class ConfigEditor:
         return {"reply": reply, "text": proposal if proposal != text else None}
 
     def _complete(self, messages: list[dict]) -> tuple[str, str | None]:
-        model = self.model
-        payload = {"model": model.model, "messages": messages, "max_tokens": model.max_tokens}
-        if model.reasoning_effort is not None:
-            payload["chat_template_kwargs"] = {"reasoning_effort": model.reasoning_effort}
+        # urlopen only limits socket inactivity. A killable process also bounds DNS,
+        # redirects and responses that keep sending bytes past the chat deadline.
         try:
-            base = model.base_url.rstrip("/")
-            if not base.endswith("/v1"):
-                base += "/v1"
-            url = urlsplit(base)
-            if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
-                raise ValueError("invalid model URL")
-            request = urllib.request.Request(
-                f"{base}/chat/completions",
-                data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json"},
+            result = subprocess.run(
+                [sys.executable, "-m", "sadoc.ui_config"],
+                cwd=Path(__file__).resolve().parent.parent,
+                input=json.dumps({"model": asdict(self.model), "messages": messages}).encode(),
+                capture_output=True,
+                timeout=_CONFIG_MODEL_TIMEOUT_MINUTES * 60,
+                check=True,
             )
-            with urllib.request.urlopen(request, timeout=50) as response:
-                raw = response.read(_MAX_COMPLETION_BYTES + 1)
-        except (AttributeError, OSError, HTTPException, ValueError):
+        except subprocess.TimeoutExpired:
+            raise _config_model_timeout() from None
+        except subprocess.CalledProcessError as exc:
+            diagnostic = redact_secrets(
+                (exc.stderr or b"").decode(errors="replace"), secret_names=self.secret_names
+            )
+            logging.getLogger(__name__).error(
+                "Configuration agent exited with code %s: %s", exc.returncode, diagnostic[-4096:]
+            )
             raise EditorError(
-                HTTPStatus.BAD_GATEWAY, "Could not reach the configured model."
+                HTTPStatus.BAD_GATEWAY, "The configuration agent request failed."
+            ) from None
+        except OSError:
+            logging.getLogger(__name__).exception("Could not start the configuration agent")
+            raise EditorError(
+                HTTPStatus.BAD_GATEWAY, "The configuration agent request failed."
             ) from None
         try:
-            if len(raw) > _MAX_COMPLETION_BYTES:
-                raise ValueError("oversized completion")
-            content = _strip_json_fences(json.loads(raw)["choices"][0]["message"]["content"])
-            response = json.loads(content)
-            reply, proposal = response["reply"], response["text"]
-            if not isinstance(reply, str) or not reply.strip():
-                raise ValueError("empty reply")
-            if proposal is not None and not isinstance(proposal, str):
-                raise ValueError("invalid proposal")
-            return reply.strip()[:MAX_MESSAGE_CHARS], proposal
-        except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            answer = json.loads(result.stdout)
+            if not isinstance(answer, dict):
+                raise ValueError("invalid agent response")
+            if "error" in answer:
+                status, message = answer["status"], answer["error"]
+                if type(status) is not int or status not in (502, 504):
+                    raise ValueError("invalid agent status")
+                if not isinstance(message, str) or not message.strip():
+                    raise ValueError("invalid agent error")
+                raise EditorError(HTTPStatus(status), message)
+            return _completion_fields(answer)
+        except (ValueError, KeyError, TypeError, RecursionError):
             raise EditorError(
-                HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
+                HTTPStatus.BAD_GATEWAY, "The configuration agent returned an unreadable response."
             ) from None
+
+
+def _completion_fields(answer: dict) -> tuple[str, str | None]:
+    reply, proposal = answer["reply"], answer["text"]
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("empty reply")
+    if proposal is not None and not isinstance(proposal, str):
+        raise ValueError("invalid proposal")
+    return reply.strip()[:MAX_MESSAGE_CHARS], proposal
+
+
+def _config_model_timeout() -> EditorError:
+    return EditorError(
+        HTTPStatus.GATEWAY_TIMEOUT,
+        f"Sadoc timed out waiting for the model (limit: {_CONFIG_MODEL_TIMEOUT_MINUTES} minutes). Try again.",
+    )
+
+
+def _request_completion(model: config.ModelSpec, messages: list[dict]) -> tuple[str, str | None]:
+    payload = {"model": model.model, "messages": messages, "max_tokens": model.max_tokens}
+    if model.reasoning_effort is not None:
+        payload["chat_template_kwargs"] = {"reasoning_effort": model.reasoning_effort}
+    try:
+        base = model.base_url.rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        url = urlsplit(base)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+            raise ValueError("invalid model URL")
+        request = urllib.request.Request(
+            f"{base}/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(
+            request, timeout=_CONFIG_MODEL_TIMEOUT_MINUTES * 60
+        ) as response:
+            raw = response.read(_MAX_COMPLETION_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT):
+            raise EditorError(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                f"The model endpoint reported a timeout (HTTP {exc.code}). Try again.",
+            ) from None
+        raise EditorError(
+            HTTPStatus.BAD_GATEWAY, f"The model endpoint returned HTTP {exc.code}."
+        ) from None
+    except (AttributeError, OSError, HTTPException, ValueError) as exc:
+        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(cause, TimeoutError):
+            raise _config_model_timeout() from None
+        raise EditorError(HTTPStatus.BAD_GATEWAY, "Could not reach the configured model.") from None
+    try:
+        if len(raw) > _MAX_COMPLETION_BYTES:
+            raise ValueError("oversized completion")
+        content = _strip_json_fences(json.loads(raw)["choices"][0]["message"]["content"])
+        return _completion_fields(json.loads(content))
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+        raise EditorError(
+            HTTPStatus.BAD_GATEWAY, "The model returned an unreadable response. Try again."
+        ) from None
 
 
 _DRAFT_TIMEOUT_MINUTES = 10
@@ -595,3 +671,15 @@ class RunEditor:
                 else None
             ),
         }
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin.buffer)
+    try:
+        reply, proposal = _request_completion(
+            config.ModelSpec(**request["model"]), request["messages"]
+        )
+        answer = {"reply": reply, "text": proposal}
+    except EditorError as error:
+        answer = {"error": str(error), "status": error.status}
+    sys.stdout.buffer.write(json.dumps(answer).encode())
