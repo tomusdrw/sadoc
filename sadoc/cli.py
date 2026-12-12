@@ -584,6 +584,11 @@ def _report_run(args, opened, results):
     return 0
 
 
+def cmd_check_malware(args, cfg, gh, state) -> int:
+    worker = pipeline.Worker(cfg, gh, state, notifier=_make_notifier(cfg, state, cfg.dry_run))
+    return int(bool(worker.sweep_malware()))
+
+
 # ---------------------------------------------------------------- monitor
 def cmd_monitor(args, cfg, gh, state) -> int:
     worker = pipeline.Worker(
@@ -875,9 +880,7 @@ def main() -> int:
     guard = sub.add_parser(
         "check-malware", help="check tracked update targets for confirmed malware"
     )
-    guard.set_defaults(
-        func=lambda args, cfg, gh, state: int(bool(pipeline.Worker(cfg, gh, state).sweep_malware()))
-    )
+    guard.set_defaults(func=cmd_check_malware)
 
     p_mon = sub.add_parser("monitor", help="watch open PRs")
     p_mon.add_argument("--json", action="store_true")

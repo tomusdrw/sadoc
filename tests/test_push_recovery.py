@@ -278,6 +278,8 @@ def _toolchain_group(project):
 
 def test_toolchain_pr_binds_all_pins_and_lockfile_to_verification(project, monkeypatch):
     group = _toolchain_group(project)
+    project.worker.cfg.auto_merge_tiers = [group.tier]
+    project.worker.notify = Mock()
     original_prompt = project.session.prompt
 
     def prompt(self, text, **kwargs):
@@ -299,6 +301,9 @@ def test_toolchain_pr_binds_all_pins_and_lockfile_to_verification(project, monke
     assert result.status == "pr_opened", result.detail
     assert set(result.changes) == group.touch
     assert "human review" in result.detail
+    project.worker.notify.assert_called_once()
+    alert = project.worker.notify.call_args.args[0]
+    assert alert.kind == "pr_opened" and alert.attention
     project.gh.pr_merge.assert_not_called()
     [saved] = project.worker._updates_for_pr("o/r", group.tier, number=7)
     assert saved.latest == "4.18.1"

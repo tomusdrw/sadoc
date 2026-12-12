@@ -381,6 +381,11 @@ lookup. If the advisory service remains unavailable, publication waits. The
 continuous service keeps the update in its queue with a retry time 15 minutes
 later. Nightly runs check it again on the next run.
 
+For dependency PRs in `merge.auto_merge_tier`, Sadoc emails you when it merges
+the PR or needs your help. Private testing notes are included in that email.
+PRs that require manual review, including toolchain updates and baseline
+repairs, get an email when they open.
+
 Repeated discovery failures with the same prerequisite and version share one
 notification. The Notifications tab shows the occurrence count and last-seen
 time. A changed prerequisite or a recurrence after recovery triggers another

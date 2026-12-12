@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import time
 from contextlib import closing
+from copy import copy
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -183,7 +184,10 @@ class Service:
 
     def poll_malware(self, stopped):
         with closing(State(self.state.path, worker=True)) as state:
-            worker = Worker(self.cfg, self.worker.gh, state)
+            notifier = copy(self.worker.notifier)
+            if notifier is not None:
+                notifier.state = state
+            worker = Worker(self.cfg, self.worker.gh, state, notifier=notifier)
             while not stopped.is_set():
                 started = time.monotonic()
                 try:

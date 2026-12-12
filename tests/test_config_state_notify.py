@@ -361,7 +361,6 @@ def test_email_subjects_distinguish_informative_from_attention_required():
     from sadoc import email_template as et
 
     informative = [
-        alerts.pr_opened("o/r", 1, "http://x", "A", 1, ["a: 1 -> 2"]),
         alerts.auto_merged("o/r", 1, "http://x", "A"),
         alerts.review_received("o/r", 1, "http://x", "alice", "thanks", addressed=True),
         alerts.unsupported_ecosystem("o/r", ["Gradle"], ["build.gradle"]),
@@ -385,6 +384,7 @@ def test_email_subjects_distinguish_informative_from_attention_required():
         alerts.pr_opened("o/r", 2, "http://x", "B", 1, ["a: 1 -> 2"]),
         alerts.pr_opened("o/r", 3, "http://x", "C", 1, ["a: 1 -> 2"]),
         alerts.pr_opened("o/r", 4, "http://x", "A", 1, ["node: 20 -> 22"], is_toolchain=True),
+        alerts.pr_opened("o/r", 1, "http://x", "A", 1, ["a: 1 -> 2"]),
         alerts.ci_failed("o/r", 1, "http://x", "A", "tests failed"),
         alerts.review_received("o/r", 1, "http://x", "alice", "please split", addressed=False),
         alerts.ready_to_merge("o/r", 1, "http://x", "B"),
@@ -407,7 +407,7 @@ def test_email_subjects_distinguish_informative_from_attention_required():
     assert "Extra notes (kept out of the PR)" in extra_alert.text
     assert "could not run locally" in extra_alert.text
     assert et.WARN in extra_alert.html
-    assert et.ACCENT in informative[0].html
+    assert et.OK in informative[0].html
     assert et.DANGER in attention[2].html
 
     # Attention tag can be customized via [persona].
