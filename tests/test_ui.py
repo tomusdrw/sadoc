@@ -1180,6 +1180,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const configTurns = [];
         const configError = "run.workers must be an integer from 1 to 3";
         let badConfigBody = false;
+        let configInstance = "one";
         let configReference = {run: {workers: "Parallel workers."}};
         let hangChat = false;
         const chatTimers = [];
@@ -1254,7 +1255,12 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 if (badConfigBody) {
                   return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
                 }
-                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: configReference }) };
+                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: configReference, can_restart: true, instance: configInstance }) };
+              }
+              if (url === "/api/config/restart") {
+                assert.deepEqual(payload, {revision: "second", instance: "one"});
+                configInstance = "two";
+                return {ok: true, json: async () => ({restart_pending: true})};
               }
               if (url.endsWith("/conversation") && !payload) return {ok: true, json: async () => ({turns: configTurns})};
               if (url.endsWith("/conversation") && hangChat) {
@@ -1389,6 +1395,8 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.ok(turns[0].children[1].textContent.includes(configError));
           assert.equal(turns[1].children[1].textContent, "Use three workers.");
           assert.equal(draft.value, fixedTOML);
+          const restart = elementsById.get("config-restart");
+          assert.equal(restart.disabled, true);
           assert.match(highlight.innerHTML, /toml-changed.*workers/);
           assert.doesNotMatch(highlight.innerHTML, /toml-error/);
           assert.equal(draft.getAttribute("aria-invalid"), "false");
@@ -1397,6 +1405,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           await editor.dispatch("submit", { preventDefault() {} });
           assert.deepEqual(configCalls[4].payload, { text: fixedTOML, revision: "first" });
           assert.doesNotMatch(highlight.innerHTML, /toml-changed/);
+          assert.equal(restart.disabled, false);
 
           badConfigBody = true;
           await elementsById.get("config-reload").dispatch("click");
@@ -1429,6 +1438,14 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           await chat.dispatch("submit", { preventDefault() {} });
           assert.equal(configCalls.at(-1).payload.message, "Use two workers instead.");
           assert.equal(input.value, "");
+          await editor.dispatch("submit", {preventDefault() {}});
+          await restart.dispatch("click");
+          assert.equal(configCalls.at(-1).url, "/api/config/restart");
+          assert.equal(restart.disabled, true);
+          await elementsById.get("refresh-btn").dispatch("click");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          assert.match(elementsById.get("config-status").textContent, /Sadoc restarted/);
+          assert.equal(restart.disabled, false);
         }
 
         run().catch((err) => {

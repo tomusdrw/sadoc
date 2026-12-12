@@ -1,7 +1,10 @@
 """HTTP contract for configuration edits and model-proposed repairs."""
 
 import json
+import os
+import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -339,10 +342,91 @@ def test_config_requires_auth_and_action_header(editor, model, monkeypatch):
     assert call(url, auth=False)[0] == 401
     assert call(url, "/api/config/chat", body, auth=False)[0] == 401
     assert call(url, "/api/config/save", body, action=False)[0] == 403
+    assert call(url, "/api/config/restart", {}, auth=False)[0] == 401
+    assert call(url, "/api/config/restart", {}, action=False)[0] == 403
+    assert call(url, "/api/config/restart", {})[0] == 503
     monkeypatch.setenv("GH_TOKEN", "test-token-with-mutation-scope")
     body["text"] = "# test-token-with-mutation-scope"
     assert call(url, "/api/config/chat", body)[0] == 422
     assert requests == []
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_serve_restarts_with_saved_config(tmp_path, supervised):
+    # Exercise the actual CLI and listener. Keep repository discovery offline.
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\necho '[]'\n")
+    gh.chmod(0o755)
+    path = tmp_path / "custom.toml"
+    path.write_text('[service]\ntimezone = "UTC"\n')
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": str(tmp_path) + os.pathsep + os.defpath,
+        "SADOC_UI_TOKEN": TOKEN,
+        "SADOC_SUPERVISED_RESTART": str(int(supervised)),
+    }
+    log = tmp_path / "service.log"
+    command = [
+        sys.executable,
+        "-m",
+        "sadoc.cli",
+        "--config",
+        str(path),
+        "--dry-run",
+        "serve",
+        "--port",
+        "0",
+    ]
+    with (
+        log.open("w") as output,
+        subprocess.Popen(command, env=env, stdout=output, stderr=output) as proc,
+    ):
+
+        def wait_for_listener(number):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and proc.poll() is None:
+                urls = re.findall(r"UI listening on (http://\S+)", log.read_text())
+                if len(urls) >= number:
+                    return urls[number - 1]
+                time.sleep(0.05)
+            pytest.fail(log.read_text())
+
+        try:
+            url = wait_for_listener(1)
+            _, snapshot = call(url)
+            assert snapshot["can_restart"] and not snapshot["restart_pending"]
+            original = {"revision": snapshot["revision"], "instance": snapshot["instance"]}
+            path.write_text("[invalid")
+            _, invalid = call(url)
+            assert (
+                call(url, "/api/config/restart", {**original, "revision": invalid["revision"]})[0]
+                == 422
+            )
+            _, saved = call(
+                url,
+                "/api/config/save",
+                {
+                    "revision": invalid["revision"],
+                    "text": '[service]\ntimezone = "Europe/Warsaw"\n',
+                },
+            )
+            assert call(url, "/api/config/restart", original)[0] == 409
+            request = {**original, "revision": saved["revision"]}
+            assert call(url, "/api/config/restart", request) == (202, {"restart_pending": True})
+            if supervised:
+                assert proc.wait(timeout=8) == 0
+            else:
+                url = wait_for_listener(2)
+                assert call(url, "/api/overview")[1]["service"]["timezone"] == "Europe/Warsaw"
+                assert call(url)[1]["instance"] != original["instance"]
+                assert call(url, "/api/config/restart", request)[0] == 409
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 def test_config_chat_blocks_configured_notification_secret(editor, model, monkeypatch):

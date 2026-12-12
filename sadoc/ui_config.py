@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from . import config
 from .config_reference import REFERENCE
@@ -178,12 +179,15 @@ def _validate_chat_messages(history: object, *, require_user: bool) -> list[dict
 
 
 class ConfigEditor:
-    def __init__(self, path: Path, cfg: config.Config):
+    def __init__(self, path: Path, cfg: config.Config, *, request_restart=None):
         self.path = path.absolute()
         self.model = cfg.model_for("config")
         self.secret_names = set(SECRET_PATTERNS).union(cfg.notify_secret_names())
         self.save_lock = Lock()
         self.chat_lock = Lock()
+        self.request_restart = request_restart
+        self.instance = uuid4().hex
+        self.restart_pending = False
 
     @staticmethod
     def _read_bytes(path: Path) -> bytes | None:
@@ -211,6 +215,9 @@ class ConfigEditor:
             "text": text,
             "revision": _revision(path, raw),
             "writable": self._writable(path),
+            "can_restart": self.request_restart is not None,
+            "instance": self.instance,
+            "restart_pending": self.restart_pending,
             "reference": REFERENCE,
         }
 
@@ -221,6 +228,8 @@ class ConfigEditor:
         if not isinstance(revision, str):
             raise EditorError(HTTPStatus.BAD_REQUEST, "Missing configuration revision.")
         with self.save_lock:
+            if self.restart_pending:
+                raise EditorError(HTTPStatus.CONFLICT, "Wait for Sadoc to restart before saving.")
             path = self.path.resolve()
             previous = self._read_bytes(path)
             if revision != _revision(path, previous):
@@ -239,6 +248,21 @@ class ConfigEditor:
             if previous != raw:
                 self._replace(path, raw, previous)
         return {"revision": _revision(path, raw)}
+
+    def prepare_restart(self, body):
+        if self.request_restart is None:
+            raise EditorError(HTTPStatus.SERVICE_UNAVAILABLE, "Restart Sadoc with its launcher.")
+        with self.save_lock:
+            saved = self.read()
+            if body.get("instance") != self.instance or body.get("revision") != saved["revision"]:
+                raise EditorError(
+                    HTTPStatus.CONFLICT, "Reload the saved configuration before restarting."
+                )
+            try:
+                config.parse(saved["text"])
+            except config.ConfigError as exc:
+                raise EditorError(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc)) from exc
+            self.restart_pending = True
 
     def _replace(self, path: Path, raw: bytes, previous: bytes | None) -> None:
         temporary = None

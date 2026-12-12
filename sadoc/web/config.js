@@ -55,6 +55,9 @@
     let lastProposalId = null;
     let preserveCrlf = false;
     let writable = false;
+    let instance = null;
+    let canRestart = false;
+    let restartPending = false;
     let busy = false;
 
     function syncHighlightScroll() {
@@ -69,19 +72,25 @@
 
     function syncControls() {
       const loaded = revision !== null;
-      editor.disabled = !loaded;
-      input.disabled = !loaded;
+      editor.disabled = !loaded || restartPending;
+      input.disabled = !loaded || restartPending;
       input.readOnly = busy || chatBusy;
-      $("config-chat-clear").disabled = busy || chatBusy;
-      $("config-save").disabled = busy || !writable || editor.value === savedText;
-      $("config-send").disabled = busy || chatBusy || !loaded || !input.value.trim();
-      $("config-reload").disabled = busy;
+      $("config-chat-clear").disabled = busy || chatBusy || restartPending;
+      $("config-save").disabled = busy || restartPending || !writable || editor.value === savedText;
+      $("config-restart").disabled = busy || chatBusy || restartPending || !canRestart || editor.value !== savedText;
+      $("config-send").disabled = busy || chatBusy || restartPending || !loaded || !input.value.trim();
+      $("config-reload").disabled = busy || restartPending;
     }
 
     function status(id, message, error = false) {
       const output = $(id);
       output.textContent = message;
       output.dataset.error = String(error);
+    }
+
+    function showRestartPending() {
+      $("config-help").textContent = "If you changed the dashboard address, reconnect at the new address.";
+      status("config-status", "Restart requested. Waiting for current work to finish and Sadoc to reconnect.");
     }
 
     async function request(path, body) {
@@ -152,17 +161,27 @@
 
     async function load(force = false) {
       if (busy) return;
-      if (revision !== null && !force) return chat.refresh();
+      if (revision !== null && !force && !restartPending) return chat.refresh();
       if (editor.value !== savedText && !window.confirm("Discard your draft and reload from disk?")) return;
       busy = true;
       if (force) editor.readOnly = true;
       syncControls();
-      status("config-status", "Loading configuration…");
+      if (!restartPending) status("config-status", "Loading configuration…");
       try {
         const data = await request("/api/config");
         if (typeof data?.text !== "string" || typeof data.revision !== "string" || typeof data.writable !== "boolean") {
           throw new Error("Unexpected configuration response.");
         }
+        const restarted = restartPending && instance !== data.instance;
+        instance = data.instance;
+        canRestart = data.can_restart === true;
+        restartPending = data.restart_pending === true;
+        if (restartPending) {
+          showRestartPending();
+          return;
+        }
+        $("config-help").textContent = canRestart ? "Save your changes, then restart to apply them."
+          : "Restart the service with its launcher. In a terminal, press Ctrl+C and rerun your sadoc serve command.";
         showReference(data.reference);
         revision = data.revision;
         editor.value = data.text;
@@ -173,6 +192,7 @@
         writable = data.writable;
         status("config-status", writable ? "" : "The configuration file is read-only.");
         await chat.refresh();
+        if (restarted) status("config-status", "Sadoc restarted and loaded the saved configuration.");
       } catch (error) {
         status("config-status", error.message, true);
       } finally {
@@ -222,7 +242,7 @@
             editor.focus();
             return;
           }
-          if (busy || chatBusy || editor.value !== proposal.draft.replace(/\r\n?/g, "\n")) {
+          if (busy || chatBusy || restartPending || editor.value !== proposal.draft.replace(/\r\n?/g, "\n")) {
             status("config-chat-status", "The draft has changed. Ask the agent to update its proposal.", true);
             return;
           }
@@ -254,7 +274,7 @@
         conversation.replaceChildren();
         $("config-chat-clear").hidden = !turns.length;
         const latest = turns.at(-1);
-        if (typeof latest?.result?.text === "string" && latest.id !== lastProposalId) {
+        if (!restartPending && typeof latest?.result?.text === "string" && latest.id !== lastProposalId) {
           lastProposalId = latest.id;
           if (editor.value === latest.draft.replace(/\r\n?/g, "\n")) {
             showProposal(latest);
@@ -275,6 +295,25 @@
     async function ask(draft, message, repair) {
       if (await chat.refresh({text: draftText(draft), message, repair}) && !repair) input.value = "";
     }
+
+    $("config-restart").addEventListener("click", async () => {
+      if ($("config-restart").disabled) return;
+      busy = true;
+      restartPending = true;
+      syncControls();
+      status("config-status", "Requesting restart…");
+      try {
+        await request("/api/config/restart", {revision, instance});
+        showRestartPending();
+      } catch (error) {
+        // A dropped connection can mean the service already stopped. The next refresh checks.
+        restartPending = !error.status;
+        status("config-status", error.message, true);
+      } finally {
+        busy = false;
+        syncControls();
+      }
+    });
 
     $("config-chat-clear").addEventListener("click", () => chat.refresh({clear: true}));
     window.SadocChat.keyboard(input, $("config-chat"), $("config-send"));

@@ -243,7 +243,10 @@ atomically replaces `config.toml` in that directory when you save.
 Remote access to **Configuration** requires `SADOC_UI_TOKEN` or proxy authentication with both
 `SADOC_UI_TRUST_PROXY_AUTH=1` and `SADOC_UI_TRUSTED_PROXIES` set to the
 authenticated proxy's address or network. After a save in **Configuration**,
-restart the worker from Nori to load the new settings. For CLI inspection in this mode,
+click **Restart Sadoc** in the editor to load the new settings. The deployment
+script pairs `SADOC_SUPERVISED_RESTART=1` with `--restart unless-stopped` so
+the container restarts after Sadoc finishes its current work and exits. If you
+changed the dashboard address, reconnect at the new address. For CLI inspection in this mode,
 use `docker exec SERVICE sadoc --config /home/node/.sadoc/editable-config/config.toml status`.
 
 To test a local checkout with the same offline sandbox and service startup

@@ -150,7 +150,12 @@ locate the error. A failed save also asks the agent for a repair in the
 conversation. Proposals appear directly in the editor with changes highlighted.
 Review or edit the draft and click **Save** to write it. If you edit the draft
 while the agent responds, the proposal stays in the conversation for review.
-Restart `sadoc serve` to load the saved settings. Keep credentials
+Click **Restart Sadoc** to apply the saved settings after the current work finishes.
+A standalone `sadoc serve` starts again with its original arguments. The Nori
+deployment lets the container restart policy relaunch the service. When using
+another supervisor that relaunches on a clean exit, set `SADOC_SUPERVISED_RESTART=1`
+to use that behavior. This mode also lets the launcher supply a protected
+GitHub App key descriptor again when one is configured. Keep credentials
 in the service environment. A read-only configuration mount allows previewing
 and discussing drafts in the UI, with saving disabled.
 
