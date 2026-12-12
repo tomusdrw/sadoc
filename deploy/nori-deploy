@@ -112,7 +112,7 @@ if [[ -n ${NORI_PUBLISH_NETWORK:-} ]]; then
     network_flags=(--network "$NORI_PUBLISH_NETWORK")
 fi
 candidate=$("${engine[@]}" create "${flags[@]}" "${network_flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
-    "${sandbox[@]}" --env-file "$ENV_FILE" \
+    "${sandbox[@]}" --env-file "$ENV_FILE" --env SADOC_SUPERVISED_RESTART=1 \
     --add-host host.docker.internal:host-gateway \
     --mount "type=volume,src=$SERVICE-state,dst=$data" "${settings[@]}" "$TARGET_IMAGE" "${launch[@]}")
 restore() {

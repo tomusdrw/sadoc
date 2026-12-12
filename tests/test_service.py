@@ -76,6 +76,22 @@ def test_closed_window_only_dispatches_requested_work(tmp_path, monkeypatch):
     state.close()
 
 
+def test_stop_during_discovery_leaves_next_job_queued(tmp_path, monkeypatch):
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        queue = Queue(state.conn)
+        daemon = service.Service(worker, queue)
+
+        def finish_discovery(*args, **kwargs):
+            daemon.stopped.set()
+            return [{"repo": "o/a", "pushed_at": ""}]
+
+        monkeypatch.setattr(service.detect, "resolve_scope", finish_discovery)
+        assert not daemon.tick()
+        job = queue.claim(service.time.time(), float("inf"), True)
+        assert job["key"] == "scan:o/a"
+
+
 def test_unlimited_scope_keeps_projects_beyond_first_batch():
     from sadoc.gh import Gh
 

@@ -808,6 +808,21 @@ pending, the editor polls for its result. Each new-run editor allocates a run ID
 and keeps it across reloads. The first save uses that ID, so a pending reply
 stays with its run. Each repository override has its own conversation.
 
+The configuration editor stages the latest TOML proposal when the current
+draft still matches the text sent to the agent. Change ranges use zero-based
+line numbers in the proposed text. An empty range marks a deletion. **Save**
+checks the disk revision and writes the file. **Restart Sadoc** sends that
+revision and the running instance ID to `POST /api/config/restart`.
+
+The restart handler validates the saved file under the same lock as **Save**
+and blocks further dashboard writes to that file while the restart is pending.
+It sends HTTP 202 before waking the service loop. A running job finishes, and
+the loop checks for shutdown before claiming another job. After cleanup the
+CLI starts again with its original arguments, or exits cleanly for a supervisor
+configured as described in [the Nori deployment guide](nori.md#enable-configuration-editing).
+If the restart response is lost, the dashboard reads the instance ID and
+pending flag again. A new restart request requires another button click.
+
 The run prompt agent uses an isolated, tool-free `PiSession` with the base
 model, a scrubbed environment and an empty workspace. The operator chooses
 **Apply to editor** to use a proposal and **Save** to commit it. The synchronous
