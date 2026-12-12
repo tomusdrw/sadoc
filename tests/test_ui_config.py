@@ -429,14 +429,17 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
     if not browser:
         pytest.skip("Chromium is required for the conversation reload test")
     started, finish = threading.Event(), threading.Event()
+    url, path = editor
+    header = "".join(f"# Setting {i}\n" for i in range(50))
+    path.write_bytes(header.replace("\n", "\r\n").encode() + path.read_bytes())
+    proposal = header + "[run]\nworkers = 2"
 
     def respond(self, messages):
         started.set()
         assert finish.wait(15)
-        return "Use two workers.", "[run]\nworkers = 2"
+        return "Use two workers.", proposal
 
     monkeypatch.setattr(ConfigEditor, "_complete", respond)
-    url, path = editor
     with TemporaryDirectory(prefix="sd-chat-", dir=_short_temp_base()) as profile:
         proc, page = _launch_chromium_page(browser, Path(profile))
         try:
@@ -452,7 +455,9 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
             page.navigate(url)
             open_config = """document.querySelector('.index-tab[data-view="config"]').click()"""
             page.evaluate(open_config)
-            page.wait_for('!document.querySelector("#config-message").disabled')
+            page.wait_for(
+                'document.querySelector("#config-message:enabled:not([readonly])") !== null'
+            )
             page.evaluate("""
                 const input = document.querySelector("#config-message");
                 input.value = "Change the worker count";
@@ -465,7 +470,9 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
                 )
             assert not started.is_set()
             page.evaluate('input.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter"}))')
-            assert started.wait(3)
+            assert started.wait(3), page.evaluate(
+                'document.querySelector("#config-chat-status").textContent'
+            )
             page.reload()
             page.evaluate(open_config)
             page.wait_for(
@@ -493,12 +500,46 @@ def test_config_conversation_survives_reload_during_reply(editor, monkeypatch):
             page.wait_for(
                 'document.querySelector("#config-messages").textContent.includes("Use two workers.")'
             )
-            page.evaluate('document.querySelector("#config-messages button").click()')
+            assert page.evaluate("draft.value") == proposal
             assert (
-                page.evaluate('document.querySelector("#config-text").value')
-                == "[run]\nworkers = 2"
+                page.evaluate('document.querySelector(".toml-changed").textContent')
+                == "workers = 2"
+            )
+            assert (
+                page.evaluate('document.querySelector(".toml-deleted-before").textContent')
+                == "[run]"
             )
             assert "workers = 1" in path.read_text()
+            assert page.evaluate("""
+                const change = document.querySelector(".toml-changed").getBoundingClientRect();
+                const viewport = draft.getBoundingClientRect();
+                draft.scrollTop > 0 && change.top >= viewport.top && change.bottom <= viewport.bottom
+            """)
+            page.evaluate('document.querySelector("#config-save").click()')
+            page.wait_for(
+                'document.querySelector("#config-save").disabled && !document.querySelector(".toml-changed")'
+            )
+            assert path.read_bytes() == proposal.replace("\n", "\r\n").encode()
+
+            # A later reply must not replace edits made while the agent was responding.
+            started.clear()
+            finish.clear()
+            page.evaluate("""
+                draft.value = original;
+                draft.dispatchEvent(new Event("input"));
+                const message = document.querySelector("#config-message");
+                message.value = "Use two workers again";
+                message.dispatchEvent(new Event("input"));
+                document.querySelector("#config-send").click();
+            """)
+            assert started.wait(3)
+            page.evaluate('draft.value += "# my edit"; draft.dispatchEvent(new Event("input"));')
+            finish.set()
+            page.wait_for(
+                'document.querySelector("#config-status").textContent.includes("different draft")'
+            )
+            assert page.evaluate("draft.value").endswith("# my edit")
+            assert not page.evaluate('!!document.querySelector(".toml-changed")')
             assert page.exceptions == []
         finally:
             finish.set()

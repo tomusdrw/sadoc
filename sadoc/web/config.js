@@ -13,7 +13,7 @@
     return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  function highlightedToml(text, errorLine) {
+  function highlightedToml(text, errorLine, changes) {
     let markup = "";
     let offset = 0;
     for (const token of text.matchAll(tokenPattern)) {
@@ -24,9 +24,22 @@
       offset = token.index + token[0].length;
     }
     markup += escapeText(text.slice(offset));
-    return markup.split("\n").map((line, index) => (
-      index + 1 === errorLine ? `<span class="toml-error">${line || " "}</span>` : line
-    )).join("\n") + "\u200b";
+    const lines = markup.split("\n");
+    for (const [start, end] of changes) {
+      if (start === end) {
+        const index = Math.min(start, lines.length - 1);
+        const edge = start === lines.length ? "after" : "before";
+        lines[index] = `<span class="toml-deleted-${edge}">${lines[index] || " "}</span>`;
+      } else {
+        for (let i = start; i < end; i++) {
+          lines[i] = `<span class="toml-changed">${lines[i] || " "}</span>`;
+        }
+      }
+    }
+    if (errorLine > 0 && errorLine <= lines.length) {
+      lines[errorLine - 1] = `<span class="toml-error">${lines[errorLine - 1] || " "}</span>`;
+    }
+    return lines.join("\n") + "\u200b";
   }
 
   function initConfigEditor(onUnauthorized) {
@@ -38,6 +51,8 @@
     let chatBusy = true;
     let revision = null;
     let savedText = "";
+    let changes = [];
+    let lastProposalId = null;
     let preserveCrlf = false;
     let writable = false;
     let busy = false;
@@ -47,7 +62,7 @@
     }
 
     function paint(diagnostic = null) {
-      highlight.innerHTML = highlightedToml(editor.value, diagnostic?.line);
+      highlight.innerHTML = highlightedToml(editor.value, diagnostic?.line, changes);
       editor.setAttribute("aria-invalid", String(diagnostic !== null));
       syncHighlightScroll();
     }
@@ -149,14 +164,15 @@
           throw new Error("Unexpected configuration response.");
         }
         showReference(data.reference);
-        await chat.refresh();
         revision = data.revision;
         editor.value = data.text;
+        changes = [];
         paint();
         savedText = editor.value;
         preserveCrlf = data.text.includes("\r\n") && !data.text.replace(/\r\n/g, "").includes("\n");
         writable = data.writable;
         status("config-status", writable ? "" : "The configuration file is read-only.");
+        await chat.refresh();
       } catch (error) {
         status("config-status", error.message, true);
       } finally {
@@ -166,7 +182,24 @@
       }
     }
 
-    function appendTurn(label, content, proposal, draft) {
+    function showProposal(turn) {
+      editor.value = turn.result.text;
+      changes = turn.changes ?? [];
+      paint();
+      if (changes.length) {
+        const lineHeight = parseFloat(window.getComputedStyle(editor).lineHeight);
+        editor.scrollTop = Math.max(0, (changes[0][0] - 2) * lineHeight);
+        editor.scrollLeft = 0;
+        syncHighlightScroll();
+        $("config-editor").scrollIntoView({block: "nearest"});
+      }
+      let note = writable ? "Proposal in editor. Review and save." : "Proposal in read-only configuration.";
+      if (changes.some(([start, end]) => start === end)) note += " Dashed lines mark deletions.";
+      status("config-status", note);
+      syncControls();
+    }
+
+    function appendTurn(label, content, proposal) {
       const turn = document.createElement("article");
       turn.className = "config-turn";
       const heading = document.createElement("strong");
@@ -174,26 +207,27 @@
       const message = document.createElement("p");
       message.textContent = content;
       turn.append(heading, message);
-      if (typeof proposal === "string") {
+      if (proposal) {
         const details = document.createElement("details");
         const summary = document.createElement("summary");
-        summary.textContent = "Review proposed TOML";
+        summary.textContent = "Proposal details";
         const preview = document.createElement("pre");
-        preview.textContent = proposal;
+        preview.textContent = proposal.result.text;
         const apply = document.createElement("button");
         apply.className = "tool-btn";
         apply.type = "button";
         apply.textContent = "Apply to editor";
         apply.addEventListener("click", () => {
-          if (busy || chatBusy || editor.value !== draft) {
+          if (editor.value === proposal.result.text.replace(/\r\n?/g, "\n")) {
+            editor.focus();
+            return;
+          }
+          if (busy || chatBusy || editor.value !== proposal.draft.replace(/\r\n?/g, "\n")) {
             status("config-chat-status", "The draft has changed. Ask the agent to update its proposal.", true);
             return;
           }
-          editor.value = proposal;
-          paint();
-          status("config-status", "Proposal in editor. Review it before saving.");
+          showProposal(proposal);
           status("config-chat-status", "");
-          syncControls();
           editor.focus();
         });
         details.append(summary, preview, apply);
@@ -219,10 +253,21 @@
       render: turns => {
         conversation.replaceChildren();
         $("config-chat-clear").hidden = !turns.length;
+        const latest = turns.at(-1);
+        if (typeof latest?.result?.text === "string" && latest.id !== lastProposalId) {
+          lastProposalId = latest.id;
+          if (editor.value === latest.draft.replace(/\r\n?/g, "\n")) {
+            showProposal(latest);
+          } else if (editor.value !== latest.result.text.replace(/\r\n?/g, "\n")) {
+            status("config-status", "This proposal is for a different draft. Ask the agent to update it.");
+          }
+        }
         for (const turn of turns) {
           appendTurn("You", turn.message);
           if (turn.error) appendTurn("Error", turn.error);
-          if (turn.result) appendTurn("Agent", turn.result.reply, turn.result.text, turn.draft.replace(/\r\n?/g, "\n"));
+          if (turn.result) {
+            appendTurn("Agent", turn.result.reply, typeof turn.result.text === "string" ? turn : null);
+          }
         }
       },
     });
@@ -247,7 +292,13 @@
         if (typeof data?.revision !== "string") throw new Error("Unexpected save response.");
         revision = data.revision;
         savedText = draft;
-        status("config-status", "Saved to disk.");
+        if (editor.value === draft) {
+          changes = [];
+          paint();
+          status("config-status", "Saved to disk.");
+        } else if (!changes.length) {
+          status("config-status", "Saved. The editor contains further edits.");
+        }
       } catch (error) {
         const location = error.location;
         const diagnostic = location ? `Line ${location.line} · ${error.message}` : error.message;
@@ -281,7 +332,8 @@
     });
 
     editor.addEventListener("input", () => {
-      if (editor.getAttribute("aria-invalid") === "true") status("config-status", "");
+      if (changes.length || editor.getAttribute("aria-invalid") === "true") status("config-status", "");
+      changes = [];
       paint();
       syncControls();
     });

@@ -147,8 +147,10 @@ agent to propose a change. The agent sees the editor draft and uses the running
 service's base model, with an optional `[models.config]` override. The editor
 highlights TOML syntax and underlines the relevant line when validation can
 locate the error. A failed save also asks the agent for a repair in the
-conversation. Use **Apply to editor** to review or refine the proposal, then **Save**
-to write it. Restart `sadoc serve` to load the saved settings. Keep credentials
+conversation. Proposals appear directly in the editor with changes highlighted.
+Review or edit the draft and click **Save** to write it. If you edit the draft
+while the agent responds, the proposal stays in the conversation for review.
+Restart `sadoc serve` to load the saved settings. Keep credentials
 in the service environment. A read-only configuration mount allows previewing
 and discussing drafts in the UI, with saving disabled.
 

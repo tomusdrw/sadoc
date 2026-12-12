@@ -1122,6 +1122,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             scrollHeight: 0,
             focused: false,
             focus() { this.focused = true; },
+            scrollIntoView() {},
             addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
             dispatch(ev, obj = {}) { return Promise.all((listeners[ev] || []).map((fn) => fn(obj))); },
             setAttribute(k, v) { attrMap[k] = String(v); },
@@ -1210,6 +1211,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           console,
           URLSearchParams,
           AbortController,
+          getComputedStyle: () => ({lineHeight: "20px"}),
           setTimeout: (callback, delay) => {
             if (hangChat) chatTimers.push(delay);
             return setTimeout(callback, (hangChat || hangRefresh) ? 1 : delay);
@@ -1265,7 +1267,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 return { ok: false, status: 422, json: async () => ({ error: configError, location: { line: 2, column: 1 } }) };
               }
               if (url.endsWith("/conversation")) {
-                configTurns.push({id: configTurns.length + 1, message: payload.message, draft: payload.text,
+                configTurns.push({id: configTurns.length + 1, message: payload.message, draft: payload.text, changes: [[1, 2]],
                   result: {reply: "Use three workers.", text: fixedTOML}});
                 return {ok: true, json: async () => ({turns: configTurns})};
               }
@@ -1360,8 +1362,7 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(elementsById.get("view-title").textContent, "Pull Requests");
           document.activeElement = null;
 
-          // A failed save starts a repair in the conversation. Applying it
-          // updates the draft, and only a second save sends the corrected TOML.
+          // A failed save stages the repair. Only a second save writes it.
           sendKey({ key: "6" });
           await new Promise((r) => setTimeout(r, 25));
           assert.equal(elementsById.get("view-title").textContent, "Configuration");
@@ -1384,19 +1385,18 @@ def test_ui_frontend_shortcuts_and_budget_meter():
             ["/api/config", "/api/config/conversation", "/api/config/save", "/api/config/conversation"]);
           assert.equal(configCalls[3].payload.repair, true);
           assert.equal(configCalls[3].payload.text, invalidTOML);
-          assert.match(highlight.innerHTML, /toml-error/);
-          assert.equal(draft.getAttribute("aria-invalid"), "true");
           const turns = elementsById.get("config-messages").children;
           assert.ok(turns[0].children[1].textContent.includes(configError));
           assert.equal(turns[1].children[1].textContent, "Use three workers.");
-          const proposal = turns[1].children[2];
-          assert.equal(proposal.children[1].textContent, fixedTOML);
-          await proposal.children[2].dispatch("click");
           assert.equal(draft.value, fixedTOML);
+          assert.match(highlight.innerHTML, /toml-changed.*workers/);
           assert.doesNotMatch(highlight.innerHTML, /toml-error/);
+          assert.equal(draft.getAttribute("aria-invalid"), "false");
+          assert.equal(elementsById.get("config-save").disabled, false);
           assert.equal(configCalls.length, 4);
           await editor.dispatch("submit", { preventDefault() {} });
           assert.deepEqual(configCalls[4].payload, { text: fixedTOML, revision: "first" });
+          assert.doesNotMatch(highlight.innerHTML, /toml-changed/);
 
           badConfigBody = true;
           await elementsById.get("config-reload").dispatch("click");
