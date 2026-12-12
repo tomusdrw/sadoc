@@ -172,9 +172,9 @@ def test_state_records_and_queries(tmp_path):
 def test_state_deduplicates_notifications(tmp_path):
     st = state_mod.State(tmp_path / "state.db")
     try:
-        assert not st.notification_sent("k")
+        assert st.notification_delivered_at("k") is None
         st.record_notification("k", "owner/repo", 1, "pr_opened", "subject", "id")
-        assert st.notification_sent("k")
+        assert st.notification_delivered_at("k") is not None
     finally:
         st.close()
 
@@ -219,11 +219,31 @@ def test_notifier_deduplicates(tmp_path):
     st = state_mod.State(tmp_path / "state.db")
     try:
         n = notify.Notifier(notify.ConsoleBackend(), state=st, to=["a@b.c"])
-        alert = alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, ["a: 1 -> 2"])
+        alert = alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=["a: 1 -> 2"])
         assert n.send(alert) == "sent"
         assert n.send(alert) == "duplicate"
     finally:
         st.close()
+
+
+def test_monitor_and_reminder_cannot_deliver_the_same_handoff_concurrently(tmp_path):
+    from unittest.mock import Mock
+
+    path = tmp_path / "state.db"
+    with closing(state_mod.State(path)) as first, closing(state_mod.State(path)) as second:
+        backend = Mock()
+        alert = alerts.ready_to_merge("o/r", 1, "https://github.com/o/r/pull/1", "B")
+        monitor = notify.Notifier(backend, state=first)
+        reminder = notify.Notifier(backend, state=second)
+
+        def during_delivery(message):
+            assert reminder.send(alert) == "duplicate"
+            return "message-id"
+
+        backend.send.side_effect = during_delivery
+        assert monitor.send(alert) == "sent"
+        assert reminder.send(alert) == "duplicate"
+        backend.send.assert_called_once()
 
 
 @pytest.mark.parametrize("model_fails", [False, True])
@@ -329,7 +349,7 @@ def test_failure_email_omits_tool_preamble_skips_llm_outage_and_truncates_cleanl
 
 def test_alert_body_has_no_internal_detail():
     """The published note must not name the tooling."""
-    alert = alerts.pr_opened("owner/repo", 1, "http://x", "B", 2, ["a: 1 -> 2"])
+    alert = alerts.ready_to_merge("owner/repo", 1, "http://x", "B", titles=["a: 1 -> 2"])
     assert "model" not in alert.text.lower()
     assert "agent" not in alert.text.lower()
     assert "sadoc" not in alert.text.lower()
@@ -372,19 +392,20 @@ def test_email_subjects_distinguish_informative_from_attention_required():
         assert alert.headers["X-Sadoc-Attention"] == "false"
 
     attention = [
-        alerts.pr_opened(
+        alerts.ready_to_merge(
             "o/r",
             1,
             "http://x",
             "A",
-            1,
-            ["a: 1 -> 2"],
+            titles=["a: 1 -> 2"],
             operator_notes=["Playwright tests could not run locally due to misconfiguration."],
         ),
-        alerts.pr_opened("o/r", 2, "http://x", "B", 1, ["a: 1 -> 2"]),
-        alerts.pr_opened("o/r", 3, "http://x", "C", 1, ["a: 1 -> 2"]),
-        alerts.pr_opened("o/r", 4, "http://x", "A", 1, ["node: 20 -> 22"], is_toolchain=True),
-        alerts.pr_opened("o/r", 1, "http://x", "A", 1, ["a: 1 -> 2"]),
+        alerts.ready_to_merge("o/r", 2, "http://x", "B", titles=["a: 1 -> 2"]),
+        alerts.ready_to_merge("o/r", 3, "http://x", "C", titles=["a: 1 -> 2"]),
+        alerts.ready_to_merge(
+            "o/r", 4, "http://x", "A", titles=["node: 20 -> 22"], is_toolchain=True
+        ),
+        alerts.ready_to_merge("o/r", 1, "http://x", "A", titles=["a: 1 -> 2"]),
         alerts.ci_failed("o/r", 1, "http://x", "A", "tests failed"),
         alerts.review_received("o/r", 1, "http://x", "alice", "please split", addressed=False),
         alerts.ready_to_merge("o/r", 1, "http://x", "B"),
@@ -392,7 +413,7 @@ def test_email_subjects_distinguish_informative_from_attention_required():
         alerts.reminder_merge("o/r", 1, "http://x", "B", 48),
         alerts.blocked("o/r", "cannot resolve conflict"),
         alerts.failure("o/r", "local verification", "boom"),
-        alerts.branch_fixed("o/r", "http://x", "build", "fixed lint"),
+        alerts.ready_to_merge("o/r", 1, "http://x", "D", notes="fixed lint"),
         alerts.release_due("o/r", "1.2.0", "1.1.0", ["pypi"], "ready"),
         alerts.nightly_summary(["o/r"], 1, 0, ["o/r"]),
     ]
@@ -430,7 +451,7 @@ def test_notify_accepts_a_logger_with_the_standard_signature():
     worker = Worker.__new__(Worker)
     worker.log = log
     worker.notifier = notify.Notifier(notify.ConsoleBackend(), state=None, to=["a@b.c"])
-    status = worker.notify(alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, []))
+    status = worker.notify(alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=[]))
     assert status == "sent"
     assert calls and calls[0][1] == "owner/repo"
 
@@ -445,7 +466,9 @@ def test_notify_survives_a_broken_logger():
     worker = Worker.__new__(Worker)
     worker.log = broken_log
     worker.notifier = notify.Notifier(notify.ConsoleBackend(), state=None, to=["a@b.c"])
-    assert worker.notify(alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, [])) == "sent"
+    assert (
+        worker.notify(alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=[])) == "sent"
+    )
 
 
 def test_notify_survives_a_logger_with_the_wrong_signature():
@@ -454,7 +477,9 @@ def test_notify_survives_a_logger_with_the_wrong_signature():
     worker = Worker.__new__(Worker)
     worker.log = lambda message: None  # no keyword arguments at all
     worker.notifier = notify.Notifier(notify.ConsoleBackend(), state=None, to=["a@b.c"])
-    assert worker.notify(alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, [])) == "sent"
+    assert (
+        worker.notify(alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=[])) == "sent"
+    )
 
 
 def test_notify_returns_failed_when_the_backend_fails():
@@ -467,7 +492,10 @@ def test_notify_returns_failed_when_the_backend_fails():
     worker = Worker.__new__(Worker)
     worker.log = lambda *a, **k: None
     worker.notifier = notify.Notifier(BrokenBackend(), state=None, to=["a@b.c"])
-    assert worker.notify(alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, [])) == "failed"
+    assert (
+        worker.notify(alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=[]))
+        == "failed"
+    )
 
 
 class _FakeGh:
@@ -490,6 +518,31 @@ def test_failed_job_ids_parses_both_link_shapes():
         {"bucket": "pass", "link": "https://github.com/o/r/actions/runs/1/job/444"},
     ]
     assert gh.failed_job_ids("o", "r", 1) == ["222", "333"]
+
+
+def test_commit_ci_includes_external_statuses_and_paginated_check_runs():
+    from unittest.mock import Mock
+
+    from sadoc.gh import Gh
+
+    gh = Gh.__new__(Gh)
+    gh.run = Mock(
+        side_effect=[
+            '{"name":"pytest","conclusion":"success"}\n{"name":"lint","conclusion":"timed_out"}',
+            '{"context":"external-ci","state":"pending"}',
+        ]
+    )
+    checks = gh.pr_checks_for_commit("o", "r", "current-head")
+    assert [(c["name"], c["bucket"]) for c in checks] == [
+        ("pytest", "pass"),
+        ("lint", "fail"),
+        ("external-ci", "pending"),
+    ]
+    assert [c.args[1] for c in gh.run.call_args_list] == [
+        "repos/o/r/commits/current-head/check-runs?per_page=100",
+        "repos/o/r/commits/current-head/status?per_page=100",
+    ]
+    assert all("--paginate" in c.args for c in gh.run.call_args_list)
 
 
 def test_pr_merge_uses_a_strategy_flag():
@@ -523,11 +576,14 @@ def test_a_dry_run_does_not_send_mail(tmp_path):
     state = state_mod.State(tmp_path / "state.db")
     try:
         notifier = Notifier(RecordingBackend(), state=state, dry_run=True, to=["a@b.c"])
-        alert = alerts.pr_opened("owner/repo", 1, "http://x", "A", 1, [])
+        alert = alerts.ready_to_merge("owner/repo", 1, "http://x", "A", titles=[])
         assert notifier.send(alert) == "dry-run"
         assert sent == []
         # The alert is still recorded, so a later real run can send it.
-        assert state.notification_sent(alert.dedupe_key)
+        assert state.notification_delivered_at(alert.dedupe_key) is None
+        notifier.dry_run = False
+        assert notifier.send(alert) == "sent"
+        assert len(sent) == 1
     finally:
         state.close()
 

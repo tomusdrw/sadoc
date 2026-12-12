@@ -383,8 +383,10 @@ later. Nightly runs check it again on the next run.
 
 For dependency PRs in `merge.auto_merge_tier`, Sadoc emails you when it merges
 the PR or needs your help. Private testing notes are included in that email.
-PRs that require manual review, including toolchain updates and baseline
-repairs, get an email when they open.
+For PRs that need your decision, including toolchain and build repairs, the
+review email arrives once CI on the current commit is green. Review and merge
+reminders start from that email. If Sadoc cannot repair CI or the checks never
+appear, it emails you the blocker.
 
 Repeated discovery failures with the same prerequisite and version share one
 notification. The Notifications tab shows the occurrence count and last-seen

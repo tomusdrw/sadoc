@@ -313,7 +313,7 @@ def test_unavailable_sources_remain_visible_without_network(project):
     assert "Runtime compatibility is unverified." in body
     assert "offline" not in body.lower()
     assert "disabled" in project.session.prompts["impact"]
-    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    pr_alert = next(a for a in sent if a.kind == "ready_to_merge")
     assert pr_alert.attention is True
     assert "[Attention]" in pr_alert.subject
     assert "extra notes" in pr_alert.subject
@@ -355,7 +355,7 @@ def test_structured_impact_folds_details_and_routes_operator_notes_to_email(proj
     assert "No local test infrastructure" not in body
     assert "cannot be verified locally" not in body
 
-    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    pr_alert = next(a for a in sent if a.kind == "ready_to_merge")
     assert pr_alert.attention is True
     assert "[Attention]" in pr_alert.subject
     assert "extra notes" in pr_alert.subject
@@ -393,7 +393,7 @@ def test_long_pr283_style_impact_hoists_summary_folds_packages_and_strips_intern
     assert "Validation gaps" not in body
     assert "No local test infrastructure" not in body
 
-    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    pr_alert = next(a for a in sent if a.kind == "ready_to_merge")
     assert "[Attention]" in pr_alert.subject
     assert "No local test infrastructure" in pr_alert.text
     assert "GitHub Actions environment configuration" in pr_alert.text
@@ -440,15 +440,15 @@ def test_auto_merge_sends_only_the_outcome_with_private_notes(project, tier, out
     assert alert.attention == (outcome != "auto_merged")
 
 
-def test_disabled_auto_merge_requests_review_on_open(project):
+def test_disabled_auto_merge_requests_review_after_ci(project):
     project.worker.cfg.auto_merge_tiers = []
     project.worker.notify = Mock()
     result = project.run("A", [update(latest="1.1.0")])
     assert result.status == "pr_opened", result.detail
     project.worker.notify.assert_called_once()
     alert = project.worker.notify.call_args.args[0]
-    assert alert.kind == "pr_opened" and alert.attention
-    assert "Review this routine update" in alert.text
+    assert alert.kind == "ready_to_merge" and alert.attention
+    assert "CI is green" in alert.text
 
 
 @pytest.mark.parametrize(
@@ -498,6 +498,81 @@ def test_deferred_auto_merge_is_quiet_until_an_outcome(project, merge_state, exp
     assert "Playwright e2e suite" in message.text
 
 
+@pytest.mark.parametrize("first_green", ["monitor", "reminder"])
+def test_manual_review_waits_for_current_ci_and_reminders_start_at_handoff(project, first_green):
+    worker = project.worker
+    backend = Mock()
+    backend.send.return_value = "delivered"
+    worker.notifier = notify.Notifier(backend, state=project.state, to=["operator@example.com"])
+    worker.ensure_build_setup = Mock(
+        return_value={"status": "ok", "ci_only": "external test suite"}
+    )
+    result = worker.process_repo("o", "r", "B", [update()], defer_ci=True)
+    assert result.status == "pr_opened", result.detail
+    backend.send.assert_not_called()
+
+    worker = Worker(worker.cfg, project.gh, project.state, notifier=worker.notifier)
+    row = project.state.open_prs()[0]
+    worker.collect_review_comments = Mock(return_value=[])
+    project.gh.pr_view.return_value = {
+        "state": "OPEN",
+        "headRefOid": "current-head",
+        "mergeable": "MERGEABLE",
+        "url": result.pr_url,
+        "createdAt": "2020-01-01T00:00:00Z",
+    }
+    # Even a green PR-level result cannot replace the new commit's empty checks.
+    project.gh.pr_checks.return_value = [{"bucket": "pass"}]
+    for buckets in ([], ["pass", "pending"], ["pass", "unknown"], ["fail", "pending"]):
+        project.gh.pr_checks_for_commit.return_value = [{"bucket": b} for b in buckets]
+        worker.monitor_pr(row)
+        worker.sweep_reminders()
+        backend.send.assert_not_called()
+
+    project.gh.pr_checks_for_commit.return_value = [{"bucket": "pass"}, {"bucket": "skipping"}]
+    if first_green == "reminder":
+        assert worker.sweep_reminders() == ["ready_to_merge"]
+    worker.monitor_pr(row)
+    assert worker.sweep_reminders() == []
+    backend.send.assert_called_once()
+    message = backend.send.call_args.args[0]
+    assert message.headers["X-Sadoc-Kind"] == "ready_to_merge"
+    assert result.pr_url in message.text
+    assert "widget: 1.0.0 -> 2.0.0" in message.text
+    assert "external test suite" in message.text
+    assert "CI is green" in message.text
+
+    project.state.conn.execute("UPDATE notifications SET ts=ts-25*3600")
+    assert worker.sweep_reminders() == ["reminder_review"]
+    project.gh.pr_checks_for_commit.return_value = [{"bucket": "pending"}]
+    assert worker.sweep_reminders(review_after_h=0, merge_after_h=0) == []
+    assert backend.send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "tier,branch", [("D", "fix/repo"), ("baseline-repair", "repairs/build-baseline/abc")]
+)
+def test_existing_repair_pr_gets_a_decision_email_only_when_green(project, tier, branch):
+    worker = project.worker
+    project.state.record_pr(
+        "o/r", 7, tier=tier, branch=branch, state="open", url="https://github.com/o/r/pull/7"
+    )
+    row = project.state.open_prs()[0]
+    worker.collect_review_comments = Mock(return_value=[])
+    project.gh.pr_view.return_value = {"state": "OPEN", "headRefOid": "current-head"}
+    worker.notify = Mock()
+    project.gh.pr_checks_for_commit.return_value = [{"bucket": "pending"}]
+    worker.monitor_pr(row)
+    worker.notify.assert_not_called()
+    project.gh.pr_checks_for_commit.return_value = [{"bucket": "pass"}]
+    worker.monitor_pr(row)
+    worker.notify.assert_called_once()
+    alert = worker.notify.call_args.args[0]
+    assert alert.kind == "ready_to_merge"
+    assert "repair" in alert.subject
+    assert row["url"] in alert.text
+
+
 def test_bold_operator_notes_nested_summary_and_stray_details_tags_are_safe(project):
     sent = []
     project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
@@ -525,7 +600,7 @@ def test_bold_operator_notes_nested_summary_and_stray_details_tags_are_safe(proj
     assert body.count("<details>") == body.count("</details>") == 1
     assert "Podman socket" not in body
 
-    pr_alert = next(a for a in sent if a.kind == "pr_opened")
+    pr_alert = next(a for a in sent if a.kind == "ready_to_merge")
     assert pr_alert.attention is True
     assert "(extra notes)" in pr_alert.subject
     assert "Podman socket returned EPERM" in pr_alert.text

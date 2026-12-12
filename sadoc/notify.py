@@ -268,13 +268,12 @@ class Notifier:
                 return status
             finally:
                 self.state.finish_incident_delivery(alert.dedupe_key, claim, sent)
-        if (
-            self.state is not None
-            and alert.dedupe_key
-            and not force
-            and self.state.notification_sent(alert.dedupe_key)
-        ):
-            return "duplicate"
+        if self.state is not None and alert.dedupe_key and not force:
+            if self.state.notification_delivered_at(alert.dedupe_key) is not None:
+                return "duplicate"
+            if not self.dry_run:
+                with self.state.claim_notification(alert.dedupe_key) as claimed:
+                    return self._send(alert, prepare=prepare) if claimed else "duplicate"
         return self._send(alert, prepare=prepare)
 
     def _send(self, alert, *, prepare):
