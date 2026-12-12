@@ -1181,6 +1181,10 @@ def test_ui_frontend_shortcuts_and_budget_meter():
         const configError = "run.workers must be an integer from 1 to 3";
         let badConfigBody = false;
         let configInstance = "one";
+        let diskText = savedTOML;
+        let diskRevision = "first";
+        let restartPending = false;
+        let loseRestartReply = false;
         let configReference = {run: {workers: "Parallel workers."}};
         let hangChat = false;
         const chatTimers = [];
@@ -1255,11 +1259,11 @@ def test_ui_frontend_shortcuts_and_budget_meter():
                 if (badConfigBody) {
                   return { ok: true, status: 200, json: async () => { throw new SyntaxError("Invalid JSON"); } };
                 }
-                return { ok: true, json: async () => ({ text: savedTOML, revision: "first", writable: true, reference: configReference, can_restart: true, instance: configInstance }) };
+                return { ok: true, json: async () => ({ text: diskText, revision: diskRevision, writable: true, reference: configReference, can_restart: true, instance: configInstance, restart_pending: restartPending }) };
               }
               if (url === "/api/config/restart") {
                 assert.deepEqual(payload, {revision: "second", instance: "one"});
-                configInstance = "two";
+                if (loseRestartReply) throw new TypeError("Connection closed");
                 return {ok: true, json: async () => ({restart_pending: true})};
               }
               if (url.endsWith("/conversation") && !payload) return {ok: true, json: async () => ({turns: configTurns})};
@@ -1439,13 +1443,35 @@ def test_ui_frontend_shortcuts_and_budget_meter():
           assert.equal(configCalls.at(-1).payload.message, "Use two workers instead.");
           assert.equal(input.value, "");
           await editor.dispatch("submit", {preventDefault() {}});
+          diskText = fixedTOML;
+          diskRevision = "second";
+          const refreshConfig = async () => {
+            await elementsById.get("refresh-btn").dispatch("click");
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          };
+          loseRestartReply = true;
           await restart.dispatch("click");
           assert.equal(configCalls.at(-1).url, "/api/config/restart");
           assert.equal(restart.disabled, true);
-          await elementsById.get("refresh-btn").dispatch("click");
-          await new Promise((resolve) => setTimeout(resolve, 25));
-          assert.match(elementsById.get("config-status").textContent, /Sadoc restarted/);
+          await refreshConfig();
+          assert.match(elementsById.get("config-status").textContent, /No restart is pending/);
           assert.equal(restart.disabled, false);
+
+          loseRestartReply = false;
+          restartPending = true;
+          await restart.dispatch("click");
+          await refreshConfig();
+          assert.equal(restart.disabled, true);
+          assert.equal(draft.value, diskText);
+          configInstance = "two";
+          restartPending = false;
+          diskRevision = "third";
+          diskText = "# Changed outside Sadoc";
+          await refreshConfig();
+          assert.match(elementsById.get("config-status").textContent, /file changed since the restart request/);
+          assert.equal(draft.value, diskText);
+          assert.equal(restart.disabled, false);
+          assert.equal(configCalls.filter(call => call.url === "/api/config/restart").length, 2);
         }
 
         run().catch((err) => {

@@ -159,6 +159,17 @@
       }
     }
 
+    function displayFile(data) {
+      showReference(data.reference);
+      revision = data.revision;
+      editor.value = data.text;
+      changes = [];
+      paint();
+      savedText = editor.value;
+      preserveCrlf = data.text.includes("\r\n") && !data.text.replace(/\r\n/g, "").includes("\n");
+      writable = data.writable;
+    }
+
     async function load(force = false) {
       if (busy) return;
       if (revision !== null && !force && !restartPending) return chat.refresh();
@@ -172,27 +183,28 @@
         if (typeof data?.text !== "string" || typeof data.revision !== "string" || typeof data.writable !== "boolean") {
           throw new Error("Unexpected configuration response.");
         }
-        const restarted = restartPending && instance !== data.instance;
+        const wasWaiting = restartPending;
+        const restarted = wasWaiting && instance !== data.instance;
+        const fileChanged = revision !== data.revision;
         instance = data.instance;
         canRestart = data.can_restart === true;
         restartPending = data.restart_pending === true;
+        if (!restartPending || revision === null) displayFile(data);
         if (restartPending) {
           showRestartPending();
           return;
         }
         $("config-help").textContent = canRestart ? "Save your changes, then restart to apply them."
           : "Restart the service with its launcher. In a terminal, press Ctrl+C and rerun your sadoc serve command.";
-        showReference(data.reference);
-        revision = data.revision;
-        editor.value = data.text;
-        changes = [];
-        paint();
-        savedText = editor.value;
-        preserveCrlf = data.text.includes("\r\n") && !data.text.replace(/\r\n/g, "").includes("\n");
-        writable = data.writable;
-        status("config-status", writable ? "" : "The configuration file is read-only.");
+        if (restarted) {
+          status("config-status", fileChanged ? "Sadoc restarted. The file changed since the restart request."
+            : "Sadoc restarted and is back online.");
+        } else if (wasWaiting) {
+          status("config-status", "Sadoc is still running. No restart is pending. You can try again.");
+        } else {
+          status("config-status", writable ? "" : "The configuration file is read-only.");
+        }
         await chat.refresh();
-        if (restarted) status("config-status", "Sadoc restarted and loaded the saved configuration.");
       } catch (error) {
         status("config-status", error.message, true);
       } finally {
@@ -307,8 +319,9 @@
         showRestartPending();
       } catch (error) {
         // A dropped connection can mean the service already stopped. The next refresh checks.
-        restartPending = !error.status;
-        status("config-status", error.message, true);
+        restartPending = !error.status || error.status >= 500;
+        status("config-status", restartPending ? "Restart response unavailable. Checking whether Sadoc restarted."
+          : error.message, true);
       } finally {
         busy = false;
         syncControls();

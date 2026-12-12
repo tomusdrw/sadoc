@@ -16,9 +16,17 @@ import pytest
 
 from sadoc.config import Config, ModelSpec, Service, load
 from sadoc.ui import ActivityHub, UIServer
+from sadoc.ui_chat import _changed_lines
 from sadoc.ui_config import ConfigEditor, EditorError, _request_completion
 
 TOKEN = "config-ui-test"
+
+
+def test_highlight_separates_edits_around_repeated_lines():
+    middle = ["# Keep this note", ""] * 122
+    before = ["[run]", "workers = 1", *middle, "# Old footer"]
+    after = ["[run]", "workers = 2", "# Added comment", *middle]
+    assert _changed_lines("\r\n".join(before), "\n".join(after)) == [[1, 3], [247, 247]]
 
 
 def call(url, path="/api/config", body=None, *, auth=True, action=True):

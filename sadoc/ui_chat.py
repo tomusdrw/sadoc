@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing, contextmanager
 from difflib import SequenceMatcher
 from http import HTTPStatus
@@ -32,11 +33,28 @@ def _changed_lines(draft, proposal):
     # Textarea line numbers include the empty line after a trailing newline.
     before = re.split(r"\r\n|\r|\n", draft)
     after = re.split(r"\r\n|\r|\n", proposal)
-    return [
-        [start, end]
-        for tag, _, _, start, end in SequenceMatcher(None, before, after).get_opcodes()
-        if tag != "equal"
-    ]
+    matcher = SequenceMatcher(None, before, after)
+    changes = []
+    for tag, i, j, start, end in matcher.get_opcodes():
+        if tag == "replace" and matcher.bpopular:
+            # Diff the gap between anchors again. Number occurrences within this gap so
+            # repeated lines can match without comparing every blank with every other blank.
+            gap = SequenceMatcher(None, _occurrences(before[i:j]), _occurrences(after[start:end]))
+            changes.extend(
+                [start + lo, start + hi] for op, _, _, lo, hi in gap.get_opcodes() if op != "equal"
+            )
+        elif tag != "equal":
+            changes.append([start, end])
+    return changes
+
+
+def _occurrences(lines):
+    seen = Counter()
+    result = []
+    for line in lines:
+        seen[line] += 1
+        result.append((line, seen[line]))
+    return result
 
 
 class EditorChats:
