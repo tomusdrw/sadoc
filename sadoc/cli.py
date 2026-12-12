@@ -41,6 +41,7 @@ from sadoc.github_app import GitHubApp, GitHubAppError, protect_key_descriptor  
 from sadoc.notify import ConsoleBackend, Notifier, NotifyError, NullBackend, build_backend  # noqa: E402
 from sadoc.piworker import PiError, container_runtime_command  # noqa: E402
 from sadoc.run_catalog import RunCatalog  # noqa: E402
+from sadoc.service import RestartRequested  # noqa: E402
 from sadoc.state import State  # noqa: E402
 
 
@@ -965,11 +966,18 @@ def main() -> int:
                 _log(f"could not clean disposable checkouts: {exc}", level="error")
                 return 1
         return args.func(args, cfg, gh, state)
+    except RestartRequested:
+        pass
     except GitHubAppError as exc:
         _log(str(exc), level="error")
         return 1
     finally:
         state.close()
+    try:
+        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+    except OSError as exc:
+        _log(f"could not restart Sadoc: {exc}", level="error")
+        return 1
 
 
 if __name__ == "__main__":

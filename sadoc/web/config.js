@@ -13,7 +13,7 @@
     return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  function highlightedToml(text, errorLine) {
+  function highlightedToml(text, errorLine, changes) {
     let markup = "";
     let offset = 0;
     for (const token of text.matchAll(tokenPattern)) {
@@ -24,9 +24,22 @@
       offset = token.index + token[0].length;
     }
     markup += escapeText(text.slice(offset));
-    return markup.split("\n").map((line, index) => (
-      index + 1 === errorLine ? `<span class="toml-error">${line || " "}</span>` : line
-    )).join("\n") + "\u200b";
+    const lines = markup.split("\n");
+    for (const [start, end] of changes) {
+      if (start === end) {
+        const index = Math.min(start, lines.length - 1);
+        const edge = start === lines.length ? "after" : "before";
+        lines[index] = `<span class="toml-deleted-${edge}">${lines[index] || " "}</span>`;
+      } else {
+        for (let i = start; i < end; i++) {
+          lines[i] = `<span class="toml-changed">${lines[i] || " "}</span>`;
+        }
+      }
+    }
+    if (errorLine > 0 && errorLine <= lines.length) {
+      lines[errorLine - 1] = `<span class="toml-error">${lines[errorLine - 1] || " "}</span>`;
+    }
+    return lines.join("\n") + "\u200b";
   }
 
   function initConfigEditor(onUnauthorized) {
@@ -38,8 +51,13 @@
     let chatBusy = true;
     let revision = null;
     let savedText = "";
+    let changes = [];
+    let lastProposalId = null;
     let preserveCrlf = false;
     let writable = false;
+    let instance = null;
+    let canRestart = false;
+    let restartPending = false;
     let busy = false;
 
     function syncHighlightScroll() {
@@ -47,26 +65,32 @@
     }
 
     function paint(diagnostic = null) {
-      highlight.innerHTML = highlightedToml(editor.value, diagnostic?.line);
+      highlight.innerHTML = highlightedToml(editor.value, diagnostic?.line, changes);
       editor.setAttribute("aria-invalid", String(diagnostic !== null));
       syncHighlightScroll();
     }
 
     function syncControls() {
       const loaded = revision !== null;
-      editor.disabled = !loaded;
-      input.disabled = !loaded;
+      editor.disabled = !loaded || restartPending;
+      input.disabled = !loaded || restartPending;
       input.readOnly = busy || chatBusy;
-      $("config-chat-clear").disabled = busy || chatBusy;
-      $("config-save").disabled = busy || !writable || editor.value === savedText;
-      $("config-send").disabled = busy || chatBusy || !loaded || !input.value.trim();
-      $("config-reload").disabled = busy;
+      $("config-chat-clear").disabled = busy || chatBusy || restartPending;
+      $("config-save").disabled = busy || restartPending || !writable || editor.value === savedText;
+      $("config-restart").disabled = busy || chatBusy || restartPending || !canRestart || editor.value !== savedText;
+      $("config-send").disabled = busy || chatBusy || restartPending || !loaded || !input.value.trim();
+      $("config-reload").disabled = busy || restartPending;
     }
 
     function status(id, message, error = false) {
       const output = $(id);
       output.textContent = message;
       output.dataset.error = String(error);
+    }
+
+    function showRestartPending() {
+      $("config-help").textContent = "If you changed the dashboard address, reconnect at the new address.";
+      status("config-status", "Restart requested. Waiting for current work to finish and Sadoc to reconnect.");
     }
 
     async function request(path, body) {
@@ -137,26 +161,38 @@
 
     async function load(force = false) {
       if (busy) return;
-      if (revision !== null && !force) return chat.refresh();
+      if (revision !== null && !force && !restartPending) return chat.refresh();
       if (editor.value !== savedText && !window.confirm("Discard your draft and reload from disk?")) return;
       busy = true;
       if (force) editor.readOnly = true;
       syncControls();
-      status("config-status", "Loading configuration…");
+      if (!restartPending) status("config-status", "Loading configuration…");
       try {
         const data = await request("/api/config");
         if (typeof data?.text !== "string" || typeof data.revision !== "string" || typeof data.writable !== "boolean") {
           throw new Error("Unexpected configuration response.");
         }
+        const restarted = restartPending && instance !== data.instance;
+        instance = data.instance;
+        canRestart = data.can_restart === true;
+        restartPending = data.restart_pending === true;
+        if (restartPending) {
+          showRestartPending();
+          return;
+        }
+        $("config-help").textContent = canRestart ? "Save your changes, then restart to apply them."
+          : "Restart the service with its launcher. In a terminal, press Ctrl+C and rerun your sadoc serve command.";
         showReference(data.reference);
-        await chat.refresh();
         revision = data.revision;
         editor.value = data.text;
+        changes = [];
         paint();
         savedText = editor.value;
         preserveCrlf = data.text.includes("\r\n") && !data.text.replace(/\r\n/g, "").includes("\n");
         writable = data.writable;
         status("config-status", writable ? "" : "The configuration file is read-only.");
+        await chat.refresh();
+        if (restarted) status("config-status", "Sadoc restarted and loaded the saved configuration.");
       } catch (error) {
         status("config-status", error.message, true);
       } finally {
@@ -166,7 +202,24 @@
       }
     }
 
-    function appendTurn(label, content, proposal, draft) {
+    function showProposal(turn) {
+      editor.value = turn.result.text;
+      changes = turn.changes ?? [];
+      paint();
+      if (changes.length) {
+        const lineHeight = parseFloat(window.getComputedStyle(editor).lineHeight);
+        editor.scrollTop = Math.max(0, (changes[0][0] - 2) * lineHeight);
+        editor.scrollLeft = 0;
+        syncHighlightScroll();
+        $("config-editor").scrollIntoView({block: "nearest"});
+      }
+      let note = writable ? "Proposal in editor. Review and save." : "Proposal in read-only configuration.";
+      if (changes.some(([start, end]) => start === end)) note += " Dashed lines mark deletions.";
+      status("config-status", note);
+      syncControls();
+    }
+
+    function appendTurn(label, content, proposal) {
       const turn = document.createElement("article");
       turn.className = "config-turn";
       const heading = document.createElement("strong");
@@ -174,26 +227,27 @@
       const message = document.createElement("p");
       message.textContent = content;
       turn.append(heading, message);
-      if (typeof proposal === "string") {
+      if (proposal) {
         const details = document.createElement("details");
         const summary = document.createElement("summary");
-        summary.textContent = "Review proposed TOML";
+        summary.textContent = "Proposal details";
         const preview = document.createElement("pre");
-        preview.textContent = proposal;
+        preview.textContent = proposal.result.text;
         const apply = document.createElement("button");
         apply.className = "tool-btn";
         apply.type = "button";
         apply.textContent = "Apply to editor";
         apply.addEventListener("click", () => {
-          if (busy || chatBusy || editor.value !== draft) {
+          if (editor.value === proposal.result.text.replace(/\r\n?/g, "\n")) {
+            editor.focus();
+            return;
+          }
+          if (busy || chatBusy || restartPending || editor.value !== proposal.draft.replace(/\r\n?/g, "\n")) {
             status("config-chat-status", "The draft has changed. Ask the agent to update its proposal.", true);
             return;
           }
-          editor.value = proposal;
-          paint();
-          status("config-status", "Proposal in editor. Review it before saving.");
+          showProposal(proposal);
           status("config-chat-status", "");
-          syncControls();
           editor.focus();
         });
         details.append(summary, preview, apply);
@@ -219,10 +273,21 @@
       render: turns => {
         conversation.replaceChildren();
         $("config-chat-clear").hidden = !turns.length;
+        const latest = turns.at(-1);
+        if (!restartPending && typeof latest?.result?.text === "string" && latest.id !== lastProposalId) {
+          lastProposalId = latest.id;
+          if (editor.value === latest.draft.replace(/\r\n?/g, "\n")) {
+            showProposal(latest);
+          } else if (editor.value !== latest.result.text.replace(/\r\n?/g, "\n")) {
+            status("config-status", "This proposal is for a different draft. Ask the agent to update it.");
+          }
+        }
         for (const turn of turns) {
           appendTurn("You", turn.message);
           if (turn.error) appendTurn("Error", turn.error);
-          if (turn.result) appendTurn("Agent", turn.result.reply, turn.result.text, turn.draft.replace(/\r\n?/g, "\n"));
+          if (turn.result) {
+            appendTurn("Agent", turn.result.reply, typeof turn.result.text === "string" ? turn : null);
+          }
         }
       },
     });
@@ -230,6 +295,25 @@
     async function ask(draft, message, repair) {
       if (await chat.refresh({text: draftText(draft), message, repair}) && !repair) input.value = "";
     }
+
+    $("config-restart").addEventListener("click", async () => {
+      if ($("config-restart").disabled) return;
+      busy = true;
+      restartPending = true;
+      syncControls();
+      status("config-status", "Requesting restart…");
+      try {
+        await request("/api/config/restart", {revision, instance});
+        showRestartPending();
+      } catch (error) {
+        // A dropped connection can mean the service already stopped. The next refresh checks.
+        restartPending = !error.status;
+        status("config-status", error.message, true);
+      } finally {
+        busy = false;
+        syncControls();
+      }
+    });
 
     $("config-chat-clear").addEventListener("click", () => chat.refresh({clear: true}));
     window.SadocChat.keyboard(input, $("config-chat"), $("config-send"));
@@ -247,7 +331,13 @@
         if (typeof data?.revision !== "string") throw new Error("Unexpected save response.");
         revision = data.revision;
         savedText = draft;
-        status("config-status", "Saved to disk.");
+        if (editor.value === draft) {
+          changes = [];
+          paint();
+          status("config-status", "Saved to disk.");
+        } else if (!changes.length) {
+          status("config-status", "Saved. The editor contains further edits.");
+        }
       } catch (error) {
         const location = error.location;
         const diagnostic = location ? `Line ${location.line} · ${error.message}` : error.message;
@@ -281,7 +371,8 @@
     });
 
     editor.addEventListener("input", () => {
-      if (editor.getAttribute("aria-invalid") === "true") status("config-status", "");
+      if (changes.length || editor.getAttribute("aria-invalid") === "true") status("config-status", "");
+      changes = [];
       paint();
       syncControls();
     });

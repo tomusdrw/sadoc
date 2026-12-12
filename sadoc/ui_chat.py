@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from difflib import SequenceMatcher
 from http import HTTPStatus
 from threading import Lock, Thread
 
@@ -25,6 +26,17 @@ def run_chat_scope(key, repo):
     ):
         raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run conversation.")
     return f"repo:{repo.lower()}:{key}" if repo else "run:" + key
+
+
+def _changed_lines(draft, proposal):
+    # Textarea line numbers include the empty line after a trailing newline.
+    before = re.split(r"\r\n|\r|\n", draft)
+    after = re.split(r"\r\n|\r|\n", proposal)
+    return [
+        [start, end]
+        for tag, _, _, start, end in SequenceMatcher(None, before, after).get_opcodes()
+        if tag != "equal"
+    ]
 
 
 class EditorChats:
@@ -68,14 +80,14 @@ class EditorChats:
                 "ORDER BY id DESC LIMIT ?",
                 (scope, end, CHAT_PAGE_SIZE + 1),
             ).fetchall()
-            return {
-                "version": version,
-                "has_earlier": len(rows) > CHAT_PAGE_SIZE,
-                "turns": [
-                    {**row, "result": json.loads(row["result"]) if row["result"] else None}
-                    for row in reversed(rows[:CHAT_PAGE_SIZE])
-                ],
-            }
+        turns = []
+        for row in reversed(rows[:CHAT_PAGE_SIZE]):
+            result = json.loads(row["result"]) if row["result"] else None
+            turn = {**row, "result": result}
+            if scope == "config" and result and isinstance(result.get("text"), str):
+                turn["changes"] = _changed_lines(row["draft"], result["text"])
+            turns.append(turn)
+        return {"version": version, "has_earlier": len(rows) > CHAT_PAGE_SIZE, "turns": turns}
 
     def submit(self, scope, editor, body):
         with self._connect() as conn:

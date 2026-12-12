@@ -2622,7 +2622,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle_config(self, action: str, *, repo: str = "", head_only: bool = False) -> None:
         editor = self.server.config_editor
         try:
-            if editor is None and action in ("read", "chat", "save"):
+            if editor is None and action in ("read", "chat", "save", "restart"):
                 raise EditorError(HTTPStatus.NOT_FOUND, "Configuration editor unavailable.")
             if not self._config_access_allowed():
                 raise EditorError(
@@ -2667,6 +2667,8 @@ class _Handler(BaseHTTPRequestHandler):
                     result = self.server.chats.submit(scope, editor, body)
                 elif action == "save":
                     result = editor.save(body)
+                elif action == "restart":
+                    editor.prepare_restart(body)
                 elif action == "chat":
                     result = editor.chat(body)
                 else:
@@ -2690,7 +2692,13 @@ class _Handler(BaseHTTPRequestHandler):
                 {"error": message}, status=HTTPStatus.SERVICE_UNAVAILABLE, head_only=head_only
             )
         else:
-            self._send_json(result, head_only=head_only)
+            if action == "restart":
+                try:
+                    self._send_json({"restart_pending": True}, status=HTTPStatus.ACCEPTED)
+                finally:
+                    editor.request_restart()
+            else:
+                self._send_json(result, head_only=head_only)
 
     def _limiter_key(self) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
@@ -2716,6 +2724,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/config/conversation": "send_turn",
             "/api/runs/conversation": "send_turn",
             "/api/config/save": "save",
+            "/api/config/restart": "restart",
             "/api/config/chat": "chat",
             "/api/runs/draft": "draft",
             "/api/runs/chat": "run_chat",
@@ -2885,6 +2894,7 @@ class UIServer:
         refresh_prs: Callable[[str | None, int | None], dict[str, Any]] | None = None,
         request_run: Callable[[str | None], str | None] | None = None,
         config_path: Path | None = None,
+        request_restart: Callable[[], None] | None = None,
         auth_token: str | None = None,
         trusted_proxies: str | None = None,
         trust_proxy_auth: bool | None = None,
@@ -2896,7 +2906,11 @@ class UIServer:
         token = os.environ.get(UI_TOKEN_ENV, "") if auth_token is None else auth_token
         self.refresh_prs = refresh_prs
         self.request_run = request_run
-        self.config_editor = ConfigEditor(config_path, cfg) if config_path is not None else None
+        self.config_editor = (
+            ConfigEditor(config_path, cfg, request_restart=request_restart)
+            if config_path is not None
+            else None
+        )
         self.auth_token = token.strip()
         if trust_proxy_auth is None:
             raw_trust = os.environ.get(UI_TRUST_PROXY_AUTH_ENV, "").strip().lower()
