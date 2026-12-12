@@ -9,7 +9,7 @@ from urllib.error import URLError
 
 import pytest
 
-from sadoc import registry, sanitize, semver
+from sadoc import notify, registry, sanitize, semver
 from sadoc.config import Config, ModelSpec, load
 from sadoc.detect import Update
 from sadoc.gitops import Git
@@ -410,31 +410,92 @@ def test_long_unstructured_impact_is_folded_automatically(project):
     assert "Item 14" in body[body.index("<details>") : body.index("</details>")]
 
 
-def test_tier_a_email_distinguishes_routine_vs_extra_internal_notes(project, monkeypatch):
-    sent = []
-    project.worker.notify = lambda alert: (sent.append(alert), "sent")[1]
+@pytest.mark.parametrize("tier", ["A", "B"])
+@pytest.mark.parametrize("outcome", ["auto_merged", "blocked", "ci_failed"])
+def test_auto_merge_sends_only_the_outcome_with_private_notes(project, tier, outcome):
+    worker = project.worker
+    worker.cfg.auto_merge_tiers = [tier]
+    worker.cfg.max_attempts = 1
+    worker.ensure_build_setup = Mock(
+        return_value={"status": "ok", "ci_only": "Playwright e2e suite"}
+    )
+    worker.notify = Mock()
+    worker.may_auto_merge.return_value = (True, "ready")
+    if outcome == "blocked":
+        project.gh.pr_merge.side_effect = RuntimeError("Approval required")
+    if outcome == "ci_failed":
+        project.gh.pr_checks.return_value = [{"bucket": "fail"}]
+        worker.watch_ci.return_value = "fail"
+        worker.base_branch_is_also_failing = Mock(return_value=(False, ""))
+
+    result = project.run(tier, [update(latest="1.1.0")])
+
+    assert result.status == "pr_opened", result.detail
+    worker.notify.assert_called_once()
+    alert = worker.notify.call_args.args[0]
+    assert alert.kind == outcome
+    assert result.pr_url in alert.text
+    assert "Playwright e2e suite" in alert.text
+    assert "Playwright e2e suite" not in project.gh.open_pr.call_args.args[3]
+    assert alert.attention == (outcome != "auto_merged")
+
+
+def test_disabled_auto_merge_requests_review_on_open(project):
+    project.worker.cfg.auto_merge_tiers = []
+    project.worker.notify = Mock()
     result = project.run("A", [update(latest="1.1.0")])
     assert result.status == "pr_opened", result.detail
-    routine = next(a for a in sent if a.kind == "pr_opened")
-    assert routine.attention is False
-    assert "[Attention]" not in routine.subject
+    project.worker.notify.assert_called_once()
+    alert = project.worker.notify.call_args.args[0]
+    assert alert.kind == "pr_opened" and alert.attention
+    assert "Review this routine update" in alert.text
 
-    sent.clear()
-    monkeypatch.setattr(
-        project.worker,
-        "ensure_build_setup",
-        lambda *a: {"status": "ok", "ci_only": "Playwright e2e suite requires CI runners"},
+
+@pytest.mark.parametrize(
+    "merge_state,expected_kind", [("CLEAN", "auto_merged"), ("BLOCKED", "blocked")]
+)
+def test_deferred_auto_merge_is_quiet_until_an_outcome(project, merge_state, expected_kind):
+    worker = project.worker
+    backend = Mock()
+    backend.send.return_value = "message-id"
+    worker.notifier = notify.Notifier(backend, state=project.state, to=["operator@example.com"])
+    worker.ensure_build_setup = Mock(
+        return_value={"status": "ok", "ci_only": "Playwright e2e suite"}
     )
-    result = project.run("A", [update(latest="1.2.0")])
+    result = worker.process_repo("o", "r", "A", [update(latest="1.1.0")], defer_ci=True)
     assert result.status == "pr_opened", result.detail
-    body = project.gh.open_pr.call_args.args[3]
-    assert "Playwright e2e suite" not in body
+    backend.send.assert_not_called()
 
-    flagged = next(a for a in sent if a.kind == "pr_opened")
-    assert flagged.attention is True
-    assert "[Attention]" in flagged.subject
-    assert "(extra notes)" in flagged.subject
-    assert "Playwright e2e suite requires CI runners" in flagged.text
+    # A later service pass uses the persisted PR, including its private notes.
+    worker = Worker(worker.cfg, project.gh, project.state, notifier=worker.notifier)
+    row = project.state.open_prs()[0]
+    worker.collect_review_comments = Mock(return_value=[])
+    project.gh.pr_view.return_value = {
+        "state": "OPEN",
+        "headRefName": row["branch"],
+        "mergeable": "MERGEABLE",
+        "url": result.pr_url,
+        "mergeStateStatus": merge_state,
+    }
+    project.gh.pr_review_threads.return_value = []
+    project.gh.pr_checks.return_value = [{"bucket": "pending"}]
+    worker.monitor_pr(row)
+    worker.sweep_reminders(review_after_h=0, merge_after_h=0)
+    backend.send.assert_not_called()
+
+    project.gh.pr_checks.return_value = [{"bucket": "pass"}]
+    worker.monitor_pr(row)
+    if merge_state == "BLOCKED":
+        worker.sweep_reminders(review_after_h=0, merge_after_h=0)
+        worker.monitor_pr(row)
+        project.gh.pr_view.return_value["mergeStateStatus"] = "CLEAN"
+        worker.monitor_pr(row)
+        project.gh.pr_merge.assert_called_once()
+    backend.send.assert_called_once()
+    message = backend.send.call_args.args[0]
+    assert message.headers["X-Sadoc-Kind"] == expected_kind
+    assert result.pr_url in message.text
+    assert "Playwright e2e suite" in message.text
 
 
 def test_bold_operator_notes_nested_summary_and_stray_details_tags_are_safe(project):

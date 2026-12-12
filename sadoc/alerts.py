@@ -122,6 +122,15 @@ def _rows(*pairs) -> list[Block]:
     return [Block(kind="row", label=label, value=value) for label, value in pairs]
 
 
+def operator_note_blocks(notes: list[str]) -> list[Block]:
+    if not notes:
+        return []
+    return [
+        Block(kind="paragraph", value="**Extra notes (kept out of the PR)**"),
+        Block(kind="list", items=notes),
+    ]
+
+
 def pr_opened(
     repo: str,
     number: int,
@@ -156,9 +165,7 @@ def pr_opened(
         blocks.append(Block(kind="list", items=titles))
     if notes:
         blocks.append(Block(kind="paragraph", value=notes))
-    if extra_notes:
-        blocks.append(Block(kind="paragraph", value="**Extra notes (kept out of the PR)**"))
-        blocks.append(Block(kind="list", items=extra_notes))
+    blocks.extend(operator_note_blocks(extra_notes))
     if is_toolchain:
         blocks.append(
             Block(
@@ -167,21 +174,12 @@ def pr_opened(
                 value="This one updates coordinated toolchain pins, so it waits for your review.",
             )
         )
-    elif tier == "A" and extra_notes:
-        blocks.append(
-            Block(
-                kind="note",
-                tone="warn",
-                value="Routine updates, with extra notes above that were kept out of the public "
-                "pull request. Take a look before or alongside CI.",
-            )
-        )
     elif tier == "A":
         blocks.append(
             Block(
                 kind="note",
-                tone="ok",
-                value="A routine haul. It will merge on its own once the checks are green.",
+                tone="warn",
+                value="Review this routine update and merge it when ready.",
             )
         )
     elif tier == "C":
@@ -200,7 +198,6 @@ def pr_opened(
                 value="This one carries a breaking change, so it waits for your hand.",
             )
         )
-    attention = bool(extra_notes) or is_toolchain or tier != "A"
     if is_toolchain:
         subject_base = f"toolchain pull request for {repo}"
     elif tier == "C":
@@ -210,23 +207,22 @@ def pr_opened(
     else:
         subject_base = f"a pull request for {repo}"
     subject_text = f"{subject_base} (extra notes)" if extra_notes else subject_base
-    if extra_notes:
-        heading = "A pull request needs your attention"
-    elif attention:
-        heading = "A pull request is ready for your review"
-    else:
-        heading = "A pull request was opened"
-    tone = "danger" if tier == "C" else ("warn" if attention else "")
+    heading = (
+        "A pull request needs your attention"
+        if extra_notes
+        else "A pull request is ready for your review"
+    )
+    tone = "danger" if tier == "C" else "warn"
     return Alert(
         PR_OPENED,
-        p.subject(subject_text, attention=attention),
+        p.subject(subject_text, attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{PR_OPENED}:{repo}#{number}",
         heading=heading,
         persona=p,
-        attention=attention,
+        attention=True,
         tone=tone,
     )
 
@@ -421,6 +417,20 @@ def blocked(repo: str, reason: str, url: str = "", persona: Persona | None = Non
     )
 
 
+def merge_blocked(repo: str, number: int, url: str, reason: str, persona: Persona) -> Alert:
+    return Alert(
+        BLOCKED,
+        persona.subject(f"could not merge {repo}#{number}", attention=True),
+        [*_rows(("Pull request", url)), Block(kind="paragraph", value=reason)],
+        repo=repo,
+        pr_number=number,
+        dedupe_key=f"{BLOCKED}:{repo}#{number}",
+        heading="Automatic merge needs your attention",
+        persona=persona,
+        attention=True,
+    )
+
+
 def auto_merged(
     repo: str, number: int, url: str, tier: str, persona: Persona | None = None
 ) -> Alert:
@@ -434,7 +444,7 @@ def auto_merged(
         Block(
             kind="note",
             tone="ok",
-            value="Merged on my own: patch and minor updates, checks green, no review outstanding.",
+            value=f"Merged automatically under your policy for tier {tier}.",
         )
     )
     return Alert(

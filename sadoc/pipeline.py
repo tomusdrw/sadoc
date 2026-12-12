@@ -61,6 +61,7 @@ from .piworker import (
 TIER_A = "A"  # patch + minor
 TIER_B = "B"  # major
 TIER_C = "C"  # security
+CHECK_REGISTRATION_GRACE_S = 180
 BASELINE_REPAIR = "baseline-repair"
 BASELINE_REPAIR_BRANCH = "repairs/build-baseline/"
 BLOCKED_SETUP_TTL = 7 * 86400
@@ -2753,6 +2754,7 @@ class Worker:
                     result.status = "pr_opened"
                     result.pr_number = number
                     result.pr_url = url
+                    manual_review = self._manual_merge_reason(tier, branch)
                     self.state.record_pr(
                         f"{owner}/{repo}",
                         number or 0,
@@ -2768,6 +2770,9 @@ class Worker:
                             "base_url": spec.base_url,
                             "branch": branch,
                             "updates": json.dumps(targets),
+                            "operator_notes": json.dumps(operator_notes)
+                            if not manual_review
+                            else None,
                             "agent_notes": (
                                 f"Pre-update impact:\n{impact}\n\n" if impact is not None else ""
                             )
@@ -2783,24 +2788,25 @@ class Worker:
                     self.state.resolve_incidents(result.repo, "model server")
                     self.state.end_attempt(attempt_id, "pr_opened", url)
 
-                    email_note = public_note or _report_value(bump_fields.get("NOTES", ""))
-                    self.notify(
-                        alerts.pr_opened(
-                            f"{owner}/{repo}",
-                            number or 0,
-                            url,
-                            tier,
-                            len(updates),
-                            [
-                                f"{u.name}: {u.current or '(unpinned)'} -> {u.latest}"
-                                for u in updates
-                            ],
-                            email_note[:800],
-                            persona=self.persona,
-                            operator_notes=operator_notes,
-                            is_toolchain=is_toolchain,
+                    if manual_review or not number:
+                        email_note = public_note or _report_value(bump_fields.get("NOTES", ""))
+                        self.notify(
+                            alerts.pr_opened(
+                                f"{owner}/{repo}",
+                                number or 0,
+                                url,
+                                tier,
+                                len(updates),
+                                [
+                                    f"{u.name}: {u.current or '(unpinned)'} -> {u.latest}"
+                                    for u in updates
+                                ],
+                                email_note[:800],
+                                persona=self.persona,
+                                operator_notes=operator_notes,
+                                is_toolchain=is_toolchain,
+                            )
                         )
-                    )
 
                     if not number or defer_ci:
                         return result
@@ -2850,62 +2856,25 @@ class Worker:
                             if base_broken
                             else "The bot could not fix it."
                         )
-                        self.notify(
-                            alerts.ci_failed(
-                                f"{owner}/{repo}",
-                                number,
-                                url,
-                                tier,
-                                detail,
-                                persona=self.persona,
-                            )
+                        ci_alert = alerts.ci_failed(
+                            result.repo, number, url, tier, detail, persona=self.persona
                         )
+                        if manual_review:
+                            self.notify(ci_alert)
+                        elif self.cfg.require_checks:
+                            self._notify_pr_outcome(ci_alert)
 
-                    # --- auto-merge (tier A only) ----------------------------
-                    if not dry_run:
-                        ok, why = (
-                            (False, "toolchain proposals require human review")
-                            if is_toolchain
-                            else self.may_auto_merge(owner, repo, number, tier)
-                        )
-                        if ok:
-                            blocker = self.merge_blocker(owner, repo, number)
-                            if blocker:
-                                result.detail = blocker
-                                return result
-                            self.gh.pr_merge(owner, repo, number)
-                            self.state.record_pr(
-                                f"{owner}/{repo}",
-                                number,
-                                state="merged",
-                                auto_merged=1,
-                                updated_at=time.time(),
-                            )
-                            self.state.log(f"auto-merged PR #{number}", repo=f"{owner}/{repo}")
-                            result.detail = "auto-merged"
-                            self.notify(
-                                alerts.auto_merged(
-                                    f"{owner}/{repo}", number, url, tier, persona=self.persona
-                                )
-                            )
-                        else:
-                            self.state.log(f"not auto-merged: {why}", repo=f"{owner}/{repo}")
-                            result.detail = why
-                            if tier == "A" and ci_state == "pass":
-                                self.notify(
-                                    alerts.ready_to_merge(
-                                        f"{owner}/{repo}", number, url, tier, persona=self.persona
-                                    )
-                                )
-                    elif ci_state == "fail":
-                        self.notify(
-                            alerts.ci_failed(
-                                f"{owner}/{repo}",
-                                number or 0,
-                                url,
-                                tier,
-                                "CI failed and the bot could not fix it.",
-                            )
+                    if manual_review:
+                        result.detail = manual_review
+                    elif not dry_run and (not self.cfg.require_checks or ci_state == "pass"):
+                        result.detail = self.maybe_auto_merge(owner, repo, number, tier, url=url)
+                        self.state.log(f"PR #{number}: {result.detail}", repo=result.repo)
+                    elif not dry_run and ci_state == "none":
+                        self._notify_merge_blocked(
+                            result.repo,
+                            number,
+                            url,
+                            "No CI checks were reported for this pull request.",
                         )
                     return result
                 except Exception:
@@ -3040,7 +3009,7 @@ class Worker:
                 # No checks yet. Give them a couple of minutes to show up.
                 if empty_since is None:
                     empty_since = time.time()
-                elif time.time() - empty_since > 180:
+                elif time.time() - empty_since > CHECK_REGISTRATION_GRACE_S:
                     return "none"
                 time.sleep(15)
                 continue
@@ -3257,18 +3226,24 @@ class Worker:
         return True, result.text[:500]
 
     # -------------------------------------------------------- auto-merge
-    def may_auto_merge(self, owner: str, repo: str, number: int, tier: str) -> tuple[bool, str]:
-        """Is this PR safe to merge without a human? Decision #2: tier A only."""
-        if tier == BASELINE_REPAIR:
-            return False, "baseline repairs require human review"
+    def _manual_merge_reason(self, tier: str, branch: str) -> str:
+        if tier == BASELINE_REPAIR or branch.startswith(BASELINE_REPAIR_BRANCH):
+            return "baseline repairs require human review"
+        if branch.startswith("toolchains/"):
+            return "toolchain proposals require human review"
         if tier not in self.cfg.auto_merge_tiers:
-            return False, f"tier {tier} is not auto-mergeable"
+            return f"tier {tier} is not auto-mergeable"
+        return ""
+
+    def may_auto_merge(self, owner: str, repo: str, number: int, tier: str) -> tuple[bool, str]:
+        """Check the configured merge policy against the live pull request."""
+        manual = self._manual_merge_reason(tier, "")
+        if manual:
+            return False, manual
         view = self.gh.pr_view(owner, repo, number)
-        head = view.get("headRefName") or ""
-        if head.startswith(BASELINE_REPAIR_BRANCH):
-            return False, "baseline repairs require human review"
-        if head.startswith("toolchains/"):
-            return False, "toolchain proposals require human review"
+        manual = self._manual_merge_reason(tier, view.get("headRefName") or "")
+        if manual:
+            return False, manual
         if view.get("isDraft"):
             return False, "PR is a draft"
         if view.get("mergeable") != "MERGEABLE":
@@ -3311,6 +3286,10 @@ class Worker:
                 self.gh.close_malware_pr(owner, name, number, reason)
                 self.state.record_pr(repo, number, state="closed")
                 self.state.log(f"Closed PR #{number}. {reason}", repo=repo)
+                if not self._manual_merge_reason(details["tier"], details["branch"] or ""):
+                    self._notify_merge_blocked(
+                        repo, number, "", f"I closed this pull request. {reason}"
+                    )
         return reason
 
     def sweep_malware(self, stopped=None):
@@ -3373,29 +3352,27 @@ class Worker:
             ci_failed = any(b in ("fail", "cancel") for b in buckets)
             mergeable = view.get("mergeable") == "MERGEABLE"
 
-            # A pull request that has gone green can merge itself.
-            if ci_green and not ci_failed and not self.cfg.dry_run:
-                outcome = self.maybe_auto_merge(owner, name, number, tier)
-                if outcome == "auto-merged":
-                    return "auto-merged"
-                if outcome.startswith("Malware advisory"):
+            automated = not self._manual_merge_reason(tier, branch)
+            if automated:
+                if ci_green and not self.cfg.dry_run:
+                    outcome = self.maybe_auto_merge(owner, name, number, tier, url=url)
+                    if outcome == "auto-merged":
+                        sent.append("auto-merged")
+                # The monitor owns CI repairs and the hand-off if it exhausts them.
+                if not ci_failed or row_get(row, "ci_attempts", 0) < self.cfg.max_attempts:
                     continue
 
-            # 1. CI is red and the bot could not fix it -> needs a human now.
             if ci_failed:
-                if (
-                    self.notify(
-                        alerts.ci_failed(
-                            repo,
-                            number,
-                            url,
-                            tier,
-                            "CI is failing on this pull request and I could not fix it.",
-                            persona=self.persona,
-                        )
-                    )
-                    == "sent"
-                ):
+                alert = alerts.ci_failed(
+                    repo,
+                    number,
+                    url,
+                    tier,
+                    "CI is failing on this pull request and I could not fix it.",
+                    persona=self.persona,
+                )
+                status = self._notify_pr_outcome(alert) if automated else self.notify(alert)
+                if status == "sent":
                     sent.append("ci_failed")
                 continue
 
@@ -3430,12 +3407,19 @@ class Worker:
         repo, number, branch = repo_row["repo"], repo_row["number"], repo_row["branch"]
         owner, name = repo.split("/", 1)
         attempts = row_get(repo_row, "conflict_attempts", 0)
-        if attempts >= self.cfg.max_attempts:
-            return f"conflicts, already tried {attempts} times - leaving it for a human"
         details = self.state.pr_details(repo, number)
         targets = json.loads(details["updates"] or "[]") if details else []
-        if not targets and row_get(repo_row, "tier") != "D":
-            return "conflicts need the original PR update targets; leaving it for a human"
+        manual_reason = ""
+        if attempts >= self.cfg.max_attempts:
+            manual_reason = f"conflicts, already tried {attempts} times - leaving it for a human"
+        elif not targets and row_get(repo_row, "tier") != "D":
+            manual_reason = "conflicts need the original PR update targets; leaving it for a human"
+        if manual_reason:
+            if not dry_run and not self._manual_merge_reason(
+                row_get(repo_row, "tier") or TIER_A, branch
+            ):
+                self._notify_merge_blocked(repo, number, view.get("url") or "", manual_reason)
+            return manual_reason
         toolchain_updates = []
         if branch.startswith("toolchains/"):
             toolchain_updates = [
@@ -3627,6 +3611,12 @@ class Worker:
             last_checked=time.time(),
         )
 
+        automated = not self._manual_merge_reason(tier, branch)
+        url = (
+            view.get("url")
+            or row_get(repo_row, "url")
+            or f"https://github.com/{repo}/pull/{number}"
+        )
         if branch.startswith(BASELINE_REPAIR_BRANCH):
             return f"ci={ci_state}, baseline repair awaiting human review"
 
@@ -3637,15 +3627,17 @@ class Worker:
         comments = self.collect_review_comments(owner, name, number)
         known = self.state.known_comment_ids(repo, number)
         fresh = [c for c in comments if str(c.get("id")) not in known]
-        if (
-            not fresh
-            and ci_state == "pass"
-            and not dry_run
-            and not branch.startswith("toolchains/")
-        ):
-            outcome = self.maybe_auto_merge(owner, name, number, tier)
-            if outcome == "auto-merged" or outcome.startswith("Malware advisory"):
-                return outcome
+        if automated and not fresh and not dry_run:
+            if ci_state == "pass":
+                return self.maybe_auto_merge(owner, name, number, tier, url=url)
+            if (
+                ci_state == "none"
+                and _age_hours(view.get("updatedAt") or view.get("createdAt")) * 3600
+                > CHECK_REGISTRATION_GRACE_S
+            ):
+                self._notify_merge_blocked(
+                    repo, number, url, "No CI checks were reported for this pull request."
+                )
         if not fresh and ci_state != "fail":
             return f"ci={ci_state} no new comments"
 
@@ -3655,15 +3647,22 @@ class Worker:
         # Decide whether the model is needed at all before starting it.
         if repairing_ci:
             attempts = row_get(repo_row, "ci_attempts") or 0
+            detail = ""
             if attempts >= self.cfg.max_attempts:
-                return f"ci=fail, already tried {attempts} times - leaving it for a human"
-            if tier != "D":
+                detail = f"ci=fail, already tried {attempts} times - leaving it for a human"
+            elif tier != "D":
                 workflow = self._failing_workflow(owner, name, number)
                 base_broken, base_detail = self.base_branch_is_also_failing(
                     owner, name, default_branch, workflow=workflow
                 )
                 if base_broken:
-                    return f"ci=fail, the base branch is already failing ({base_detail})"
+                    detail = f"ci=fail, the base branch is already failing ({base_detail})"
+            if detail:
+                if automated and not dry_run:
+                    self._notify_pr_outcome(
+                        alerts.ci_failed(repo, number, url, tier, detail, self.persona)
+                    )
+                return detail
 
         if dry_run and branch.startswith("toolchains/"):
             return f"ci={ci_state} (dry run)"
@@ -3755,32 +3754,54 @@ class Worker:
             finally:
                 session.close()
 
-    def maybe_auto_merge(self, owner: str, repo: str, number: int, tier: str) -> str:
-        """Merge a pull request if the policy allows it."""
+    def _notify_pr_outcome(self, alert: alerts.Alert) -> str:
+        # A PR handed to the operator can later turn green and merge. Its first
+        # outcome already reached the inbox, even if a different worker sent it.
+        alert.dedupe_key = f"auto_merge_outcome:{alert.repo}#{alert.pr_number}"
+        details = self.state.pr_details(alert.repo, alert.pr_number)
+        if details and details["operator_notes"]:
+            alert.blocks.extend(alerts.operator_note_blocks(json.loads(details["operator_notes"])))
+        return self.notify(alert)
+
+    def _notify_merge_blocked(self, repo: str, number: int, url: str, reason: str) -> str:
+        url = url or f"https://github.com/{repo}/pull/{number}"
+        return self._notify_pr_outcome(
+            alerts.merge_blocked(repo, number, url, reason, self.persona)
+        )
+
+    def maybe_auto_merge(
+        self, owner: str, repo: str, number: int, tier: str, *, url: str = ""
+    ) -> str:
+        """Merge when eligible and notify once about the outcome."""
+        full_name = f"{owner}/{repo}"
+        url = url or f"https://github.com/{full_name}/pull/{number}"
         ok, why = self.may_auto_merge(owner, repo, number, tier)
         if not ok:
+            if why in (
+                "PR is a draft",
+                "mergeStateStatus=BLOCKED",
+                "changes requested",
+                "unresolved review threads",
+            ):
+                self._notify_merge_blocked(full_name, number, url, why)
             return why
         blocker = self.merge_blocker(owner, repo, number)
         if blocker:
+            if not blocker.startswith("Malware advisory"):
+                self._notify_merge_blocked(full_name, number, url, blocker)
             return blocker
         try:
             self.gh.pr_merge(owner, repo, number)
         except Exception as exc:  # noqa: BLE001
-            # A repository that requires signed commits, or a review, will
-            # refuse the merge. That is worth saying out loud.
-            self.notify(
-                alerts.failure(
-                    f"{owner}/{repo}",
-                    "merge",
-                    f"The pull request is green but could not be merged: {exc}"[:1500],
-                    persona=self.persona,
-                )
-            )
-            return f"merge failed: {exc}"
+            why = f"merge failed: {exc}"
+            self._notify_merge_blocked(full_name, number, url, why[:1500])
+            return why
         self.state.record_pr(
-            f"{owner}/{repo}", number, state="merged", auto_merged=1, updated_at=time.time()
+            full_name, number, state="merged", auto_merged=1, updated_at=time.time()
         )
-        self.notify(alerts.auto_merged(f"{owner}/{repo}", number, "", tier, persona=self.persona))
+        self._notify_pr_outcome(
+            alerts.auto_merged(full_name, number, url, tier, persona=self.persona)
+        )
         return "auto-merged"
 
     def _acknowledge_comments(self, owner: str, repo: str, comments: list[dict]) -> None:

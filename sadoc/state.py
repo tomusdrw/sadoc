@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS pr_details (
     branch TEXT,
     updates TEXT,
     agent_notes TEXT,
+    operator_notes TEXT,
     verify_output TEXT,
     transcript TEXT,
     created_at REAL,
@@ -543,6 +544,7 @@ class State:
     # Columns added after the first release. An existing database is migrated in
     # place, so an upgrade does not lose the history.
     MIGRATIONS = {
+        "pr_details": {"operator_notes": "TEXT"},
         "prs": {
             "ci_attempts": "INTEGER DEFAULT 0",
             "conflict_attempts": "INTEGER DEFAULT 0",
