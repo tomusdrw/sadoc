@@ -3,7 +3,9 @@
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing, contextmanager
+from difflib import SequenceMatcher
 from http import HTTPStatus
 from threading import Lock, Thread
 
@@ -25,6 +27,34 @@ def run_chat_scope(key, repo):
     ):
         raise EditorError(HTTPStatus.BAD_REQUEST, "Invalid run conversation.")
     return f"repo:{repo.lower()}:{key}" if repo else "run:" + key
+
+
+def _changed_lines(draft, proposal):
+    # Textarea line numbers include the empty line after a trailing newline.
+    before = re.split(r"\r\n|\r|\n", draft)
+    after = re.split(r"\r\n|\r|\n", proposal)
+    matcher = SequenceMatcher(None, before, after)
+    changes = []
+    for tag, i, j, start, end in matcher.get_opcodes():
+        if tag == "replace" and matcher.bpopular:
+            # Diff the gap between anchors again. Number occurrences within this gap so
+            # repeated lines can match without comparing every blank with every other blank.
+            gap = SequenceMatcher(None, _occurrences(before[i:j]), _occurrences(after[start:end]))
+            changes.extend(
+                [start + lo, start + hi] for op, _, _, lo, hi in gap.get_opcodes() if op != "equal"
+            )
+        elif tag != "equal":
+            changes.append([start, end])
+    return changes
+
+
+def _occurrences(lines):
+    seen = Counter()
+    result = []
+    for line in lines:
+        seen[line] += 1
+        result.append((line, seen[line]))
+    return result
 
 
 class EditorChats:
@@ -68,14 +98,14 @@ class EditorChats:
                 "ORDER BY id DESC LIMIT ?",
                 (scope, end, CHAT_PAGE_SIZE + 1),
             ).fetchall()
-            return {
-                "version": version,
-                "has_earlier": len(rows) > CHAT_PAGE_SIZE,
-                "turns": [
-                    {**row, "result": json.loads(row["result"]) if row["result"] else None}
-                    for row in reversed(rows[:CHAT_PAGE_SIZE])
-                ],
-            }
+        turns = []
+        for row in reversed(rows[:CHAT_PAGE_SIZE]):
+            result = json.loads(row["result"]) if row["result"] else None
+            turn = {**row, "result": result}
+            if scope == "config" and result and isinstance(result.get("text"), str):
+                turn["changes"] = _changed_lines(row["draft"], result["text"])
+            turns.append(turn)
+        return {"version": version, "has_earlier": len(rows) > CHAT_PAGE_SIZE, "turns": turns}
 
     def submit(self, scope, editor, body):
         with self._connect() as conn:

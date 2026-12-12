@@ -323,7 +323,8 @@ def _launch_chromium_page(browser: str, tmp_dir: Path) -> tuple[subprocess.Popen
     stderr_thread.start()
 
     try:
-        if not ready.wait(timeout=15.0) or not ws_holder:
+        # A cold browser on a hosted runner can take longer than 15s to expose DevTools.
+        if not ready.wait(timeout=45.0) or not ws_holder:
             tail = "\n".join(stderr_tail)
             raise RuntimeError(
                 f"Chromium did not expose a DevTools WebSocket (rc={proc.poll()}):\n{tail}"

@@ -723,6 +723,12 @@ html[data-theme="dark"] .masthead-mark {
 .toml-string { color: var(--ok); }
 .toml-literal { color: var(--warn); }
 .toml-comment { color: var(--ink-3); }
+.toml-changed {
+  background: var(--ok-soft);
+  box-shadow: -3px 0 var(--ok);
+}
+.toml-deleted-before { border-top: 2px dashed var(--danger); }
+.toml-deleted-after { border-bottom: 2px dashed var(--danger); }
 .toml-error {
   background: var(--danger-soft);
   text-decoration: underline wavy var(--danger);

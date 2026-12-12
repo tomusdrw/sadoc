@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import signal
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 
 from . import detect, planner, workspaces
+from .github_app import KEY_FD_ENV
 from .jobqueue import MONITOR_INTERVAL, Queue
 from .pipeline import Worker
 from .run_catalog import RunCatalog
@@ -28,6 +30,10 @@ _PR_SWEEP_START_WINDOW = 45
 _PRIORITY = {"A": 30, "B": 40, "C": 90}
 SNAPSHOT_INTERVAL = METRICS_SNAPSHOT_INTERVAL
 SNAPSHOT_MIN_EVENT_GAP = 5 * 60
+
+
+class RestartRequested(Exception):
+    """Re-enter the CLI after service and database cleanup."""
 
 
 def _group_payload(group):
@@ -54,6 +60,7 @@ class Service:
         self._cycle = None
         self.queue = queue
         self.hub = hub
+        self.stopped = Event()
         self.entries = {}
         self._pr_sweep_lock = Lock()
         self._pr_sweep_after = ("", 0)
@@ -447,6 +454,9 @@ class Service:
             now, min_interval=SNAPSHOT_MIN_EVENT_GAP if refreshed else SNAPSHOT_INTERVAL
         )
         remaining = planner.remaining_window(self.cfg, now)
+        # A restart can arrive while scope discovery or queue synchronization is running.
+        if self.stopped.is_set():
+            return False
         job = self.queue.claim(
             now,
             remaining,
@@ -530,6 +540,13 @@ def serve(worker, *, config_path: Path | None = None):
         original_pi_handler = getattr(worker, "pi_event_handler", None)
         daemon = Service(worker, queue, hub=hub)
         wake = Event()
+        stopped = daemon.stopped
+        signalled = False
+        supervised = os.environ.get("SADOC_SUPERVISED_RESTART") == "1"
+
+        def request_stop():
+            stopped.set()
+            wake.set()
 
         def request_run(job_key):
             key = daemon.request_run(job_key)
@@ -544,6 +561,10 @@ def serve(worker, *, config_path: Path | None = None):
                 hub,
                 request_run=request_run,
                 refresh_prs=daemon.refresh_prs,
+                # A protected signing descriptor must be supplied anew by its launcher.
+                request_restart=request_stop
+                if supervised or KEY_FD_ENV not in os.environ
+                else None,
                 config_path=config_path,
             )
             try:
@@ -580,11 +601,10 @@ def serve(worker, *, config_path: Path | None = None):
                 )
             worker.log(f"UI listening on {url}")
 
-        stopped = Event()
-
         def stop(signum, frame):
-            stopped.set()
-            wake.set()
+            nonlocal signalled
+            signalled = True
+            request_stop()
 
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
         poller = Thread(target=daemon.poll_prs, args=(stopped,), name="pr-status", daemon=True)
@@ -617,4 +637,8 @@ def serve(worker, *, config_path: Path | None = None):
             worker.pi_event_handler = original_pi_handler
             if ui_server is not None:
                 ui_server.stop()
+    if not signalled:
+        worker.log("Restarting Sadoc to load the saved configuration")
+        if not supervised:
+            raise RestartRequested
     return 0

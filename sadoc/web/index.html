@@ -359,7 +359,10 @@
                 autocapitalize="off" autocomplete="off" aria-describedby="config-status config-help" disabled></textarea>
             </div>
             <p class="config-status" id="config-status" role="status"></p>
-            <p class="config-help" id="config-help">Restart Sadoc to load saved changes.</p>
+            <div class="config-actions">
+              <p class="config-help" id="config-help">Save your changes, then restart to apply them.</p>
+              <button type="button" class="tool-btn" id="config-restart" disabled>Restart Sadoc</button>
+            </div>
           </form>
 
           <section class="config-panel" aria-labelledby="config-agent-title">
