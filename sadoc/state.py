@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS prs (
     checks_missing_since REAL,
     auto_merged INTEGER DEFAULT 0,
     ci_attempts INTEGER DEFAULT 0,
+    ci_repair_note TEXT DEFAULT '',
     PRIMARY KEY (repo, number)
 );
 
@@ -556,6 +557,7 @@ class State:
             "checked_head": "TEXT",
             "checks_missing_since": "REAL",
             "ci_attempts": "INTEGER DEFAULT 0",
+            "ci_repair_note": "TEXT DEFAULT ''",
             "conflict_attempts": "INTEGER DEFAULT 0",
             "github_state": "TEXT",
             "status_checked_at": "REAL",
@@ -584,11 +586,14 @@ class State:
             self.conn.commit()
 
     def _migrate(self) -> None:
-        for table, columns in self.MIGRATIONS.items():
-            existing = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
-            for column, definition in columns.items():
-                if column not in existing:
-                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # A monitor and a reminder can start together after an upgrade.
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for table, columns in self.MIGRATIONS.items():
+                existing = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+                for column, definition in columns.items():
+                    if column not in existing:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         # Dashboard observations must not consume a merge before monitor_pr can
         # send the notification and check whether a release is owed.
         with self.conn:
@@ -778,13 +783,13 @@ class State:
             "SELECT * FROM prs WHERE repo=? AND branch=? AND state='open'", (repo, branch)
         ).fetchone()
 
-    def bump_ci_attempts(self, repo: str, number: int) -> int:
-        """Count how many times the bot has tried to fix a PR's CI."""
+    def bump_ci_attempts(self, repo: str, number: int, note: str = "") -> int:
+        """Keep the latest repair outcome for the separate reminder sweep."""
         with self.tx() as c:
             c.execute(
-                "UPDATE prs SET ci_attempts = COALESCE(ci_attempts, 0) + 1 "
+                "UPDATE prs SET ci_attempts = COALESCE(ci_attempts, 0) + 1, ci_repair_note=? "
                 "WHERE repo=? AND number=?",
-                (repo, number),
+                (note, repo, number),
             )
             row = c.execute(
                 "SELECT ci_attempts FROM prs WHERE repo=? AND number=?", (repo, number)

@@ -400,6 +400,13 @@ notification. The Notifications tab shows the occurrence count and last-seen
 time. A changed prerequisite or a recurrence after recovery triggers another
 email.
 
+When pull request checks fail, the “A wrong turning on the road” email includes
+the failed or cancelled checks and the number of recorded repair attempts.
+Before sending it, Sadoc asks the `diagnose` model (by default the base model)
+to explain the failure, what prevented a repair, and what to try next. It uses
+the latest repair report and a bounded excerpt of the failed logs. If logs are
+missing or the model is unavailable, Sadoc still sends the alert.
+
 To wait three days before an update appears in scans, reports, or new update PRs,
 add these settings to the existing `[scope]` table in `config.toml`:
 
