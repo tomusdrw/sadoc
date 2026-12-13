@@ -1,6 +1,7 @@
 """CI email diagnosis runs at delivery time and survives missing evidence."""
 
 import json
+import subprocess
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -103,6 +104,29 @@ def test_ci_alert_survives_log_and_model_outage(worker):
         assert "offline" not in body
 
 
+def test_log_timeouts_allow_repair_to_try_the_next_job(worker):
+    gh = Gh.__new__(Gh)
+    gh._invoke = Mock(
+        side_effect=[
+            subprocess.TimeoutExpired("gh run view", 120),
+            subprocess.TimeoutExpired("gh api", 120),
+            subprocess.CompletedProcess(["gh"], 0, stdout="missing dependency"),
+        ]
+    )
+    checks = worker.gh.pr_checks_for_commit.return_value
+    worker.gh = gh
+    assert worker.failed_ci_logs("o", "r", 7, checks=checks) == "--- job 3 ---\nmissing dependency"
+
+
+def test_baseline_monitor_includes_previous_repair_report(worker):
+    worker.state.record_pr(
+        "o/r", 7, branch="repairs/build-baseline/main", ci_repair_note="Runner unavailable"
+    )
+    worker.monitor_pr(worker.state.open_prs()[0])
+    prompt = worker._pi_session.return_value.prompt.call_args.args[0]
+    assert "Last repair report: Runner unavailable" in prompt
+
+
 def test_ci_alert_without_repair_uses_job_fallback(worker):
     worker.state.record_pr("o/r", 7, branch="repairs/build-baseline/main")
     worker.gh.run_logs_failed.return_value = ""
@@ -142,4 +166,4 @@ def test_monitor_preserves_repair_blocker_for_later_reminder(worker, tmp_path, b
     else:
         assert "model made no changes" in prompt and "Missing runner dependency" in prompt
         assert "private" not in prompt
-        assert "1 repair attempt" in prompt and "repair limit" in prompt
+        assert "1 repair attempt on this pull request" in prompt and "repair limit" in prompt

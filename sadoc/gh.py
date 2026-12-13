@@ -604,12 +604,18 @@ class Gh:
             return []
         return data.get("jobs", [])
 
+    def _read_logs(self, args: list[str]) -> str:
+        """A stalled log fetch must leave other runs and jobs available."""
+        try:
+            proc = self._invoke(args, timeout=120)
+        except subprocess.TimeoutExpired:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout or ""
+
     def run_logs_failed(self, owner: str, repo: str, run_id: str, max_bytes: int = 40000) -> str:
-        proc = self._invoke(
-            ["run", "view", run_id, "--repo", f"{owner}/{repo}", "--log-failed"],
-            timeout=120,
-        )
-        out = proc.stdout or ""
+        out = self._read_logs(["run", "view", run_id, "--repo", f"{owner}/{repo}", "--log-failed"])
         if len(out) > max_bytes:
             out = "...(truncated)...\n" + out[-max_bytes:]
         return out
@@ -632,18 +638,15 @@ class Gh:
 
     def job_logs(self, owner: str, repo: str, job_id: str) -> str:
         """The logs of a single job."""
-        proc = self._invoke(
+        logs = self._read_logs(
             [
                 "api",
                 f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
                 "--allow-escape-sequences",
-            ],
-            timeout=120,
+            ]
         )
-        if proc.returncode != 0:
-            return ""
         # Strip the ANSI escape sequences GitHub puts in the log.
-        return re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        return re.sub(r"\x1b\[[0-9;]*m", "", logs)
 
     # ---------------------------------------------------------- workflow
     def action_latest_release(self, owner: str, repo: str) -> str | None:

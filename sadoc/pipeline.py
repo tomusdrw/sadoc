@@ -2868,9 +2868,10 @@ class Worker:
                                 repo=f"{owner}/{repo}",
                             )
 
-                    ci_attempts = 0
+                    repair_limit = max(0, self.cfg.max_attempts - 1)
+                    repairs_this_run = 0
                     repair_note = ""
-                    for _ in range(max(0, self.cfg.max_attempts - 1)):
+                    for _ in range(repair_limit):
                         if ci_state != "fail" or base_broken:
                             break
                         self.state.log(
@@ -2880,7 +2881,8 @@ class Worker:
                         repair_note = self.fix_ci(
                             owner, repo, number, branch, default_branch, updates, git, session
                         )
-                        ci_attempts = self.state.bump_ci_attempts(result.repo, number, repair_note)
+                        self.state.bump_ci_attempts(result.repo, number, repair_note)
+                        repairs_this_run += 1
                         if repair_note.startswith("model made no changes"):
                             break
                         ci_state = self.watch_ci(owner, repo, number)
@@ -2891,7 +2893,7 @@ class Worker:
                         detail = (
                             self._ci_base_failure(base_detail)
                             if base_broken
-                            else _ci_attempt_summary(ci_attempts, self.cfg.max_attempts - 1)
+                            else _ci_attempt_summary(repairs_this_run, repair_limit, this_run=True)
                         )
                         ci_alert = alerts.ci_failed(
                             result.repo,
@@ -3717,6 +3719,7 @@ class Worker:
                         BASELINE_CI_FAILURE,
                         self.persona,
                         checks=checks,
+                        repair_note=row_get(repo_row, "ci_repair_note", ""),
                     )
                 )
             return f"ci={ci_state}, baseline repair awaiting human review"
@@ -4031,12 +4034,13 @@ class Worker:
         return out
 
 
-def _ci_attempt_summary(attempts: int, limit: int) -> str:
+def _ci_attempt_summary(attempts: int, limit: int, *, this_run: bool = False) -> str:
     if not attempts:
         return "The attempt limit left no retries for CI repair."
-    summary = f"CI is still failing after {attempts} repair attempt{'s' if attempts != 1 else ''}."
+    scope = "in this run" if this_run else "on this pull request"
+    summary = f"CI is still failing after {attempts} repair attempt{'s' if attempts != 1 else ''} {scope}."
     if attempts >= limit:
-        summary += " I reached the repair limit for this run."
+        summary += " I reached the repair limit."
     return summary
 
 
