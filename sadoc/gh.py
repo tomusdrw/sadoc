@@ -325,7 +325,7 @@ class Gh:
             f"{owner}/{repo}",
             "--json",
             "number,title,url,state,isDraft,mergeable,mergeStateStatus,"
-            "reviewDecision,statusCheckRollup,headRefName,baseRefName,"
+            "reviewDecision,statusCheckRollup,headRefName,headRefOid,baseRefName,"
             "labels,author,createdAt,updatedAt",
         )
         return json.loads(out)
@@ -368,16 +368,30 @@ class Gh:
         new push still include the previous (failed) run. Reading those would
         make the bot act on stale results.
         """
-        data = self.api(f"repos/{owner}/{repo}/commits/{sha}/check-runs", per_page=100)
-        if not isinstance(data, dict):
-            return []
+        commit = f"repos/{owner}/{repo}/commits/{sha}"
+        runs = self.run(
+            "api",
+            f"{commit}/check-runs?per_page=100",
+            "--method",
+            "GET",
+            "--paginate",
+            "--jq",
+            ".check_runs[] | @json",
+        )
         out = []
-        for run in data.get("check_runs", []):
+        for line in runs.splitlines():
+            run = json.loads(line)
             conclusion = (run.get("conclusion") or "").lower()
             status = (run.get("status") or "").lower()
             if conclusion == "success":
                 bucket = "pass"
-            elif conclusion == "failure":
+            elif conclusion in (
+                "failure",
+                "timed_out",
+                "action_required",
+                "startup_failure",
+                "stale",
+            ):
                 bucket = "fail"
             elif conclusion == "cancelled":
                 bucket = "cancel"
@@ -392,6 +406,30 @@ class Gh:
                     "link": run.get("details_url"),
                     "workflow": (run.get("app") or {}).get("slug"),
                     "state": conclusion or status,
+                }
+            )
+        # Commit statuses (for example an external CI provider) are separate
+        # from check runs. The combined endpoint returns the latest per context.
+        statuses = self.run(
+            "api",
+            f"{commit}/status?per_page=100",
+            "--method",
+            "GET",
+            "--paginate",
+            "--jq",
+            ".statuses[] | @json",
+        )
+        for line in statuses.splitlines():
+            context = json.loads(line)
+            state = context.get("state")
+            out.append(
+                {
+                    "name": context.get("context"),
+                    "bucket": {"success": "pass", "failure": "fail", "error": "fail"}.get(
+                        state, "pending"
+                    ),
+                    "link": context.get("target_url"),
+                    "state": state,
                 }
             )
         return out

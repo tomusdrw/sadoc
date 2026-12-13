@@ -33,6 +33,7 @@ def test_target_date_utc(monkeypatch, tmp_path):
 def test_sweep_uses_saved_group_and_respects_dry_run(tmp_path):
     import json
 
+    from sadoc.cli import cmd_check_malware
     from sadoc.config import Config
     from sadoc.pipeline import Worker
     from sadoc.state import State
@@ -40,7 +41,12 @@ def test_sweep_uses_saved_group_and_respects_dry_run(tmp_path):
     gh = Mock()
     state = State(tmp_path / "state.db")
     targets = [{"ecosystem": "npm", "name": name, "latest": "3.2.1"} for name in ("clean", "bad")]
-    state.record_pr("o/r", 7, state="open", details={"updates": json.dumps(targets)})
+    state.record_pr(
+        "o/r",
+        7,
+        state="open",
+        details={"tier": "A", "branch": "deps/update", "updates": json.dumps(targets)},
+    )
     state.record_pr("o/r", 8, state="open")
     gh.pr_status.return_value = "open"
     gh.api.side_effect = lambda _, **kw: (
@@ -52,7 +58,10 @@ def test_sweep_uses_saved_group_and_respects_dry_run(tmp_path):
     assert worker.sweep_malware() == 0
     gh.close_malware_pr.assert_not_called()
     worker.cfg.dry_run = False
-    assert worker.sweep_malware() == 0
+    worker.cfg.notify.update(enabled=True, backend="console")
+    assert cmd_check_malware(None, worker.cfg, gh, state) == 0
+    [notice] = state.recent_notifications()
+    assert (notice["kind"], notice["pr_number"]) == ("blocked", 7)
     assert [r["number"] for r in state.open_prs()] == [8]
     assert "bad@3.2.1" in gh.close_malware_pr.call_args.args[-1]
     state.close()

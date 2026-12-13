@@ -17,7 +17,6 @@ from .persona import Persona
 from .sanitize import strip_terminal_sequences
 
 # Alert kinds
-PR_OPENED = "pr_opened"
 CI_FAILED = "ci_failed"
 REVIEW_RECEIVED = "review_received"
 REVIEW_UNADDRESSED = "review_unaddressed"
@@ -27,7 +26,6 @@ REMINDER_MERGE = "reminder_merge"
 BLOCKED = "blocked"
 AUTO_MERGED = "auto_merged"
 RELEASE_DUE = "release_due"
-BRANCH_FIXED = "branch_fixed"
 UNSUPPORTED_ECOSYSTEM = "unsupported_ecosystem"
 FAILURE = "failure"
 NIGHTLY_SUMMARY = "nightly_summary"
@@ -122,113 +120,13 @@ def _rows(*pairs) -> list[Block]:
     return [Block(kind="row", label=label, value=value) for label, value in pairs]
 
 
-def pr_opened(
-    repo: str,
-    number: int,
-    url: str,
-    tier: str,
-    n_updates: int,
-    titles: list[str],
-    notes: str = "",
-    persona: Persona | None = None,
-    *,
-    operator_notes: list[str] | None = None,
-    is_toolchain: bool = False,
-) -> Alert:
-    p = persona or Persona()
-    extra_notes = [item.strip() for item in (operator_notes or ()) if item and item.strip()]
-    tier_text = (
-        "toolchain updates"
-        if is_toolchain
-        else {
-            "A": "patch and minor updates",
-            "B": "major version updates",
-            "C": "security updates",
-        }.get(tier, tier)
-    )
-    blocks = _rows(
-        ("Repository", repo),
-        ("Pull request", f"#{number}"),
-        ("Link", url),
-        ("Updates", f"{n_updates} ({tier_text})"),
-    )
-    if titles:
-        blocks.append(Block(kind="list", items=titles))
-    if notes:
-        blocks.append(Block(kind="paragraph", value=notes))
-    if extra_notes:
-        blocks.append(Block(kind="paragraph", value="**Extra notes (kept out of the PR)**"))
-        blocks.append(Block(kind="list", items=extra_notes))
-    if is_toolchain:
-        blocks.append(
-            Block(
-                kind="note",
-                tone="warn",
-                value="This one updates coordinated toolchain pins, so it waits for your review.",
-            )
-        )
-    elif tier == "A" and extra_notes:
-        blocks.append(
-            Block(
-                kind="note",
-                tone="warn",
-                value="Routine updates, with extra notes above that were kept out of the public "
-                "pull request. Take a look before or alongside CI.",
-            )
-        )
-    elif tier == "A":
-        blocks.append(
-            Block(
-                kind="note",
-                tone="ok",
-                value="A routine haul. It will merge on its own once the checks are green.",
-            )
-        )
-    elif tier == "C":
-        blocks.append(
-            Block(
-                kind="note",
-                tone="danger",
-                value="This one closes a published security advisory, so it waits for you.",
-            )
-        )
-    else:
-        blocks.append(
-            Block(
-                kind="note",
-                tone="warn",
-                value="This one carries a breaking change, so it waits for your hand.",
-            )
-        )
-    attention = bool(extra_notes) or is_toolchain or tier != "A"
-    if is_toolchain:
-        subject_base = f"toolchain pull request for {repo}"
-    elif tier == "C":
-        subject_base = f"security pull request for {repo}"
-    elif tier == "B":
-        subject_base = f"major pull request for {repo}"
-    else:
-        subject_base = f"a pull request for {repo}"
-    subject_text = f"{subject_base} (extra notes)" if extra_notes else subject_base
-    if extra_notes:
-        heading = "A pull request needs your attention"
-    elif attention:
-        heading = "A pull request is ready for your review"
-    else:
-        heading = "A pull request was opened"
-    tone = "danger" if tier == "C" else ("warn" if attention else "")
-    return Alert(
-        PR_OPENED,
-        p.subject(subject_text, attention=attention),
-        blocks,
-        repo=repo,
-        pr_number=number,
-        dedupe_key=f"{PR_OPENED}:{repo}#{number}",
-        heading=heading,
-        persona=p,
-        attention=attention,
-        tone=tone,
-    )
+def operator_note_blocks(notes: list[str]) -> list[Block]:
+    if not notes:
+        return []
+    return [
+        Block(kind="paragraph", value="**Extra notes (kept out of the PR)**"),
+        Block(kind="list", items=notes),
+    ]
 
 
 def ci_failed(
@@ -306,32 +204,56 @@ def review_received(
 
 
 def ready_to_merge(
-    repo: str, number: int, url: str, tier: str, persona: Persona | None = None
+    repo: str,
+    number: int,
+    url: str,
+    tier: str,
+    persona: Persona | None = None,
+    *,
+    titles: list[str] | None = None,
+    notes: str = "",
+    operator_notes: list[str] | None = None,
+    is_toolchain: bool = False,
 ) -> Alert:
     p = persona or Persona()
-    blocks = _rows(
-        ("Repository", repo),
-        ("Pull request", f"#{number}"),
-        ("Link", url),
+    proposal = (
+        "toolchain update"
+        if is_toolchain
+        else {
+            "A": "dependency update",
+            "B": "major dependency update",
+            "C": "security update",
+            "D": "default branch repair",
+            "baseline-repair": "baseline build repair",
+        }.get(tier, "pull request")
     )
+    subject = f"{proposal} ready for review in {repo}"
+    blocks = _rows(("Repository", repo), ("Pull request", f"#{number}"), ("Link", url))
+    if titles:
+        blocks.append(Block(kind="list", items=titles))
+    if notes:
+        blocks.append(Block(kind="paragraph", value=notes))
+    if operator_notes:
+        subject += " (extra notes)"
+        blocks.extend(operator_note_blocks(operator_notes))
     blocks.append(
         Block(
             kind="note",
             tone="ok",
-            value="Green and waiting. It was not merged automatically - take a look and "
-            "merge it when you are content.",
+            value="CI is green. Review this pull request and merge it when ready.",
         )
     )
     return Alert(
         READY_TO_MERGE,
-        p.subject(f"{repo} is green and waiting for you", attention=True),
+        p.subject(subject, attention=True),
         blocks,
         repo=repo,
         pr_number=number,
         dedupe_key=f"{READY_TO_MERGE}:{repo}#{number}",
-        heading="Ready for the road east",
+        heading="Checks passed. Your review is needed.",
         persona=p,
         attention=True,
+        tone="danger" if tier == "C" else "warn" if operator_notes else "ok",
     )
 
 
@@ -421,6 +343,20 @@ def blocked(repo: str, reason: str, url: str = "", persona: Persona | None = Non
     )
 
 
+def merge_blocked(repo: str, number: int, url: str, reason: str, persona: Persona) -> Alert:
+    return Alert(
+        BLOCKED,
+        persona.subject(f"{repo}#{number} needs your help", attention=True),
+        [*_rows(("Pull request", url)), Block(kind="paragraph", value=reason)],
+        repo=repo,
+        pr_number=number,
+        dedupe_key=f"{BLOCKED}:{repo}#{number}",
+        heading="The pull request is blocked",
+        persona=persona,
+        attention=True,
+    )
+
+
 def auto_merged(
     repo: str, number: int, url: str, tier: str, persona: Persona | None = None
 ) -> Alert:
@@ -434,7 +370,7 @@ def auto_merged(
         Block(
             kind="note",
             tone="ok",
-            value="Merged on my own: patch and minor updates, checks green, no review outstanding.",
+            value=f"Merged automatically under your policy for tier {tier}.",
         )
     )
     return Alert(
@@ -447,20 +383,6 @@ def auto_merged(
         heading="Another season on the road",
         persona=p,
         attention=False,
-    )
-
-
-def baseline_repair_opened(repo: str, number: int, url: str, persona: Persona) -> Alert:
-    return Alert(
-        PR_OPENED,
-        persona.subject(f"baseline build repair for {repo}", attention=True),
-        _rows(("Repository", repo), ("Pull request", f"#{number}"), ("Link", url)),
-        repo=repo,
-        pr_number=number,
-        dedupe_key=f"{PR_OPENED}:{repo}:{number}",
-        heading="A baseline build repair is ready for review",
-        persona=persona,
-        attention=True,
     )
 
 
@@ -596,38 +518,6 @@ def unsupported_ecosystem(
         footer=p.signature(),
         persona=p,
         attention=False,
-    )
-
-
-def branch_fixed(
-    repo: str, url: str, job: str, cause: str, persona: Persona | None = None
-) -> Alert:
-    """The default branch was broken and a fix has been offered."""
-    p = persona or Persona()
-    blocks = _rows(
-        ("Repository", repo),
-        ("Failed job", job or "the build"),
-        ("Fix", url),
-    )
-    if cause:
-        blocks.append(Block(kind="paragraph", value=cause))
-    blocks.append(
-        Block(
-            kind="note",
-            tone="ok",
-            value="The default branch was red. I have opened a pull request with the fix.",
-        )
-    )
-    return Alert(
-        BRANCH_FIXED,
-        p.subject(f"the default branch of {repo} was broken - I have a fix", attention=True),
-        blocks,
-        repo=repo,
-        dedupe_key=f"{BRANCH_FIXED}:{repo}:{url}",
-        heading="A broken branch, found and mended",
-        footer=p.signature(),
-        persona=p,
-        attention=True,
     )
 
 

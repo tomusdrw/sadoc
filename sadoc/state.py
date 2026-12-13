@@ -176,6 +176,8 @@ CREATE TABLE IF NOT EXISTS prs (
     mergeable TEXT,
     review_decision TEXT,
     checks_state TEXT,
+    checked_head TEXT,
+    checks_missing_since REAL,
     auto_merged INTEGER DEFAULT 0,
     ci_attempts INTEGER DEFAULT 0,
     PRIMARY KEY (repo, number)
@@ -233,6 +235,8 @@ CREATE TABLE IF NOT EXISTS pr_details (
     branch TEXT,
     updates TEXT,
     agent_notes TEXT,
+    operator_notes TEXT,
+    review_note TEXT,
     verify_output TEXT,
     transcript TEXT,
     created_at REAL,
@@ -243,6 +247,10 @@ CREATE TABLE IF NOT EXISTS failure_incidents (
     key TEXT PRIMARY KEY, repo TEXT NOT NULL, scope TEXT NOT NULL,
     first_seen REAL NOT NULL, last_seen REAL NOT NULL, occurrences INTEGER NOT NULL,
     delivery_claim REAL, delivered INTEGER NOT NULL DEFAULT 0, resolved_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS notification_claims (
+    dedupe_key TEXT PRIMARY KEY, claimed_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -543,7 +551,10 @@ class State:
     # Columns added after the first release. An existing database is migrated in
     # place, so an upgrade does not lose the history.
     MIGRATIONS = {
+        "pr_details": {"operator_notes": "TEXT", "review_note": "TEXT"},
         "prs": {
+            "checked_head": "TEXT",
+            "checks_missing_since": "REAL",
             "ci_attempts": "INTEGER DEFAULT 0",
             "conflict_attempts": "INTEGER DEFAULT 0",
             "github_state": "TEXT",
@@ -912,11 +923,35 @@ class State:
                 (time.time(), repo, scope),
             )
 
-    def notification_sent(self, dedupe_key: str) -> bool:
+    @contextmanager
+    def claim_notification(self, key: str):
+        """Reserve one unsent email across workers without locking SQLite during delivery."""
+        now = time.time()
+        with self.tx() as c:
+            claimed = c.execute(
+                """INSERT INTO notification_claims(dedupe_key, claimed_at)
+                   SELECT ?, ? WHERE NOT EXISTS (
+                       SELECT 1 FROM notifications WHERE dedupe_key=? AND ok=1
+                   )
+                   ON CONFLICT(dedupe_key) DO UPDATE SET claimed_at=excluded.claimed_at
+                   WHERE claimed_at < ?""",
+                (key, now, key, now - 900),
+            ).rowcount
+        try:
+            yield bool(claimed)
+        finally:
+            if claimed:
+                with self.tx() as c:
+                    c.execute(
+                        "DELETE FROM notification_claims WHERE dedupe_key=? AND claimed_at=?",
+                        (key, now),
+                    )
+
+    def notification_delivered_at(self, dedupe_key: str) -> float | None:
         row = self.conn.execute(
-            "SELECT 1 FROM notifications WHERE dedupe_key=?", (dedupe_key,)
+            "SELECT ts FROM notifications WHERE dedupe_key=? AND ok=1", (dedupe_key,)
         ).fetchone()
-        return row is not None
+        return row["ts"] if row else None
 
     def record_notification(
         self,
@@ -932,7 +967,7 @@ class State:
             c.execute(
                 "INSERT INTO notifications (dedupe_key,ts,repo,pr_number,kind,subject,sent_id,ok) "
                 "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO UPDATE SET "
-                "ts=excluded.ts, sent_id=excluded.sent_id, ok=excluded.ok",
+                "ts=excluded.ts, kind=excluded.kind, subject=excluded.subject, sent_id=excluded.sent_id, ok=excluded.ok",
                 (dedupe_key, time.time(), repo, pr_number, kind, subject[:300], sent_id, int(ok)),
             )
 

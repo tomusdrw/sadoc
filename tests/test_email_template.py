@@ -95,7 +95,7 @@ def test_branch_repair_renders_markdown_and_preserves_plain_text():
         "- **Verified `build`:** exit code 0\n\n"
         "See the logs.\nNext steps are in the PR."
     )
-    alert = alerts.branch_fixed("owner/repo", "https://example.com/pr/1", "build", cause)
+    alert = alerts.ready_to_merge("owner/repo", 1, "https://example.com/pr/1", "D", notes=cause)
 
     assert "<strong>Root cause:</strong> missing <code>corepack</code>" in alert.html
     assert "<strong>Verified <code>build</code>:</strong> exit code 0" in alert.html
