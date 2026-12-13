@@ -440,6 +440,27 @@ def test_auto_merge_sends_only_the_outcome_with_private_notes(project, tier, out
     assert alert.attention == (outcome != "auto_merged")
 
 
+@pytest.mark.parametrize("note,attempts", [("model made no changes", 1), ("Pushed a repair.", 2)])
+def test_immediate_ci_alert_counts_only_repairs_in_this_run(project, note, attempts):
+    worker = project.worker
+    worker.cfg.max_attempts = 3
+    project.state.record_pr("o/r", 7, ci_attempts=3)
+    project.gh.pr_checks.return_value = [{"bucket": "fail"}]
+    worker.watch_ci.return_value = "fail"
+    worker.base_branch_is_also_failing = Mock(return_value=(False, ""))
+    worker.fix_ci = Mock(return_value=note)
+    worker.notify = Mock()
+
+    result = project.run("A", [update(latest="1.1.0")])
+
+    assert result.status == "pr_opened", result.detail
+    assert project.state.open_prs()[0]["ci_attempts"] == 3 + attempts
+    alert = worker.notify.call_args.args[0]
+    assert f"{attempts} repair attempt" in alert.text
+    assert "in this run" in alert.text
+    assert ("repair limit" in alert.text) == (attempts == 2)
+
+
 def test_disabled_auto_merge_requests_review_after_ci(project):
     project.worker.cfg.auto_merge_tiers = []
     project.worker.notify = Mock()

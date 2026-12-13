@@ -14,8 +14,13 @@ from sadoc.state import State
 
 @pytest.fixture
 def worker(tmp_path, monkeypatch):
-    cfg = Config(workdir=tmp_path / "work", agent_dir=tmp_path / "agent")
-    state = State(tmp_path / "state.db")
+    cfg = Config(
+        workdir=tmp_path / "work",
+        agent_dir=tmp_path / "agent",
+        state_db=tmp_path / "state.db",
+        report_dir=tmp_path / "reports",
+    )
+    state = State(cfg.state_db)
     gh = Mock()
     gh.default_branch.return_value = "main"
     gh.pr_list.return_value = []

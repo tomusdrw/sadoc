@@ -67,6 +67,7 @@ class Alert:
         footer: str = "",
         persona: Persona | None = None,
         failure_context: tuple[str, str] | None = None,
+        ci_checks: list[dict] | None = None,
         attention: bool = False,
         tone: str = "",
     ):
@@ -80,6 +81,7 @@ class Alert:
         self.persona = persona or Persona()
         self.footer = footer or self.persona.signature()
         self.failure_context = failure_context
+        self.ci_checks = ci_checks
         self.incident_scope = ""
         self.attention = attention
         self.tone = tone
@@ -108,6 +110,13 @@ class Alert:
             accent_label=self.persona.name,
         )
 
+    def insert_after_rows(self, block: Block) -> None:
+        """Keep repository and pull request details together above the analysis."""
+        index = next(
+            (i for i, item in enumerate(self.blocks) if item.kind != "row"), len(self.blocks)
+        )
+        self.blocks.insert(index, block)
+
     def signature(self, extra: str = "") -> str:
         """The footer of the email."""
         parts = [self.persona.tagline]
@@ -130,7 +139,15 @@ def operator_note_blocks(notes: list[str]) -> list[Block]:
 
 
 def ci_failed(
-    repo: str, number: int, url: str, tier: str, detail: str, persona: Persona | None = None
+    repo: str,
+    number: int,
+    url: str,
+    tier: str,
+    detail: str,
+    persona: Persona | None = None,
+    *,
+    checks: list[dict] | None = None,
+    repair_note: str = "",
 ) -> Alert:
     p = persona or Persona()
     blocks = _rows(
@@ -144,7 +161,7 @@ def ci_failed(
         Block(
             kind="note",
             tone="warn",
-            value="The checks are red and I could not make them green. It needs a hand.",
+            value="The checks need your attention.",
         )
     )
     return Alert(
@@ -155,6 +172,11 @@ def ci_failed(
         pr_number=number,
         dedupe_key=f"{CI_FAILED}:{repo}#{number}",
         heading="A wrong turning on the road",
+        failure_context=(
+            "pull request CI",
+            detail + (f"\nLast repair report: {repair_note}" if repair_note else ""),
+        ),
+        ci_checks=checks,
         persona=p,
         attention=True,
     )

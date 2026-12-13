@@ -604,51 +604,49 @@ class Gh:
             return []
         return data.get("jobs", [])
 
+    def _read_logs(self, args: list[str]) -> str:
+        """A stalled log fetch must leave other runs and jobs available."""
+        try:
+            proc = self._invoke(args, timeout=120)
+        except subprocess.TimeoutExpired:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout or ""
+
     def run_logs_failed(self, owner: str, repo: str, run_id: str, max_bytes: int = 40000) -> str:
-        proc = self._invoke(
-            ["run", "view", run_id, "--repo", f"{owner}/{repo}", "--log-failed"],
-        )
-        out = proc.stdout or ""
+        out = self._read_logs(["run", "view", run_id, "--repo", f"{owner}/{repo}", "--log-failed"])
         if len(out) > max_bytes:
             out = "...(truncated)...\n" + out[-max_bytes:]
         return out
 
-    def pr_run_ids(self, owner: str, repo: str, number: int) -> list[str]:
-        checks = self.pr_checks(owner, repo, number)
+    @staticmethod
+    def failed_check_ids(checks: list[dict], *, jobs: bool = False) -> list[str]:
+        """Distinct Actions IDs from the failed checks on a single revision."""
+        pattern = r"/jobs?/(\d+)" if jobs else r"/runs/(\d+)"
         ids = []
-        for c in checks:
-            link = c.get("link") or ""
-            if "/runs/" in link:
-                ids.append(link.split("/runs/")[1].split("/")[0])
+        for check in checks:
+            if check.get("bucket") in ("fail", "cancel"):
+                match = re.search(pattern + r"(?=[/?#]|$)", check.get("link") or "")
+                if match and match[1] not in ids:
+                    ids.append(match[1])
         return ids
 
     def failed_job_ids(self, owner: str, repo: str, number: int) -> list[str]:
         """The ids of the failed jobs on a pull request."""
-        ids = []
-        for check in self.pr_checks(owner, repo, number):
-            if check.get("bucket") not in ("fail", "cancel"):
-                continue
-            link = check.get("link") or ""
-            for marker in ("/jobs/", "/job/"):
-                if marker in link:
-                    ids.append(link.split(marker, 1)[1].split("/")[0].split("?")[0])
-                    break
-        return ids
+        return self.failed_check_ids(self.pr_checks(owner, repo, number), jobs=True)
 
     def job_logs(self, owner: str, repo: str, job_id: str) -> str:
         """The logs of a single job."""
-        proc = self._invoke(
+        logs = self._read_logs(
             [
                 "api",
                 f"repos/{owner}/{repo}/actions/jobs/{job_id}/logs",
                 "--allow-escape-sequences",
-            ],
-            timeout=120,
+            ]
         )
-        if proc.returncode != 0:
-            return ""
         # Strip the ANSI escape sequences GitHub puts in the log.
-        return re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout)
+        return re.sub(r"\x1b\[[0-9;]*m", "", logs)
 
     # ---------------------------------------------------------- workflow
     def action_latest_release(self, owner: str, repo: str) -> str | None:
