@@ -8,10 +8,10 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 
 from . import detect, ecosystems, lockfiles, sanitize, toolchains
-from .piworker import SECRET_PATTERNS, PiModel
+from .piworker import SECRET_PATTERNS, PiIncompleteResponse, PiModel
 from .run_catalog import RunCatalog
 
 _VERIFICATION_SECTION = re.compile(
@@ -136,6 +136,38 @@ def _public(text, fallback):
     return public or fallback
 
 
+def _parse_json_response(text: str):
+    with suppress(json.JSONDecodeError):
+        return json.loads(text)
+    fence = re.search(r"```(?:json)?(.*?)```", text, re.I | re.S)
+    if fence:
+        with suppress(json.JSONDecodeError):
+            return json.loads(fence.group(1))
+    # raw_decode stops at the matching brace, even with nested objects or braces in strings.
+    start = text.find("{")
+    if start >= 0:
+        with suppress(json.JSONDecodeError):
+            value, _ = json.JSONDecoder().raw_decode(text, start)
+            return value
+    raise ValueError("The task did not return a parseable JSON report.")
+
+
+def _prompt_json(worker, session, message, secret_names, **options):
+    def prompt():
+        turn = worker._prompt(session, message, **options)
+        if not turn.text.strip():
+            raise PiIncompleteResponse("pi returned an empty response")
+        return turn.text
+
+    try:
+        text = prompt()
+    except PiIncompleteResponse:
+        text = prompt()
+    if sanitize.contains_credentials(text, secret_names):
+        raise ValueError("The task response contains credentials.")
+    return _parse_json_response(text)
+
+
 def _verify(worker, run, git, command, result, secret_names):
     from .pipeline import _execute_recipe, _recipe_command
 
@@ -174,8 +206,9 @@ def _verify(worker, run, git, command, result, secret_names):
             f"Task\n{run['prompt']}\nVerification settings\n{run['verification']}\n"
             f"Verification transcript\n{transcript}"
         )
-        turn = worker._prompt(verifier, message, report_only=True, note=True, stage="verify")
-        verdict = json.loads(turn.text)
+        verdict = _prompt_json(
+            worker, verifier, message, secret_names, report_only=True, note=True, stage="verify"
+        )
         if isinstance(verdict, dict) and verdict.get("status") == "failed":
             result["verification_status"] = "failed"
             raise ValueError("The verification output shows the requested check failed.")
@@ -198,7 +231,8 @@ def _perform_task(worker, run, git, publish, secret_names):
     )
     message = (
         f"{directive} Leave version selection and dependency updates to the dependency pipeline. "
-        "Never commit, push or open a pull request. Return only a JSON object with fields "
+        "Never commit, push or open a pull request. Respond with only a raw JSON object — "
+        "no Markdown fences, no commentary. Include the fields "
         '"report" (private findings), "summary" (brief public change description), and "verify" '
         "(a shell command that actually performs ALL verification requested in the task or verification settings, or null "
         "if none was requested). Use the repository's documented steps. Include any setup and "
@@ -207,12 +241,14 @@ def _perform_task(worker, run, git, publish, secret_names):
         f"Task\n{run['prompt']}\n\nVerification settings\n{run['verification']}"
     )
     with _session(worker, run, git) as session:
-        turn = worker._prompt(
-            session, message, idle_timeout=worker.cfg.timeouts.inactivity, stage="custom"
+        response = _prompt_json(
+            worker,
+            session,
+            message,
+            secret_names,
+            idle_timeout=worker.cfg.timeouts.inactivity,
+            stage="custom",
         )
-    if sanitize.contains_credentials(turn.text, secret_names):
-        raise ValueError("The task response contains credentials.")
-    response = json.loads(turn.text)
     if (
         not isinstance(response, dict)
         or not isinstance(response.get("report"), str)

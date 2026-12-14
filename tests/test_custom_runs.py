@@ -7,9 +7,10 @@ from unittest.mock import Mock
 import pytest
 
 from sadoc.config import Config
+from sadoc.custom_runs import _parse_json_response
 from sadoc.gitops import Git
 from sadoc.pipeline import Worker
-from sadoc.piworker import TurnResult
+from sadoc.piworker import PiIncompleteResponse, TurnResult
 from sadoc.run_catalog import RunCatalog
 from sadoc.state import State
 
@@ -99,6 +100,98 @@ def execute(runner, cycle="2026-12-06", **kwargs):
 
     worker, run, _, _ = runner
     return custom_runs.execute(worker, ENTRY, run, cycle, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "{}",
+        "```json\n{}\n```",
+        "```\n{}\n```",
+        "Checked {{files}}.\n```json\n{}\n```\nAll done.",
+        "My findings: {} End of report. {{extra}}",
+    ],
+)
+def test_parse_wrapped_report(wrapper):
+    report = {"report": 'Contains a "}" and {', "verify": None, "metadata": {"count": 2}}
+    assert _parse_json_response(wrapper.format(json.dumps(report))) == report
+
+
+@pytest.mark.parametrize("text", ["  \n", "No report available", 'Here: {"report":'])
+def test_unparseable_reply_has_a_clear_error(text):
+    with pytest.raises(ValueError, match="parseable JSON"):
+        _parse_json_response(text)
+
+
+def test_empty_turns_retry_in_place_and_fenced_replies_publish(runner, monkeypatch):
+    worker, _, _, actions = runner
+    prompt = worker._prompt
+    stages = []
+
+    def wrapped(session, message, **options):
+        stage = options["stage"]
+        stages.append(stage)
+        if stages.count(stage) == 1:
+            if stage == "custom":
+                raise PiIncompleteResponse("pi returned an empty response, stop reason: length")
+            return TurnResult(text="  \n")
+        turn = prompt(session, message, **options)
+        return TurnResult(text=f"Done.\n```json\n{turn.text}\n```\nEnd.")
+
+    monkeypatch.setattr(worker, "_prompt", wrapped)
+    result = execute(runner)
+    assert result["status"] == "pr_opened", result
+    assert result["verification_status"] == "passed"
+    assert stages == ["custom", "custom", "verify", "verify"]
+    assert len(actions["options"]) == 2
+
+
+@pytest.mark.parametrize(
+    "text, attempts, error",
+    [
+        ("  ", 2, "empty response"),
+        ("no braces", 1, "parseable JSON"),
+        ('```json\n[{"report":"ok","verify":null}]\n```', 1, "complete report"),
+        ('{"report":"ok"}', 1, "complete report"),
+        ('{"report":" ","verify":null}', 1, "complete report"),
+        ('{"report":42,"verify":null}', 1, "complete report"),
+    ],
+)
+def test_invalid_reports_fail_without_repeating_completed_turns(
+    runner, monkeypatch, text, attempts, error
+):
+    worker, _, _, _ = runner
+    prompt = Mock(return_value=TurnResult(text=text))
+    monkeypatch.setattr(worker, "_prompt", prompt)
+    result = execute(runner)
+    assert result["status"] == "failed"
+    assert error in result["detail"]
+    assert prompt.call_count == attempts
+    worker.gh.open_pr.assert_not_called()
+
+
+def test_credentials_outside_report_are_still_rejected(runner, monkeypatch):
+    worker, _, _, _ = runner
+    secret = "sample-value-only-for-testing"
+    monkeypatch.setenv("GH_TOKEN", secret)
+    reply = secret + '\n```json\n{"report":"ok","verify":null}\n```'
+    monkeypatch.setattr(worker, "_prompt", Mock(return_value=TurnResult(text=reply)))
+    result = execute(runner)
+    assert result["status"] == "failed"
+    assert "credentials" in result["detail"]
+    assert secret not in json.dumps(result)
+
+
+def test_exhausted_retry_scrubs_diagnostic(runner, monkeypatch):
+    worker, _, _, _ = runner
+    secret = "sample-value-only-for-testing"
+    monkeypatch.setenv("GH_TOKEN", secret)
+    prompt = Mock(side_effect=PiIncompleteResponse(secret + "x" * 5000))
+    monkeypatch.setattr(worker, "_prompt", prompt)
+    result = execute(runner)
+    assert prompt.call_count == 2
+    assert result["status"] == "failed"
+    assert result["detail"] == "Run failed. The diagnostic contained credentials."
 
 
 def test_publishes_only_verified_snapshot_and_records_observed_evidence(runner):
