@@ -6,6 +6,49 @@ from sadoc import sanitize
 from sadoc.gh import Gh
 
 
+def test_external_push_skips_app_activity_and_keeps_other_pr_merges(monkeypatch):
+    monkeypatch.setattr("sadoc.gh.shutil.which", lambda binary: binary)
+    app = Mock()
+    app.bot_login.return_value = "maintenance[bot]"
+    gh = Gh(app=app)
+    bot = {"login": "maintenance[bot]"}
+    main = "refs/heads/main"
+    activity = [
+        {
+            "actor": bot,
+            "ref": "refs/heads/topic",
+            "activity_type": "force_push",
+            "timestamp": "new",
+        },
+        {"ref": main, "activity_type": "pr_merge", "after": "abc", "timestamp": "recent"},
+        {"ref": main, "activity_type": "merge_queue_merge", "after": "def", "timestamp": "older"},
+    ]
+    pulls = [
+        {"number": 2, "merged_at": "recent", "merge_commit_sha": "abc", "user": bot},
+        {
+            "number": 1,
+            "merged_at": "older",
+            "merge_commit_sha": "def",
+            "user": {"login": "other[bot]"},
+        },
+    ]
+    gh.api = Mock(side_effect=[activity, pulls])
+    assert gh.latest_external_push("o/a", set(), set()) == "older"
+    assert gh.api.call_count == 2
+
+
+def test_external_push_unknown_when_only_tracked_branch_activity(monkeypatch):
+    monkeypatch.setattr("sadoc.gh.shutil.which", lambda binary: binary)
+    gh = Gh()
+    gh.api = Mock(
+        return_value=[
+            {"ref": "refs/heads/topic", "activity_type": "push", "timestamp": "recent"},
+        ]
+    )
+    assert gh.latest_external_push("o/a", {"topic"}, {1}) == ""
+    assert gh.api.call_count == 1
+
+
 @pytest.mark.parametrize(
     ("body", "public_body"),
     [

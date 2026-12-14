@@ -236,6 +236,33 @@ class Service:
         ]
         return updates, groups
 
+    def _planner_push(self, repo: str) -> str:
+        """Keep Sadoc's own PRs from resetting the planner's inactivity clock."""
+        prs = self.state.conn.execute(
+            "SELECT number, branch FROM prs WHERE repo=? AND number>0", (repo,)
+        ).fetchall()
+        branches = {branch for _, branch in prs if branch}
+        numbers = {number for number, _ in prs}
+        # Custom PRs are recorded separately and have no monitor job.
+        for branch, url in self.state.conn.execute(
+            """SELECT json_extract(result,'$.branch'), json_extract(result,'$.pr_url')
+               FROM custom_executions WHERE repo=? AND json_extract(result,'$.status')='pr_opened'""",
+            (repo,),
+        ):
+            if branch:
+                branches.add(branch)
+            number = (url or "").rstrip("/").rsplit("/", 1)[-1]
+            if number.isdecimal():
+                numbers.add(int(number))
+        if not (branches or numbers or self.cfg.github_app_id):
+            return self.entries[repo]["pushed_at"]
+        try:
+            return self.worker.gh.latest_external_push(repo, branches, numbers)
+        except Exception:
+            # Unknown is safer than feeding a potentially self-generated push back in.
+            logging.getLogger(__name__).warning("Could not check repository activity for %s", repo)
+            return ""
+
     def _scan(self, job, started):
         repo = job["repo"]
         updates, groups = self._groups(repo)
@@ -256,7 +283,7 @@ class Service:
         ).fetchone()
         interval, reason = planner.plan(
             self.cfg,
-            pushed_at=self.entries[repo]["pushed_at"],
+            pushed_at=self._planner_push(repo),
             updates=len(updates),
             duration=time.monotonic() - started,
             previous_interval=job["interval"] or None,

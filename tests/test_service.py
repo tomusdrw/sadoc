@@ -10,9 +10,78 @@ import pytest
 from sadoc import service
 from sadoc.config import Config
 from sadoc.detect import Update
+from sadoc.gh import Gh, GhError
 from sadoc.jobqueue import Queue
 from sadoc.pipeline import JobResult, group_updates
 from sadoc.state import State
+
+
+def test_scan_ignores_own_pr_activity_for_planner_and_fallback(tmp_path, monkeypatch):
+    now = service.datetime.fromisoformat("2026-06-15T12:00:00Z").timestamp()
+    monkeypatch.setattr(service.time, "time", lambda: now)
+    offline = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(service.planner.urllib.request, "urlopen", offline)
+    monkeypatch.setattr("sadoc.gh.shutil.which", lambda binary: binary)
+    gh = Gh()
+    recent = "2026-06-15T11:00:00Z"
+    earlier = "2026-05-16T12:00:00Z"
+    head = "refs/heads/deps/pkg-2"
+    activity = [
+        {"activity_type": "branch_deletion", "ref": head, "timestamp": recent},
+        {
+            "activity_type": "pr_merge",
+            "ref": "refs/heads/main",
+            "after": "abc",
+            "timestamp": recent,
+        },
+        {"activity_type": "push", "ref": head, "timestamp": recent},
+        {"activity_type": "branch_creation", "ref": head, "timestamp": recent},
+        {"activity_type": "push", "ref": "refs/heads/deps/human", "timestamp": earlier},
+    ]
+    pulls = [{"number": 7, "merged_at": recent, "merge_commit_sha": "abc"}]
+    gh.api = Mock(side_effect=[activity, pulls])
+    with closing(State(tmp_path / "state.db")) as state:
+        state.record_pr("o/a", 7, branch="deps/pkg-2", state="merged")
+        state.record_pr("o/b", 8, branch="deps/human")
+        queue = Queue(state.conn)
+        queue.sync(["o/a"], [], now)
+        daemon = service.Service(Mock(cfg=Config(), state=state, gh=gh), queue)
+        daemon.entries = {"o/a": {"pushed_at": recent}}
+        monkeypatch.setattr(daemon, "_groups", lambda repo: ([], []))
+        daemon.execute(queue.claim(now, None, True))
+        request = json.loads(offline.call_args.args[0].data)
+        assert json.loads(request["messages"][-1]["content"])["days_since_push"] == 30
+        assert queue.status(now)[0]["interval"] > 7 * service.planner.DAY
+        assert [call.args[0] for call in gh.api.call_args_list] == [
+            "repos/o/a/activity",
+            "repos/o/a/pulls",
+        ]
+
+
+def test_planner_push_only_looks_up_repos_with_own_work_and_tolerates_failure(tmp_path):
+    with closing(State(tmp_path / "state.db")) as state:
+        worker = Mock(cfg=Config(), state=state)
+        daemon = service.Service(worker, Queue(state.conn))
+        recent = "2026-06-15T11:00:00Z"
+        daemon.entries = {"o/a": {"pushed_at": recent}}
+        assert daemon._planner_push("o/a") == recent
+        worker.gh.latest_external_push.assert_not_called()
+        daemon.catalog.claim("o/a", "docs", "2026-06-15")
+        daemon.catalog.finish(
+            "o/a",
+            "docs",
+            "2026-06-15",
+            {
+                "status": "pr_opened",
+                "branch": "maintenance/run-docs-abc",
+                "pr_url": "https://github.com/o/a/pull/12",
+            },
+        )
+        worker.gh.latest_external_push.side_effect = GhError("offline")
+        assert daemon._planner_push("o/a") == ""
+        worker.gh.latest_external_push.assert_called_once_with(
+            "o/a", {"maintenance/run-docs-abc"}, {12}
+        )
 
 
 def test_scan_update_restart_and_daily_limit(tmp_path, monkeypatch):

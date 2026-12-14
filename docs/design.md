@@ -778,9 +778,18 @@ to the queue. Complete the listing before reconciliation: a truncated snapshot
 would cancel work for omitted repositories. Scope metadata is written in one
 transaction after the network requests finish.
 
-The planner chooses the next scan time within configured bounds. Queue admission
-uses the configured window, available PR budget, measured cost and time since a
-repository last received a turn. Queued groups keep file footprints and toolchain
+The planner chooses the next scan time within configured bounds. GitHub's
+repository-wide push time includes Sadoc's own work. For a repository with
+recorded PRs or a configured GitHub App, each scan checks the latest 100
+repository events. It skips the App's activity and the exact PR branches
+recorded for that repository, including custom runs. For merges onto the base
+branch it matches the resulting commit against up to 100 recently updated
+closed PRs. If the lookup fails or cannot establish an external push, the
+planner receives an unknown push age. The 15-minute scope refresh keeps using
+GitHub's original timestamp, so filtering cannot remove PR monitoring jobs.
+
+Queue admission uses the configured window, available PR budget, measured cost
+and time since a repository last received a turn. Queued groups keep file footprints and toolchain
 identities. At execution the worker rebuilds the group against the current branch.
 A changed footprint triggers atomic replacement of pending groups while preserving
 the next scan deadline. Overlap with an existing PR defers the update.

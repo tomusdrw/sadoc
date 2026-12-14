@@ -121,7 +121,10 @@ and scheduling reasons. Queue output shows 100 jobs per page in job-key order. F
 
 The service refreshes repository scope every 15 minutes. Each scan asks the
 configured planner model when the repository should be revisited. The planner
-receives aggregate timing and activity signals. If the endpoint is unavailable
+receives aggregate timing and activity signals. When choosing the next scan,
+Sadoc ignores activity on its own PR branches and merges of its PRs, even
+when someone else merges them. Repository scope still uses GitHub's last
+push time. If the planner endpoint is unavailable
 or returns invalid output, a bounded deterministic rule chooses the interval.
 Set `[service].window` (for example `"22:00-06:00"`) and `timezone` to limit
 when work starts. Active jobs may finish after closing. The service runs one
