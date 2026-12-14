@@ -781,8 +781,10 @@ transaction after the network requests finish.
 The planner chooses the next scan time within configured bounds. GitHub's
 repository-wide push time includes Sadoc's own work. For a repository with
 recorded PRs or a configured GitHub App, each scan checks the latest 100
-repository events. It skips the App's activity and the exact PR branches
-recorded for that repository, including custom runs. For merges onto the base
+repository events. It skips the App's activity, GitHub's temporary merge queue
+refs and the exact PR branches recorded for that repository, including custom
+runs. Indexed lookups check each candidate branch or PR number without loading
+the repository's full PR history. For merges onto the base
 branch it matches the resulting commit against up to 100 recently updated
 closed PRs. If the lookup fails or cannot establish an external push, the
 planner receives an unknown push age. The 15-minute scope refresh keeps using

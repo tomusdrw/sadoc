@@ -291,6 +291,7 @@ CREATE TABLE IF NOT EXISTS metrics_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_deps_repo ON deps(repo);
 CREATE INDEX IF NOT EXISTS idx_prs_state ON prs(state);
+CREATE INDEX IF NOT EXISTS idx_prs_branch ON prs(repo, branch, number);
 CREATE INDEX IF NOT EXISTS idx_open_pr_keys ON prs(state, repo, number) WHERE state='open';
 CREATE INDEX IF NOT EXISTS idx_events_repo ON events(repo, ts);
 """

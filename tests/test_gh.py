@@ -15,6 +15,12 @@ def test_external_push_skips_app_activity_and_keeps_other_pr_merges(monkeypatch)
     main = "refs/heads/main"
     activity = [
         {
+            "actor": {"login": "maintainer"},
+            "ref": "refs/heads/gh-readonly-queue/main/pr-2-abc",
+            "activity_type": "branch_deletion",
+            "timestamp": "newest",
+        },
+        {
             "actor": bot,
             "ref": "refs/heads/topic",
             "activity_type": "force_push",
@@ -33,7 +39,7 @@ def test_external_push_skips_app_activity_and_keeps_other_pr_merges(monkeypatch)
         },
     ]
     gh.api = Mock(side_effect=[activity, pulls])
-    assert gh.latest_external_push("o/a", set(), set()) == "older"
+    assert gh.latest_external_push("o/a", lambda key: False) == "older"
     assert gh.api.call_count == 2
 
 
@@ -45,7 +51,7 @@ def test_external_push_unknown_when_only_tracked_branch_activity(monkeypatch):
             {"ref": "refs/heads/topic", "activity_type": "push", "timestamp": "recent"},
         ]
     )
-    assert gh.latest_external_push("o/a", {"topic"}, {1}) == ""
+    assert gh.latest_external_push("o/a", lambda key: key == "topic") == ""
     assert gh.api.call_count == 1
 
 

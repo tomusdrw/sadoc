@@ -79,9 +79,51 @@ def test_planner_push_only_looks_up_repos_with_own_work_and_tolerates_failure(tm
         )
         worker.gh.latest_external_push.side_effect = GhError("offline")
         assert daemon._planner_push("o/a") == ""
-        worker.gh.latest_external_push.assert_called_once_with(
-            "o/a", {"maintenance/run-docs-abc"}, {12}
-        )
+        worker.gh.latest_external_push.assert_called_once()
+        repo, is_tracked = worker.gh.latest_external_push.call_args.args
+        assert repo == "o/a"
+        assert is_tracked("maintenance/run-docs-abc")
+        assert is_tracked(12)
+        assert not is_tracked(13)
+
+
+def test_planner_checks_old_prs_without_reading_the_whole_history(tmp_path, monkeypatch):
+    monkeypatch.setattr("sadoc.gh.shutil.which", lambda binary: binary)
+    gh = Gh()
+    gh.api = Mock(
+        side_effect=[
+            [
+                {"ref": "refs/heads/topic-1", "activity_type": "push", "timestamp": "new"},
+                {
+                    "ref": "refs/heads/main",
+                    "activity_type": "pr_merge",
+                    "after": "abc",
+                    "timestamp": "recent",
+                },
+                {"ref": "refs/heads/other", "activity_type": "push", "timestamp": "older"},
+            ],
+            [{"number": 1, "merged_at": "recent", "merge_commit_sha": "abc"}],
+        ]
+    )
+    with closing(State(tmp_path / "state.db")) as state:
+        daemon = service.Service(Mock(cfg=Config(), state=state, gh=gh), Queue(state.conn))
+        with state.tx() as db:
+            db.executemany(
+                "INSERT INTO prs(repo,number,branch) VALUES ('o/a',?,?)",
+                ((i, f"topic-{i}") for i in range(1, 5001)),
+            )
+            db.executemany(
+                """INSERT INTO custom_executions(repo,id,cycle,started,result)
+                   VALUES ('o/a','docs',?,0,json_object('status','pr_opened',
+                           'branch','docs-' || ?, 'pr_url','https://github.com/o/a/pull/' || ?))""",
+                ((i, i, i) for i in range(5001, 10001)),
+            )
+        # A scan over either history exceeds this SQLite instruction budget.
+        state.conn.set_progress_handler(lambda: 1, 5000)
+        assert daemon._has_pr("o/a", "docs-9999")
+        assert daemon._has_pr("o/a", 9999)
+        assert not daemon._has_pr("o/a", 10001)
+        assert daemon._planner_push("o/a") == "older"
 
 
 def test_scan_update_restart_and_daily_limit(tmp_path, monkeypatch):

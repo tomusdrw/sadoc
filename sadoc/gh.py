@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from urllib.parse import quote
@@ -211,16 +212,20 @@ class Gh:
     def repo_info(self, owner: str, repo: str) -> dict:
         return self.api(f"repos/{owner}/{repo}")
 
-    def latest_external_push(self, repo: str, branches: set[str], numbers: set[int]) -> str:
+    def latest_external_push(self, repo: str, is_tracked: Callable[[str | int], bool]) -> str:
         """Find the newest non-Sadoc activity in a bounded, newest-first window."""
         bot = self.app.bot_login() if self.app else None
-        refs = {f"refs/heads/{branch}" for branch in branches}
         activities = self.api(f"repos/{repo}/activity", per_page=100, timeout=12)
         merges = None
         for event in activities:
             if bot and (event.get("actor") or {}).get("login") == bot:
                 continue
-            if event["ref"] in refs:
+            ref = event["ref"]
+            # GitHub stages queued merges on temporary refs. Count the actual
+            # base-branch merge below when it belongs to someone else's PR.
+            if ref.startswith("refs/heads/gh-readonly-queue/"):
+                continue
+            if ref.startswith("refs/heads/") and is_tracked(ref.removeprefix("refs/heads/")):
                 continue
             if event["activity_type"] in {"pr_merge", "merge_queue_merge"}:
                 # The event names the base branch, even for a human merging our PR.
@@ -242,7 +247,7 @@ class Gh:
                 pr = merges.get(event["after"])
                 if pr is None:
                     return ""
-                if pr["number"] in numbers or (bot and (pr.get("user") or {}).get("login") == bot):
+                if is_tracked(pr["number"]) or (bot and (pr.get("user") or {}).get("login") == bot):
                     continue
             return event["timestamp"]
         return ""
