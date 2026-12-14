@@ -236,6 +236,43 @@ class Service:
         ]
         return updates, groups
 
+    def _has_pr(self, repo: str, key: str | int | None = None) -> bool:
+        """Check for any PR, an exact branch name, or a merged PR number."""
+        # Custom PRs have no monitor row. Probe both histories by index so
+        # even a very old PR can be recognized without loading all past PRs.
+        if key is None:
+            query = """
+                SELECT 1 FROM prs WHERE repo=?1 AND number>0
+                UNION ALL SELECT 1 FROM custom_executions WHERE repo=?1
+                    AND json_extract(result,'$.status')='pr_opened' LIMIT 1"""
+            params = (repo,)
+        elif isinstance(key, int):
+            query = """
+                SELECT 1 FROM prs WHERE repo=?1 AND number=?2
+                UNION ALL SELECT 1 FROM custom_executions WHERE repo=?1
+                    AND json_extract(result,'$.status')='pr_opened'
+                    AND rtrim(json_extract(result,'$.pr_url'),'/')=?3 COLLATE NOCASE LIMIT 1"""
+            params = (repo, key, f"https://github.com/{repo}/pull/{key}")
+        else:
+            query = """
+                SELECT 1 FROM prs WHERE repo=?1 AND branch=?2 AND number>0
+                UNION ALL SELECT 1 FROM custom_executions WHERE repo=?1
+                    AND json_extract(result,'$.status')='pr_opened'
+                    AND json_extract(result,'$.branch')=?2 LIMIT 1"""
+            params = (repo, key)
+        return self.state.conn.execute(query, params).fetchone() is not None
+
+    def _planner_push(self, repo: str) -> str:
+        """Keep Sadoc's own PRs from resetting the planner's inactivity clock."""
+        if not self.cfg.github_app_id and not self._has_pr(repo):
+            return self.entries[repo]["pushed_at"]
+        try:
+            return self.worker.gh.latest_external_push(repo, lambda key: self._has_pr(repo, key))
+        except Exception:
+            # Unknown is safer than feeding a potentially self-generated push back in.
+            logging.getLogger(__name__).warning("Could not check repository activity for %s", repo)
+            return ""
+
     def _scan(self, job, started):
         repo = job["repo"]
         updates, groups = self._groups(repo)
@@ -256,7 +293,7 @@ class Service:
         ).fetchone()
         interval, reason = planner.plan(
             self.cfg,
-            pushed_at=self.entries[repo]["pushed_at"],
+            pushed_at=self._planner_push(repo),
             updates=len(updates),
             duration=time.monotonic() - started,
             previous_interval=job["interval"] or None,

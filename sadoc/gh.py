@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from urllib.parse import quote
@@ -88,7 +89,15 @@ class Gh:
         proc = self._invoke(list(args), timeout=timeout)
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
-    def api(self, endpoint: str, method: str = "GET", check: bool = True, **params) -> object:
+    def api(
+        self,
+        endpoint: str,
+        method: str = "GET",
+        check: bool = True,
+        *,
+        timeout: int | None = None,
+        **params,
+    ) -> object:
         """Call the GitHub REST or GraphQL API. `params` become query params for
         GET and body fields otherwise.
 
@@ -111,7 +120,8 @@ class Gh:
                 args += ["--raw-field", f"{key}={json.dumps(value)}"]
             else:
                 args += ["--raw-field", f"{key}={value}"]
-        out = self.run(*args, check=check)
+        options = {} if timeout is None else {"timeout": timeout}
+        out = self.run(*args, check=check, **options)
         if not out.strip():
             return {}
         try:
@@ -201,6 +211,46 @@ class Gh:
 
     def repo_info(self, owner: str, repo: str) -> dict:
         return self.api(f"repos/{owner}/{repo}")
+
+    def latest_external_push(self, repo: str, is_tracked: Callable[[str | int], bool]) -> str:
+        """Find the newest non-Sadoc activity in a bounded, newest-first window."""
+        bot = self.app.bot_login() if self.app else None
+        activities = self.api(f"repos/{repo}/activity", per_page=100, timeout=12)
+        merges = None
+        for event in activities:
+            if bot and (event.get("actor") or {}).get("login") == bot:
+                continue
+            ref = event["ref"]
+            # GitHub stages queued merges on temporary refs. Count the actual
+            # base-branch merge below when it belongs to someone else's PR.
+            if ref.startswith("refs/heads/gh-readonly-queue/"):
+                continue
+            if ref.startswith("refs/heads/") and is_tracked(ref.removeprefix("refs/heads/")):
+                continue
+            if event["activity_type"] in {"pr_merge", "merge_queue_merge"}:
+                # The event names the base branch, even for a human merging our PR.
+                # Resolve all recent merges in one request, including squash merges.
+                if merges is None:
+                    pulls = self.api(
+                        f"repos/{repo}/pulls",
+                        state="closed",
+                        sort="updated",
+                        direction="desc",
+                        per_page=100,
+                        timeout=12,
+                    )
+                    merges = {
+                        pr["merge_commit_sha"]: pr
+                        for pr in pulls
+                        if pr.get("merged_at") and pr.get("merge_commit_sha")
+                    }
+                pr = merges.get(event["after"])
+                if pr is None:
+                    return ""
+                if is_tracked(pr["number"]) or (bot and (pr.get("user") or {}).get("login") == bot):
+                    continue
+            return event["timestamp"]
+        return ""
 
     def repo_tree(self, owner: str, repo: str, branch: str) -> list[dict]:
         """The files in a repository at a branch.

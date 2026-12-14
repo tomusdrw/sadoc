@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS custom_previews (
     started REAL NOT NULL, result TEXT NOT NULL, PRIMARY KEY (repo, cycle, id)
 );
 CREATE INDEX IF NOT EXISTS idx_custom_executions_cycle ON custom_executions(repo,cycle,id);
+CREATE INDEX IF NOT EXISTS idx_custom_pr_branch
+    ON custom_executions(repo,json_extract(result,'$.branch'))
+    WHERE json_extract(result,'$.status')='pr_opened';
+CREATE INDEX IF NOT EXISTS idx_custom_pr_url
+    ON custom_executions(repo,rtrim(json_extract(result,'$.pr_url'),'/') COLLATE NOCASE)
+    WHERE json_extract(result,'$.status')='pr_opened';
 """
 
 
