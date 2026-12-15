@@ -198,7 +198,7 @@ class Config:
         if "release_inputs" not in overrides:
             return []
         values = overrides["release_inputs"]
-        _validate_release_inputs(repo, values)
+        validate_release_inputs(repo, values)
         return values
 
     def model_for(self, task: str) -> ModelSpec:
@@ -215,12 +215,18 @@ class Config:
         return self.models.get("prepare") or self.model_for("bump")
 
 
-def _validate_release_inputs(repo: str, values: object) -> None:
-    setting = f"repos.{repo}.release_inputs"
+def validate_release_repo(repo: str) -> None:
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+", repo) or repo.split("/")[
         -1
     ] in (".", ".."):
-        raise ConfigError(f"{setting} requires an owner-qualified repository name")
+        raise ConfigError(
+            f"repos.{repo}.release_inputs requires an owner-qualified repository name"
+        )
+
+
+def validate_release_inputs(repo: str, values: object) -> None:
+    validate_release_repo(repo)
+    setting = f"repos.{repo}.release_inputs"
     if not isinstance(values, list):
         raise ConfigError(f"{setting} must be an array of tables")
     assets = set()
@@ -507,6 +513,10 @@ def _from_raw(raw: dict) -> Config:
             raise ConfigError(f"repos.{name}.priority must be an integer from -10 to 10")
         if "verify" in overrides and not isinstance(overrides["verify"], str):
             raise ConfigError(f"repos.{name}.verify must be a string")
+        if "auto_release_inputs" in overrides:
+            if not isinstance(overrides["auto_release_inputs"], bool):
+                raise ConfigError(f"repos.{name}.auto_release_inputs must be a boolean")
+            validate_release_repo(name)
         cfg.release_inputs_for(name)
         if "hold_major" in overrides:
             _strings(overrides["hold_major"], f"repos.{name}.hold_major")

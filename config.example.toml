@@ -204,6 +204,10 @@ comment_signoff = "\n\n— Sadoc"
 # minimum_release_age_days = 7  # Use 0 for immediate updates in this repo.
 # exempt_security_fixes = false  # Apply the wait to security fixes here too.
 # hold_major = ["npm:typescript"]  # Defer an incompatible major upgrade.
+# For configured owners, projects with help:release-inputs and a help catalog
+# automatically use verified pins from the default branch. An explicit
+# release_inputs list takes precedence unless auto_release_inputs is true.
+# auto_release_inputs = false  # Disable automatic discovery for this repository.
 #
 # [repos."other-repo"]
 # verify = "cargo test --workspace"

@@ -2126,3 +2126,198 @@ def test_cached_blocked_setup_preserves_blocker_ids_for_incident_dedupe(project)
     assert second.status == "failed"
     assert backend.send.call_count == 1
     assert len(session.prompts) == 1
+
+
+@pytest.fixture
+def publications(project):
+    """The checkout only signals interest. GitHub serves the approved snapshot."""
+    import base64
+    import hashlib
+
+    worker, git, session = project
+    worker.cfg.owner = "alice"
+    (git.path / "help").mkdir()
+    (git.path / "help/publication.json").write_text("untrusted PR content")
+    (git.path / "package.json").write_text('{"scripts":{"help:release-inputs":"exit 1"}}')
+    git.commit("Request help assets")
+    digest = hashlib.sha256(b"approved").hexdigest()
+    pin = {"assetName": "first.json.gz", "releaseTag": "v1", "sha256": digest}
+    documents = {
+        "package.json": {"scripts": {"help:release-inputs": "ignored"}},
+        "help/publication.json": {
+            "guides": {"a": {"status": "published", "bundle": pin}, "b": {"status": "draft"}}
+        },
+        "src/lib/help/another-publication.json": {
+            "status": "published",
+            "bundle": {**pin, "assetName": "second.json.gz"},
+        },
+    }
+    blobs = {}
+
+    def api(endpoint, **kwargs):
+        if endpoint == "repos/alice/repo/commits" and kwargs == {"per_page": 1}:
+            return [{"sha": "a" * 40}]
+        if endpoint == "repos/alice/repo/git/trees/" + "a" * 40 + "?recursive=1":
+            tree = []
+            for path, doc in documents.items():
+                data = json.dumps(doc).encode()
+                sha = hashlib.sha1(data).hexdigest()
+                blobs[sha] = base64.b64encode(data).decode()
+                tree.append({"mode": "100644", "path": path, "sha": sha, "size": len(data)})
+            return {"tree": tree, "truncated": False}
+        prefix = "repos/alice/repo/git/blobs/"
+        assert endpoint.startswith(prefix)
+        return {"encoding": "base64", "content": blobs[endpoint[len(prefix) :]]}
+
+    def download(*args, **kwargs):
+        from pathlib import Path
+
+        assert args[args.index("--repo") + 1] == "github.com/alice/repo"
+        Path(args[args.index("--output") + 1]).write_bytes(b"approved")
+
+    worker.gh.repo_info.return_value = {"full_name": "alice/repo"}
+    worker.gh.api.side_effect = api
+    worker.gh.run.side_effect = download
+    return documents, pin
+
+
+def test_default_branch_pins_refresh_discovery_and_ignore_pr_content(project, publications):
+    worker, git, session = project
+    documents, pin = publications
+    first = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert first["status"] == "ok"
+    assert "first.json.gz" in session.prompts[0] and "second.json.gz" in session.prompts[0]
+    assert worker.gh.run.call_count == 2
+    assert worker.ensure_build_setup("alice", "repo", "main", git)["status"] == "ok"
+    assert len(session.prompts) == 1
+    pin["releaseTag"] = "v2"
+    refreshed = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert refreshed["status"] == "ok"
+    assert refreshed["fingerprint"] != first["fingerprint"]
+    assert len(session.prompts) == 2
+    assert worker.gh.run.call_args_list[2].args[2] == "v2"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"assetName": "../secret"},
+        {"releaseTag": "--help"},
+        {"sha256": "bad"},
+        {"repository": "alice/other"},
+        {"assetName": "second.json.gz"},
+    ],
+)
+def test_invalid_publication_blocks_before_any_download(project, publications, bad):
+    worker, git, session = project
+    _, pin = publications
+    pin.update(bad)
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] == "blocked"
+    assert "release" in result["notes"]
+    assert not session.prompts
+    worker.gh.run.assert_not_called()
+
+
+def test_checkout_cannot_enable_release_downloads_on_its_own(project, publications):
+    worker, git, session = project
+    documents, _ = publications
+    documents["package.json"] = {}
+    assert worker.ensure_build_setup("alice", "repo", "main", git)["status"] == "ok"
+    worker.gh.run.assert_not_called()
+
+
+def test_only_configured_owners_can_discover_assets(project, publications):
+    worker, git, session = project
+    worker.cfg.owner = "other"
+    assert worker.ensure_build_setup("alice", "repo", "main", git)["status"] == "ok"
+    worker.gh.api.assert_not_called()
+    worker.gh.run.assert_not_called()
+
+
+def test_operator_can_migrate_fixed_pins_without_changing_old_workers(project, publications):
+    worker, git, session = project
+    _, pin = publications
+    settings = {"release_inputs": [{"tag": "old", "asset": "fixed", "sha256": pin["sha256"]}]}
+    worker.cfg.repos["alice/repo"] = settings
+    worker.ensure_build_setup("alice", "repo", "main", git)
+    assert "fixed" in session.prompts[0]
+    worker.gh.api.assert_not_called()
+    settings["auto_release_inputs"] = True
+    worker.ensure_build_setup("alice", "repo", "main", git)
+    assert "second.json.gz" in session.prompts[-1]
+    assert settings["release_inputs"][0]["asset"] == "fixed"
+
+
+def test_moved_repo_cannot_supply_private_inputs(project, publications):
+    worker, git, session = project
+    worker.gh.repo_info.return_value = {"full_name": "other/repo"}
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] == "blocked"
+    assert "repository" in result["notes"]
+    worker.gh.run.assert_not_called()
+
+
+def test_input_discovery_failure_does_not_cache_or_leak(project, publications):
+    from sadoc.gh import GhError
+
+    worker, git, session = project
+    api = worker.gh.api.side_effect
+    worker.gh.api.side_effect = GhError("secret signed URL")
+    blocked = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert blocked["status"] == "blocked"
+    assert "secret" not in str(blocked)
+    assert not session.prompts
+    worker.gh.api.side_effect = api
+    assert worker.ensure_build_setup("alice", "repo", "main", git)["status"] == "ok"
+    assert "first.json.gz" in session.prompts[0]
+
+
+def test_auto_inputs_bypass_cached_block_and_freeze_during_job(project, publications):
+    from sadoc.release_inputs import stage
+
+    worker, git, session = project
+    _, pin = publications
+    repo = "alice/repo"
+    worker.cfg.repos[repo] = {"auto_release_inputs": False}
+    session.report = "STATUS: blocked\nPREREQUISITES: private help assets"
+    assert worker.ensure_build_setup("alice", "repo", "main", git)["status"] == "blocked"
+    worker.gh.api.assert_not_called()
+    worker.cfg.repos.clear()
+    session.report = REPORT
+    with stage(worker.cfg, worker.gh, repo, git.path) as root:
+        assert (root / "second.json.gz").read_bytes() == b"approved"
+        pin["sha256"] = "0" * 64
+        result = worker.ensure_build_setup("alice", "repo", "main", git)
+        assert result["status"] == "ok"
+        assert worker.gh.run.call_count == 2
+    assert not root.exists()
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] == "blocked"
+    assert "SHA-256" in result["notes"]
+
+
+@pytest.mark.parametrize("issue", ["symlink", "oversized", "truncated"])
+def test_discovery_rejects_unsafe_or_incomplete_trees(project, publications, issue):
+    worker, git, session = project
+    api = worker.gh.api.side_effect
+
+    def unsafe_tree(endpoint, **kwargs):
+        response = api(endpoint, **kwargs)
+        if "/git/trees/" in endpoint:
+            entry = next(
+                item for item in response["tree"] if item["path"] == "help/publication.json"
+            )
+            if issue == "symlink":
+                entry["mode"] = "120000"
+            elif issue == "oversized":
+                entry["size"] = 1024 * 1024 + 1
+            else:
+                response["truncated"] = True
+        return response
+
+    worker.gh.api.side_effect = unsafe_tree
+    result = worker.ensure_build_setup("alice", "repo", "main", git)
+    assert result["status"] == "blocked"
+    assert not session.prompts
+    worker.gh.run.assert_not_called()

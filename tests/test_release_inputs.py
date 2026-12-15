@@ -89,3 +89,8 @@ def test_session_uses_only_its_declared_mount_and_scrubs_github_token(tmp_path, 
     assert env["SADOC_RESTRICT_CHECKOUT"] == "1"
     assert "GH_TOKEN" not in env
     assert "SADOC_RELEASE_INPUTS" not in PiSession(tmp_path, model, tmp_path)._build_env()
+
+
+def test_auto_release_inputs_requires_boolean():
+    with pytest.raises(ConfigError, match="auto_release_inputs"):
+        parse('[repos."owner/demo"]\nauto_release_inputs = "yes"')

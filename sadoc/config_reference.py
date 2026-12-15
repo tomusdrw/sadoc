@@ -108,6 +108,7 @@ REFERENCE = {
         "hold_major": 'Defer breaking upgrades for the listed dependencies. Example ["npm:typescript"].',
         "minimum_release_age_days": "Override the release wait for this repository. Use 0 for immediate updates. Each age-policy setting inherits independently from the owner-qualified entry, then the bare repository name, then [scope].",
         "exempt_security_fixes": "Override the security exemption for this repository. For example, false makes security fixes wait too. Omit to inherit the exemption independently of the age.",
+        "auto_release_inputs": "Discover published help bundles from the GitHub default branch for configured owners. Enabled when release_inputs is absent. Set true to replace fixed pins with discovered pins for supported projects.",
         "release_inputs": 'Array of tables under [[repos."owner/name".release_inputs]]. Each entry requires tag, asset (literal release filename), and sha256 (64 lowercase hexadecimal digits). Verified assets are available under $SADOC_RELEASE_INPUTS.',
     },
 }

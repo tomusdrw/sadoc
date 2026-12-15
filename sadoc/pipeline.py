@@ -915,7 +915,10 @@ class Worker:
             self._safe_log(f"retrying verification with Node {target}", repo=key)
             # Discovery resets its checkout. Use a separate baseline so the
             # dependency edits and index stay intact.
-            with TemporaryDirectory(prefix="sadoc-node-recovery-", dir=git.path.parent) as scratch:
+            with (
+                release_inputs.resolve(self.cfg, self.gh, key, git.path) as snapshot,
+                TemporaryDirectory(prefix="sadoc-node-recovery-", dir=git.path.parent) as scratch,
+            ):
                 baseline = Git(Path(scratch) / "baseline")
                 branch = git.current_branch()
                 baseline.clone(str(git.path), branch)
@@ -938,7 +941,7 @@ class Worker:
             allow_network=self.cfg.allow_network,
             allow_containers=self.cfg.allow_containers,
             container_runtime=self.cfg.container_runtime,
-            release_inputs=self.cfg.release_inputs_for(key),
+            release_inputs=snapshot.entries,
         )
         self.state.record_setup(key, **recipe)
         return True
@@ -951,6 +954,22 @@ class Worker:
         override = self._verify_override(key)
         if override:
             return {"status": "ok", "verify_command": override, "notes": "explicit override"}
+        try:
+            with release_inputs.resolve(self.cfg, self.gh, key, git.path) as snapshot:
+                return self._ensure_build_setup(owner, repo, branch, git, plans, snapshot.entries)
+        except release_inputs.ReleaseInputError as exc:
+            return {"status": "blocked", "notes": str(exc)}
+
+    def _ensure_build_setup(
+        self,
+        owner: str,
+        repo: str,
+        branch: str,
+        git: Git,
+        plans: Sequence[dict],
+        entries: list[dict],
+    ) -> dict:
+        key = f"{owner}/{repo}"
         row = self.state.setup(key)
         if (
             not plans
@@ -967,7 +986,7 @@ class Worker:
                     allow_network=self.cfg.allow_network,
                     allow_containers=self.cfg.allow_containers,
                     container_runtime=self.cfg.container_runtime,
-                    release_inputs=self.cfg.release_inputs_for(key),
+                    release_inputs=entries,
                 )
             except ValueError:
                 expected = ""  # Corrupt declarations must be rediscovered, not trusted.
@@ -981,7 +1000,7 @@ class Worker:
             allow_network=self.cfg.allow_network,
             allow_containers=self.cfg.allow_containers,
             container_runtime=self.cfg.container_runtime,
-            release_inputs=self.cfg.release_inputs_for(key),
+            release_inputs=entries,
         )
         if (
             not plans
@@ -1008,7 +1027,7 @@ class Worker:
                 allow_network=self.cfg.allow_network,
                 allow_containers=self.cfg.allow_containers,
                 container_runtime=self.cfg.container_runtime,
-                release_inputs=self.cfg.release_inputs_for(key),
+                release_inputs=entries,
             )
         # A proposed CI action upgrade is only valid for this discovery run.
         self.state.record_setup(
@@ -1058,7 +1077,7 @@ class Worker:
                     ).strip()
             return result
         try:
-            with release_inputs.stage(self.cfg, self.gh, f"{owner}/{repo}") as inputs_dir:
+            with release_inputs.stage(self.cfg, self.gh, f"{owner}/{repo}", git.path) as inputs_dir:
                 return self._discover_on_checkout(
                     owner, repo, git, plans, node_recovery, result, inputs_dir
                 )
@@ -1104,7 +1123,7 @@ class Worker:
             if inputs_dir:
                 names = ", ".join(sorted(path.name for path in inputs_dir.iterdir()))
                 prompt += (
-                    "\n\nThe operator supplied these verified release assets in the read-only "
+                    "\n\nSadoc supplied these verified release assets in the read-only "
                     f"$SADOC_RELEASE_INPUTS directory: {names}. Use their stable paths in SETUP. "
                     "Use the project's existing local verification and extraction helpers with "
                     "the staged file and its tracked manifest. Preserve its checksum and required-file "
@@ -2282,7 +2301,7 @@ class Worker:
 
             with (
                 self.prepare_clone(owner, repo, default_branch) as git,
-                release_inputs.stage(self.cfg, self.gh, result.repo) as inputs_dir,
+                release_inputs.stage(self.cfg, self.gh, result.repo, git.path) as inputs_dir,
             ):
                 self.state.resolve_incidents(result.repo, "release inputs")
                 # --- take over from Dependabot ---------------------------
@@ -3509,7 +3528,7 @@ class Worker:
         with (
             self._pr_context(number),
             self.prepare_clone(owner, name, base) as git,
-            release_inputs.stage(self.cfg, self.gh, repo) as inputs_dir,
+            release_inputs.stage(self.cfg, self.gh, repo, git.path) as inputs_dir,
         ):
             if toolchain_updates:
                 try:
@@ -3777,7 +3796,7 @@ class Worker:
         with (
             self._pr_context(number),
             self.prepare_clone(owner, name, default_branch) as git,
-            release_inputs.stage(self.cfg, self.gh, repo) as inputs_dir,
+            release_inputs.stage(self.cfg, self.gh, repo, git.path) as inputs_dir,
         ):
             if branch.startswith("toolchains/"):
                 targets = self._updates_for_pr(repo, tier, number=number)
