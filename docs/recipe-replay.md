@@ -35,4 +35,20 @@ done
 
 The runner opens the database read-only, closes it, starts the image's Pi RPC process and checks the shell's isolation. It runs the saved setup and verification together so environment changes carry over. The command prints the shell exit code and its output tail. A failed setup, failed check, cancellation or RPC error produces a nonzero process exit. CI-only notes describe excluded checks. Package installation can use the network. The replay needs only the staging recipe socket, checkout, cache and snapshot.
 
-For a recipe that uses a private release asset, mount the operator TOML outside the checkout and cache, and add `--config /input/config.toml` to the replay arguments. Supply the orchestrator's usual GitHub identity. An installation configured in App mode also needs its signer socket. The runner downloads only the assets declared for the selected owner/repository, checks each SHA-256, and mounts them read-only at `$SADOC_RELEASE_INPUTS` inside the recipe shell. SETUP can use the project's own manifest, extraction and required-file checks with the staged archive. The declaration belongs in the operator TOML as shown in `config.example.toml`. A changed declaration triggers recipe rediscovery on the next dependency run.
+For a recipe that uses a private release asset, mount the operator TOML outside the checkout and cache, and add `--config /input/config.toml` to the replay arguments. Supply the orchestrator's usual GitHub identity. An installation configured in App mode also needs its signer socket. The runner downloads only the assets declared for the selected owner/repository, checks each SHA-256, and mounts them read-only at `$SADOC_RELEASE_INPUTS` inside the recipe shell. SETUP can use the project's own manifest, extraction and required-file checks with the staged archive. Use the same owner and per-repository settings as the worker.
+
+For automatic help bundle discovery, the checkout's `help/publication.json`
+only triggers a lookup. Sadoc verifies the repository identity and reads a
+single default-branch tree from GitHub, including the `help:release-inputs`
+marker in `package.json`. The catalog's `guides` object maps identifiers to
+publications. Each `src/lib/help/*-publication.json` file holds one more
+publication. Sadoc skips drafts and reads `bundle.releaseTag`,
+`bundle.assetName` and `bundle.sha256` for each published guide. All assets
+must belong to the same repository. No project command runs during resolution.
+
+Sadoc rejects truncated trees, symlink manifests, files over 1 MiB, more than
+64 standalone publications, more than 128 assets and duplicate asset names.
+A failed lookup or verification stops the operation. Nested discovery and
+verification share the same pins and staged files. The next job resolves the
+pins again before consulting the build cache. To replay a historical set of
+pins, use a fixed `release_inputs` list with automatic discovery disabled.

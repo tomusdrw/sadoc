@@ -51,13 +51,13 @@ def replay(db, repo, checkout, cfg=None):
     # RPC bash uses the same Pi extension as updates. No model traffic is needed.
     model = PiModel("replay", "http://127.0.0.1:1", "replay")
     inputs = nullcontext(None)
-    if cfg and cfg.release_inputs_for(repo):
+    if cfg and (cfg.release_inputs_for(repo) or release_inputs.auto_enabled(cfg, repo, checkout)):
         app = (
             GitHubApp(cfg.github_app_id, cfg.owner, require_protected_key=True)
             if cfg.github_app_id
             else None
         )
-        inputs = release_inputs.stage(cfg, Gh(app=app), repo)
+        inputs = release_inputs.stage(cfg, Gh(app=app), repo, checkout)
     with (
         inputs as inputs_dir,
         TemporaryDirectory(prefix="sadoc-replay-agent-") as agent_dir,
