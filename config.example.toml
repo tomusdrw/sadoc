@@ -119,8 +119,9 @@ tier_c_security = true
 # Model dostaje reguły przed zadaniami w repozytorium, także przy ustalaniu
 # sposobu weryfikacji. Samo wykonanie poleceń, szkice i diagnozy do powiadomień
 # e-mail pozostają bez reguł.
-# Ustaw "", aby je wyłączyć. Brak pliku lub rozmiar powyżej 16 KiB oznacza
-# ostrzeżenie i wykonanie zadania bez reguł.
+# Ścieżki względne liczymy od katalogu tego pliku TOML.
+# Pusty ciąg "" lub same białe znaki wyłączają reguły. Jeśli pliku brakuje
+# lub przekracza 16 KiB, zadanie rusza bez reguł, a w logu pojawia się ostrzeżenie.
 rules_file = "~/.config/agents/AGENTS.md"
 
 # Model ----------------------------------------------------------------------

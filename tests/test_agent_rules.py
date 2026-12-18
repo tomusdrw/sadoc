@@ -25,11 +25,26 @@ def test_default_rules_are_literal_and_precede_rendered_task(default_rules):
     assert "test failed" in task and "widget" in task and "{{ERROR}}" not in task
 
 
-@pytest.mark.parametrize("disabled", [True, False], ids=["disabled", "blank-file"])
-def test_no_rules_preserve_template_without_warning(default_rules, caplog, disabled):
-    if not disabled:
+def test_relative_rules_follow_config_file_even_after_chdir(tmp_path, monkeypatch):
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    (settings / "config.toml").write_text('[agent]\nrules_file = "rules.md"')
+    (settings / "rules.md").write_text("Obok konfiguracji.", encoding="utf-8")
+    (tmp_path / "rules.md").write_text("W katalogu roboczym.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    cfg = config.load("settings/config.toml")
+    worker = Worker(cfg, Mock(), Mock())
+    first = worker._load_prompt("prepare")
+    assert first.startswith("# Reguły agentów (globalne)\n\nObok konfiguracji.\n\n---\n\n")
+    monkeypatch.chdir(settings)
+    assert worker._load_prompt("prepare") == first
+
+
+@pytest.mark.parametrize("value", ["", "  \t ", None], ids=["disabled", "whitespace", "blank-file"])
+def test_no_rules_preserve_template_without_warning(default_rules, caplog, value):
+    if value is None:
         default_rules.write_text(" \n\t", encoding="utf-8")
-    cfg = config.parse('[agent]\nrules_file = ""' if disabled else "")
+    cfg = config.parse(f'[agent]\nrules_file = "{value}"' if value is not None else "")
     expected = (config.REPO_ROOT / "prompts/prepare.md").read_text()
     assert load_prompt("prepare", rules_file=cfg.rules_file) == expected
     assert not caplog.records

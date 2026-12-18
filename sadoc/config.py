@@ -365,7 +365,10 @@ def load(path: str | Path | None = None) -> Config:
         return Config()
     except UnicodeDecodeError as exc:
         raise ConfigError("configuration must be UTF-8") from exc
-    return parse(text)
+    cfg = parse(text)
+    if cfg.rules_file:
+        cfg.rules_file = str(path.absolute().parent / os.path.expanduser(cfg.rules_file))
+    return cfg
 
 
 def parse(text: str) -> Config:
@@ -432,9 +435,10 @@ def _from_raw(raw: dict) -> Config:
         if key in raw:
             setattr(cfg, key, Path(os.path.expanduser(raw[key])))
 
-    cfg.rules_file = raw.get("agent", {}).get("rules_file", cfg.rules_file)
-    if not isinstance(cfg.rules_file, str):
+    rules_file = raw.get("agent", {}).get("rules_file", cfg.rules_file)
+    if not isinstance(rules_file, str):
         raise ConfigError("agent.rules_file must be a string")
+    cfg.rules_file = rules_file if rules_file.strip() else ""
 
     sched = raw.get("schedule", {})
     cfg.window_start = sched.get("window", "01:00-07:00").split("-")[0]
