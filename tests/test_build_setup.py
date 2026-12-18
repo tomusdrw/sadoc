@@ -621,6 +621,26 @@ def test_failed_recipe_gets_one_repair_and_clean_replay(project, bad_setup):
     assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0]
 
 
+@pytest.mark.parametrize(
+    "report",
+    [
+        "STATUS: ready\nVERIFY: false",
+        "STATUS: blocked\nVERIFY: NONE\nNOTES: Playwright visual screenshot baselines differ",
+    ],
+)
+def test_agent_rules_survive_replacement_of_the_discovery_prompt(project, tmp_path, report):
+    worker, git, session = project
+    worker.cfg.allow_containers = True
+    rules = tmp_path / "rules.md"
+    rules.write_text("Zasady projektu.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
+    session.report = report
+    worker.ensure_build_setup("alice", "repo", "main", git)
+    assert len(session.prompts) >= 2
+    for prompt in session.prompts:
+        assert prompt.startswith("# Reguły agentów (globalne)\n\nZasady projektu.\n\n---\n\n")
+
+
 def test_failed_repairs_stop_and_are_memoized_with_all_errors(project):
     worker, git, session = project
 

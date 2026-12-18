@@ -283,7 +283,7 @@ def test_toolchain_pr_binds_all_pins_and_lockfile_to_verification(project, monke
     original_prompt = project.session.prompt
 
     def prompt(self, text, **kwargs):
-        if text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" in text:
             assert "yarn@4.18.1" in (project.git.path / "be/package.json").read_text()
             (project.git.path / "yarn.lock").write_text("__metadata:\n  version: 10\n")
             return TurnResult(text="Lockfile refreshed.", settled=True)
@@ -357,7 +357,7 @@ def test_toolchain_preparation_retries_only_generated_mise_config(
 
     def prompt(self, text, **kwargs):
         nonlocal refreshes
-        if not text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" not in text:
             return original_prompt(self, text, **kwargs)
         refreshes += 1
         if refreshes == 1 or side_effect == "recreated":
@@ -412,7 +412,7 @@ def test_toolchain_ci_repair_reports_discovery_failure(project, monkeypatch):
     )
 
     def prompt(self, text, **kwargs):
-        if text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" in text:
             (project.git.path / "yarn.lock").write_text("__metadata:\n  version: 10\n")
         elif "CI failed" in text:
             (project.git.path / "ci-fix.txt").write_text("Repair CI.\n")

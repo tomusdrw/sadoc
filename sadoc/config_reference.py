@@ -77,6 +77,9 @@ REFERENCE = {
         "tier_b_major": "Process tier B breaking updates. Default true.",
         "tier_c_security": "Process tier C security updates. Default true.",
     },
+    "agent": {
+        "rules_file": 'Ścieżka do reguł dołączanych przed zadaniem. Domyślnie "~/.config/agents/AGENTS.md". Pusty ciąg wyłącza reguły. Pliki powyżej 16 KiB są pomijane.',
+    },
     "model": _MODEL,
     "models.<task>": _MODEL,
     "notify": {

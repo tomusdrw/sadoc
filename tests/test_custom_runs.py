@@ -53,6 +53,7 @@ def runner(tmp_path, monkeypatch):
         "edit": {"README.md": "Corrected\n", "scratch": "discard me"},
         "command": "test ! -e scratch && cat README.md",
         "options": [],
+        "prompts": [],
     }
 
     @contextmanager
@@ -61,6 +62,7 @@ def runner(tmp_path, monkeypatch):
         cwd = Path(opts["cwd"])
 
         def prompt(*args, **kwargs):
+            actions["prompts"].append(args[0])
             if kwargs.get("report_only"):
                 return TurnResult(
                     text=json.dumps(
@@ -121,6 +123,18 @@ def test_parse_wrapped_report(wrapper):
 def test_unparseable_reply_has_a_clear_error(text):
     with pytest.raises(ValueError, match="parseable JSON"):
         _parse_json_response(text)
+
+
+def test_agent_rules_apply_to_custom_tasks_and_verification(runner, tmp_path):
+    worker, _, _, actions = runner
+    rules = tmp_path / "rules.md"
+    rules.write_text("Reguła {{TASK}}.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
+    result = execute(runner)
+    assert result["verification_status"] == "passed"
+    assert len(actions["prompts"]) == 2
+    for prompt in actions["prompts"]:
+        assert prompt.startswith("# Reguły agentów (globalne)\n\nReguła {{TASK}}.\n\n---\n\n")
 
 
 def test_empty_turns_retry_in_place_and_fenced_replies_publish(runner, monkeypatch):

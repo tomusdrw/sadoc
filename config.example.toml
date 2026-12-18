@@ -115,6 +115,12 @@ tier_b_major    = true
 # Open pull requests for security advisories.
 tier_c_security = true
 
+[agent]
+# Sadoc czyta reguły przed każdym zadaniem i wysyła ich treść do modelu.
+# Ustaw "", aby je wyłączyć. Brak pliku lub rozmiar powyżej 16 KiB oznacza
+# ostrzeżenie i wykonanie zadania bez reguł.
+rules_file = "~/.config/agents/AGENTS.md"
+
 # Model ----------------------------------------------------------------------
 # Any OpenAI-compatible endpoint works. A local llama.cpp server is the usual
 # choice; a hosted provider works too.
