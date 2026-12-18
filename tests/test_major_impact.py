@@ -69,6 +69,7 @@ def project(tmp_path, monkeypatch):
 
     class Session:
         report = ASSESSMENT
+        pr_note = "Updated widget to the requested version."
         updates = [update()]
         assessment_edit = False
         events = []
@@ -113,7 +114,7 @@ def project(tmp_path, monkeypatch):
             self.events.append("prnote")
             self.prompts["prnote"] = text
             self.prompts["prnote_options"] = kwargs
-            return TurnResult(text="Updated widget to the requested version.", settled=True)
+            return TurnResult(text=self.pr_note, settled=True)
 
         def diagnostics(self):
             return "{}"
@@ -414,6 +415,7 @@ def test_long_unstructured_impact_is_folded_automatically(project):
 @pytest.mark.parametrize("outcome", ["auto_merged", "blocked", "ci_failed"])
 def test_auto_merge_sends_only_the_outcome_with_private_notes(project, tier, outcome):
     worker = project.worker
+    project.session.pr_note = "The client now uses the v1.1 API. Timeouts are unchanged."
     worker.cfg.auto_merge_tiers = [tier]
     worker.cfg.max_attempts = 1
     worker.ensure_build_setup = Mock(
@@ -438,6 +440,14 @@ def test_auto_merge_sends_only_the_outcome_with_private_notes(project, tier, out
     assert "Playwright e2e suite" in alert.text
     assert "Playwright e2e suite" not in project.gh.open_pr.call_args.args[3]
     assert alert.attention == (outcome != "auto_merged")
+    if outcome == "auto_merged":
+        for body in (alert.text, alert.html):
+            summary = "from 1.0.0 to 1.1.0. The client now uses the v1.1 API."
+            assert (
+                body.index(result.pr_url) < body.index(summary) < body.index("Merged automatically")
+            )
+            assert "Timeouts are unchanged" not in body
+            assert body.index("Merged automatically") < body.index("Playwright e2e suite")
 
 
 @pytest.mark.parametrize("note,attempts", [("model made no changes", 1), ("Pushed a repair.", 2)])
@@ -477,6 +487,7 @@ def test_disabled_auto_merge_requests_review_after_ci(project):
 )
 def test_deferred_auto_merge_is_quiet_until_an_outcome(project, merge_state, expected_kind):
     worker = project.worker
+    project.session.pr_note = "The client now uses the asynchronous API."
     backend = Mock()
     backend.send.return_value = "message-id"
     worker.notifier = notify.Notifier(backend, state=project.state, to=["operator@example.com"])
@@ -517,6 +528,12 @@ def test_deferred_auto_merge_is_quiet_until_an_outcome(project, merge_state, exp
     assert message.headers["X-Sadoc-Kind"] == expected_kind
     assert result.pr_url in message.text
     assert "Playwright e2e suite" in message.text
+    if expected_kind == "auto_merged":
+        assert (
+            "This PR updates `widget` from 1.0.0 to 1.1.0. The client now uses the asynchronous API."
+            in message.text
+        )
+        assert "<code>widget</code> from 1.0.0 to 1.1.0." in message.html
 
 
 @pytest.mark.parametrize("first_green", ["monitor", "reminder"])

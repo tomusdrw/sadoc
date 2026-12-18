@@ -356,6 +356,42 @@ def test_alert_body_has_no_internal_detail():
     assert alert.dedupe_key
 
 
+def test_update_summary_uses_one_impact_sentence_after_the_versions():
+    updates = [{"name": "widget", "current": "1.0", "latest": "1.1"}]
+    note = "Bumps widget from 1.0 to `1.1`. The client now requires Node.js 22.1 or later."
+    assert alerts.update_summary(updates, note) == (
+        "This PR updates `widget` from 1.0 to 1.1. The client now requires Node.js 22.1 or later."
+    )
+
+
+def test_update_summary_groups_repeated_targets_and_keeps_private_notes_separate():
+    updates = [
+        {"name": name, "manifest": manifest, "latest": "2.0"}
+        for name, manifest in [
+            ("one", "package.json"),
+            ("one", "app/package.json"),
+            ("two", "package.json"),
+            ("three", "package.json"),
+        ]
+    ]
+    assert alerts.update_summary(updates, "Could not be tested locally.") == (
+        "This PR updates 3 dependencies, including `one` to 2.0 and `two` to 2.0. "
+        "It changes version requirements across 2 files."
+    )
+
+
+def test_update_summary_distinguishes_lockfile_refreshes_from_manifest_edits():
+    target = {"name": "widget", "latest": "2.0", "manifest": "package.json"}
+    assert alerts.update_summary([target], "") == (
+        "This PR updates `widget` to 2.0. It changes the version requirements in `package.json`."
+    )
+    target["action"] = "lockfile"
+    assert alerts.update_summary([target], "") == (
+        "This PR updates `widget` to 2.0. "
+        "It refreshes the lockfile without changing the declared version ranges."
+    )
+
+
 def test_manual_merge_is_recorded_without_a_merge_notification(tmp_path):
     from unittest.mock import Mock
 

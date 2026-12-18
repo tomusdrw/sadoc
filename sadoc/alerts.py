@@ -9,12 +9,13 @@ The GitHub side of the identity is handled separately - see `persona.py`.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 
 from . import email_template as et
 from .email_template import Block
 from .persona import Persona
-from .sanitize import strip_terminal_sequences
+from .sanitize import contains_leak, split_internal_details, strip_terminal_sequences
 
 # Alert kinds
 CI_FAILED = "ci_failed"
@@ -377,6 +378,53 @@ def merge_blocked(repo: str, number: int, url: str, reason: str, persona: Person
         persona=persona,
         attention=True,
     )
+
+
+def _update_scope(targets: list[dict]) -> str:
+    if all(u.get("action") == "lockfile" for u in targets):
+        return "It refreshes the lockfile without changing the declared version ranges."
+    manifests = {
+        u["manifest"] for u in targets if u.get("manifest") and u.get("action") != "lockfile"
+    }
+    if len(manifests) == 1:
+        return f"It changes the version requirements in `{next(iter(manifests))}`."
+    if manifests:
+        return f"It changes version requirements across {len(manifests)} files."
+    return "The pull request lists the full dependency changes."
+
+
+def update_summary(updates: list[dict], review_note: str) -> str:
+    """Describe the recorded targets and one consequence of the update."""
+    targets = [u for u in updates if u.get("name") and u.get("latest")]
+    if not targets:
+        return ""
+    changes = []
+    for target in targets:
+        previous = f" from {target['current']}" if target.get("current") else ""
+        changes.append(f"`{target['name']}`{previous} to {target['latest']}")
+    changes = list(dict.fromkeys(changes))
+    examples = " and ".join(changes[:2])
+    if len(changes) > 2:
+        examples = f"{len(changes)} dependencies, including {examples}"
+
+    # The stored note can fall back to the original update report.
+    note, _ = split_internal_details(review_note)
+    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(note.split())):
+        if not sentence or len(sentence) > 240 or contains_leak(sentence):
+            continue
+        # Skip a plain version bump when the next sentence explains its impact.
+        if any(
+            u["name"] in sentence
+            and sentence.replace("`", "").rstrip(".").endswith(f" to {u['latest']}")
+            for u in targets
+        ):
+            continue
+        if not sentence.endswith((".", "!", "?")):
+            sentence += "."
+        break
+    else:
+        sentence = _update_scope(targets)
+    return f"This PR updates {examples}. {sentence}"
 
 
 def auto_merged(

@@ -3917,6 +3917,13 @@ class Worker:
 
     def _notify_with_pr_notes(self, alert: alerts.Alert) -> str:
         details = self.state.pr_details(alert.repo, alert.pr_number)
+        if details and alert.kind == alerts.AUTO_MERGED:
+            summary = alerts.update_summary(
+                json.loads(details["updates"] or "[]"),
+                self._clean_diagnostic(details["review_note"] or ""),
+            )
+            if summary:
+                alert.insert_after_rows(Block(kind="paragraph", value=summary))
         if details and details["operator_notes"]:
             alert.blocks.extend(alerts.operator_note_blocks(json.loads(details["operator_notes"])))
         return self.notify(alert)
