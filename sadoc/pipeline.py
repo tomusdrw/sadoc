@@ -130,6 +130,32 @@ def _release_age_marker(published: datetime | None, now: datetime) -> str:
     return ""
 
 
+_DEPENDENCY_COLUMNS = ("Package", "From", "To", "Released (UTC)", "Release age")
+
+
+def _dependency_rows(targets: list[dict], *, markdown: bool = False) -> list[tuple[str, ...]]:
+    """Use the PR's release timestamps, including when a later worker sends the email."""
+    now = datetime.now(UTC)
+    rows = []
+    for target in targets:
+        if not target.get("name") or not target.get("latest"):
+            continue
+        timestamp = target.get("published_at")
+        published = datetime.fromtimestamp(timestamp, UTC) if timestamp is not None else None
+        date = published.date().isoformat() if published else "Unknown"
+        marker = _release_age_marker(published, now)
+        rows.append(
+            (
+                target["name"],
+                target.get("current") or "(unpinned)",
+                target["latest"],
+                date,
+                marker if markdown else marker.replace("**", ""),
+            )
+        )
+    return rows
+
+
 @dataclass
 class RepoJob:
     owner: str
@@ -1509,7 +1535,7 @@ class Worker:
     # --------------------------------------------------------------- PR
     def pr_body(
         self,
-        updates: list[Update],
+        targets: list[dict],
         repo: str,
         tier: str,
         note: str,
@@ -1519,19 +1545,14 @@ class Worker:
         """Describe the update and link it to its local record by reference ID."""
         intro = (
             "Updates the repository's coordinated toolchain pins."
-            if any(u.toolchain_plan for u in updates)
+            if any(u.get("toolchain_plan") for u in targets)
             else "Updates outdated dependencies in this repository."
         )
         lines = [intro, ""]
-        lines.append("| Package | From | To | Released (UTC) | Release age |")
+        lines.append("| " + " | ".join(_DEPENDENCY_COLUMNS) + " |")
         lines.append("|---|---|---|---|---|")
-        for u in updates:
-            published = registry.release_time(u.ecosystem, u.name, u.latest)
-            date = published.date().isoformat() if published else "Unknown"
-            marker = _release_age_marker(published, datetime.now(UTC))
-            lines.append(
-                f"| `{u.name}` | {u.current or '(unpinned)'} | {u.latest} | {date} | {marker} |"
-            )
+        for package, current, latest, date, marker in _dependency_rows(targets, markdown=True):
+            lines.append(f"| `{package}` | {current} | {latest} | {date} | {marker} |")
         lines.append("")
         if note:
             clean_note, _ = sanitize.split_internal_details(note.strip())
@@ -2802,8 +2823,14 @@ class Worker:
                     title = sanitize.scrub_text(title)
                     if sanitize.contains_leak(title):
                         raise PiError("pull request title contains internal detail")
+                    for target in targets:
+                        published = registry.release_time(
+                            target["ecosystem"], target["name"], target["latest"]
+                        )
+                        if published is not None:
+                            target["published_at"] = published.timestamp()
                     body = self.pr_body(
-                        updates, f"{owner}/{repo}", tier, public_note, ref_id, impact
+                        targets, f"{owner}/{repo}", tier, public_note, ref_id, impact
                     )
                     reason = publish_check.check()
                     if reason:
@@ -3918,12 +3945,21 @@ class Worker:
     def _notify_with_pr_notes(self, alert: alerts.Alert) -> str:
         details = self.state.pr_details(alert.repo, alert.pr_number)
         if details and alert.kind == alerts.AUTO_MERGED:
+            targets = json.loads(details["updates"] or "[]")
             summary = alerts.update_summary(
-                json.loads(details["updates"] or "[]"),
+                targets,
                 self._clean_diagnostic(details["review_note"] or ""),
             )
             if summary:
-                alert.insert_after_rows(Block(kind="paragraph", value=summary))
+                alert.insert_after_rows(
+                    Block(kind="paragraph", value=summary),
+                    Block(
+                        kind="table",
+                        columns=_DEPENDENCY_COLUMNS,
+                        widths=(28, 16, 16, 22, 18),
+                        rows=_dependency_rows(targets),
+                    ),
+                )
         if details and details["operator_notes"]:
             alert.blocks.extend(alerts.operator_note_blocks(json.loads(details["operator_notes"])))
         return self.notify(alert)

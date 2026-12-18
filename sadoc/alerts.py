@@ -111,12 +111,12 @@ class Alert:
             accent_label=self.persona.name,
         )
 
-    def insert_after_rows(self, block: Block) -> None:
+    def insert_after_rows(self, *blocks: Block) -> None:
         """Keep repository and pull request details together above the analysis."""
         index = next(
             (i for i, item in enumerate(self.blocks) if item.kind != "row"), len(self.blocks)
         )
-        self.blocks.insert(index, block)
+        self.blocks[index:index] = blocks
 
     def signature(self, extra: str = "") -> str:
         """The footer of the email."""

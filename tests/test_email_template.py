@@ -20,7 +20,7 @@ class EmailTables(HTMLParser):
             self.stack.append(rows)
         elif tag == "tr":
             self.stack[-1].append(0)
-        elif tag == "td":
+        elif tag in ("td", "th"):
             self.stack[-1][-1] += int(dict(attrs).get("colspan", "1"))
 
     def handle_endtag(self, tag):
@@ -38,6 +38,7 @@ def test_mixed_blocks_do_not_create_inconsistent_table_columns():
         Block(kind="note", tone="warn", value="This needs a hand."),
         Block(kind="code", value="build.gradle\nversion = '1.0'"),
         Block(kind="list", items=["One update", "Another update"]),
+        Block(kind="table", columns=("Package", "From", "To"), rows=[("widget", "1", "2")]),
         Block(label="Next stop", value="The western shore"),
     ]
     tables = EmailTables(render_html("News", blocks, footer="Fair winds"))
@@ -55,6 +56,7 @@ def test_html_preserves_and_escapes_every_block_kind():
         Block(kind="note", value="Wait & see"),
         Block(kind="code", value="if a < b:\n    build()  # **raw**"),
         Block(kind="list", items=["First <update>", "Second & **last**"]),
+        Block(kind="table", columns=("Package & name", "Age"), rows=[("<img src=x>", "<24h")]),
     ]
     markup = render_html(
         "News <today>", blocks, accent_label="Sadoc & company", footer="Fair winds <friend>"
@@ -69,6 +71,9 @@ def test_html_preserves_and_escapes_every_block_kind():
         "if a &lt; b:\n    build()  # **raw**",
         "First &lt;update&gt;",
         "Second &amp; <strong>last</strong>",
+        "Package &amp; name",
+        "&lt;img src=x&gt;",
+        "&lt;24h",
         "News &lt;today&gt;",
         "Sadoc &amp; company",
         "Fair winds &lt;friend&gt;",

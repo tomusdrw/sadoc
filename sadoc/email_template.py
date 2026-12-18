@@ -38,13 +38,16 @@ LOGO_CID = "sadoc-logo"
 
 @dataclass
 class Block:
-    """One row of the email: a label and a value, or a paragraph."""
+    """One content block in both versions of the email."""
 
-    kind: str = "row"  # row | paragraph | note | code | list
+    kind: str = "row"  # row | paragraph | note | code | list | table
     label: str = ""
     value: str = ""
     items: list[str] = field(default_factory=list)
     tone: str = ""  # "", "warn", "danger", "ok"
+    columns: tuple[str, ...] = ()
+    widths: tuple[int, ...] = ()
+    rows: list[tuple[str, ...]] = field(default_factory=list)
 
 
 def _e(text) -> str:
@@ -117,6 +120,26 @@ def _markdown(text: str) -> str:
     return "".join(parts)
 
 
+def _table(block: Block) -> str:
+    cell = f"padding:7px 3px;vertical-align:top;border-bottom:1px solid {LINE}"
+    widths = "".join(f'<col style="width:{width}%">' for width in block.widths)
+    colgroup = f"<colgroup>{widths}</colgroup>" if widths else ""
+    headers = "".join(f'<th scope="col" style="{cell}">{_e(label)}</th>' for label in block.columns)
+    rows = []
+    for row in block.rows:
+        cells = "".join(f'<td style="{cell}">{_e(value)}</td>' for value in row)
+        rows.append(f"<tr>{cells}</tr>")
+    return (
+        '<tr><td style="padding:8px 0"><table width="100%" cellpadding="0" cellspacing="0" '
+        'style="table-layout:fixed;border-collapse:collapse;text-align:left;'
+        "font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.5;"
+        f'color:{INK};overflow-wrap:anywhere;word-break:break-word">'
+        f"{colgroup}"
+        f'<thead><tr style="background:{ACCENT_SOFT};color:{ACCENT};text-align:left;font-size:11px">{headers}</tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody></table></td></tr>"
+    )
+
+
 def render_html(
     title: str,
     blocks: list[Block],
@@ -160,7 +183,9 @@ def render_html(
             continue
 
         for block in group:
-            if block.kind == "paragraph":
+            if block.kind == "table":
+                rows.append(_table(block))
+            elif block.kind == "paragraph":
                 rows.append(
                     f'<tr><td style="padding:10px 0;color:{INK};font-size:16px;'
                     f'line-height:1.7;overflow-wrap:anywhere;word-break:break-word">'
@@ -270,6 +295,9 @@ def render_text(title: str, blocks: list[Block], footer: str = "") -> str:
             lines += ["", block.value, ""]
         elif block.kind == "list":
             lines += [""] + [f"  - {item}" for item in block.items]
+        elif block.kind == "table":
+            lines += ["", " | ".join(block.columns)]
+            lines.extend(" | ".join(row) for row in block.rows)
     if footer:
         lines += ["", footer]
     return "\n".join(lines).strip()
