@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -357,11 +358,18 @@ def render_update_list(updates: list[Update]) -> str:
     )
 
 
+def _open_rules(path: str, flags: int) -> int:
+    # A FIFO can block on open, before we can check the file descriptor.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOCTTY)
+
+
 def with_agent_rules(task: str, rules_file: str | Path) -> str:
     if not rules_file:
         return task
     try:
-        with Path(rules_file).expanduser().open("rb") as stream:
+        with open(Path(rules_file).expanduser(), "rb", opener=_open_rules) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
             data = stream.read(MAX_RULES_BYTES + 1)
         if len(data) > MAX_RULES_BYTES:
             logging.getLogger(__name__).warning("Skipping agent rules %s (over 16 KiB)", rules_file)

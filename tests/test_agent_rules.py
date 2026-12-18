@@ -1,4 +1,6 @@
 import logging
+import os
+import signal
 from unittest.mock import Mock
 
 import pytest
@@ -62,6 +64,32 @@ def test_unusable_rules_warn_and_preserve_task(tmp_path, caplog, content):
     expected = (config.REPO_ROOT / "prompts/prepare.md").read_text()
     assert load_prompt("prepare", rules_file=path) == expected
     assert any(r.levelno == logging.WARNING and "rules.md" in r.message for r in caplog.records)
+
+
+def test_rules_symlink_skips_fifo_and_follows_new_file(tmp_path, caplog):
+    rules = tmp_path / "rules.md"
+    target = tmp_path / "target"
+    os.mkfifo(target)
+    rules.symlink_to(target)
+    expected = load_prompt("prepare", rules_file="")
+
+    def blocked(*_):
+        pytest.fail("Reading agent rules blocked on a FIFO")
+
+    previous = signal.signal(signal.SIGALRM, blocked)
+    try:
+        signal.alarm(3)
+        assert load_prompt("prepare", rules_file=rules) == expected
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert any(r.levelno == logging.WARNING and "rules.md" in r.message for r in caplog.records)
+
+    target.unlink()
+    target.write_text("Nowa reguła.", encoding="utf-8")
+    assert load_prompt("prepare", rules_file=rules) == (
+        "# Reguły agentów (globalne)\n\nNowa reguła.\n\n---\n\n" + expected
+    )
 
 
 def test_worker_reads_custom_rules_for_each_task_including_exact_limit(tmp_path, default_rules):
