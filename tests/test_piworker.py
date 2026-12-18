@@ -51,7 +51,7 @@ def test_configures_chat_template_kwargs_only_when_set(tmp_path, effort, reasoni
 
 
 @pytest.mark.parametrize("effort", [None, 0, "low"])
-def test_pi_sends_configured_reasoning_effort(tmp_path, monkeypatch, effort):
+def test_pi_sends_configured_task_and_reasoning_effort(tmp_path, monkeypatch, effort):
     if not shutil.which("pi"):
         pytest.skip("pi is needed for the provider request smoke test")
     monkeypatch.setenv("PI_OFFLINE", "1")
@@ -76,16 +76,21 @@ def test_pi_sends_configured_reasoning_effort(tmp_path, monkeypatch, effort):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Catcher) as server:
         path = tmp_path / "config.toml"
+        (tmp_path / "rules.md").write_text("Zostaw {{ERROR}}.", encoding="utf-8")
         config = (
+            '[agent]\nrules_file = "rules.md"\n'
             '[model]\nmodel = "test-model"\nreasoning = false\n'
             f'base_url = "http://127.0.0.1:{server.server_port}/v1"\n'
         )
         if effort is not None:
             config += f"[models.fixci]\nreasoning_effort = {json.dumps(effort)}\n"
         path.write_text(config)
+        cfg = load(path)
+        worker = Worker(cfg, Mock(), Mock())
+        prompt = worker._load_prompt("fixci", UPDATES="widget", ERROR="CI failed")
         session = PiSession(
             tmp_path,
-            PiModel.from_spec(load(path).model_for("fixci")),
+            PiModel.from_spec(cfg.model_for("fixci")),
             tmp_path / "agent",
             extra_args=["--no-skills", "--no-mcp", "--no-context-files", "--no-tools"],
         )
@@ -93,7 +98,7 @@ def test_pi_sends_configured_reasoning_effort(tmp_path, monkeypatch, effort):
         thread.start()
         try:
             session.start()
-            assert session.prompt("Reply OK.", timeout=20).text == "OK"
+            assert session.prompt(prompt, timeout=20).text == "OK"
         finally:
             session.close()
             server.shutdown()
@@ -101,6 +106,12 @@ def test_pi_sends_configured_reasoning_effort(tmp_path, monkeypatch, effort):
 
     [(route, body)] = requests
     assert route == "/v1/chat/completions"
+    [message] = [item["content"] for item in body["messages"] if item["role"] == "user"]
+    if isinstance(message, list):
+        message = "".join(part["text"] for part in message if part["type"] == "text")
+    header, _, task = message.partition("\n\n---\n\n")
+    assert header == "# Reguły agentów (globalne)\n\nZostaw {{ERROR}}."
+    assert "CI failed" in task and "{{ERROR}}" not in task
     if effort is None:
         assert "chat_template_kwargs" not in body
     else:
