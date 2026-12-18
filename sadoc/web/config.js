@@ -105,7 +105,7 @@
       const timer = setTimeout(() => controller.abort(), 15_000);
       try {
         const response = await fetch(path, options);
-        if (response.status === 401) onUnauthorized();
+        if (response.status === 401) onUnauthorized(response);
         const data = await response.json().catch((error) => {
           if (controller.signal.aborted) throw error;
           if (response.ok) throw new Error(`Unexpected response body (HTTP ${response.status}).`);

@@ -30,6 +30,7 @@ from sadoc.ui import ActivityHub, UIServer
 _BROWSER_ENV_VARS = (
     "SADOC_UI_TOKEN",
     "SADOC_UI_TRUSTED_PROXIES",
+    "SADOC_UI_TRUSTED_PROXY_HOST",
     "SADOC_UI_TRUST_PROXY_AUTH",
     "SADOC_UI_ALLOWED_HOSTS",
 )
@@ -410,6 +411,72 @@ def test_tokenless_dashboard_without_live_previews(tmp_path, monkeypatch):
                 assert page.request_count("/api/stream") == page.live_request_count() == 0
                 assert page.exceptions == []
                 assert page.console_errors == []
+            finally:
+                _close_chromium(proc, page)
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("mode", ["untrusted", "expired", "token"])
+def test_dashboard_auth_recovery(tmp_path, monkeypatch, mode):
+    browser = _find_chromium()
+    if not browser:
+        pytest.skip("Chromium/Chrome is required for the dashboard browser test")
+    for var in _BROWSER_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SADOC_UI_UNSAFE_LIVE", "1")
+    cfg = Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0))
+    server = UIServer(
+        cfg,
+        tmp_path / "empty.db",
+        ActivityHub(),
+        auth_token="secret" if mode == "token" else "",
+        trust_proxy_auth=True,
+        trusted_proxies="192.0.2.1" if mode == "untrusted" else "127.0.0.1",
+    )
+    url = server.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="sd-ui-", dir=_short_temp_base()) as short_dir:
+            proc, page = _launch_chromium_page(browser, Path(short_dir))
+            try:
+                page.navigate(url)
+                live = 'document.getElementById("conn-indicator")?.dataset.state === "live"'
+                if mode == "expired":
+                    page.wait_for(live)
+                    # Nori only serves its login form for a browser navigation.
+                    page.evaluate("""
+                        window.fetch = async () => new Response("authentication required", {status: 401});
+                        document.querySelector("#refresh-btn").click();
+                    """)
+                page.wait_for('document.querySelector("#auth-backdrop")?.offsetHeight > 0')
+                assert page.request_count("/api/stream") == (1 if mode == "expired" else 0)
+                assert page.evaluate(
+                    'document.querySelector("#auth-token-input").offsetHeight > 0'
+                ) == (mode == "token")
+                if mode == "token":
+                    page.evaluate("""
+                        document.querySelector("#auth-token-input").value = "secret";
+                        document.querySelector("#auth-form").requestSubmit();
+                    """)
+                    page.wait_for(live)
+                    assert page.request_count("/api/auth") == 1
+                elif mode == "expired":
+                    assert (
+                        page.evaluate('document.querySelector("#auth-reload").textContent')
+                        == "Sign in again"
+                    )
+                    page.evaluate('document.querySelector("#auth-reload").click()')
+                    page.wait_for(live)
+                    assert page.request_count("/api/stream") == 2
+                else:
+                    assert (
+                        "proxy"
+                        in page.evaluate(
+                            'document.querySelector("#auth-title").textContent'
+                        ).lower()
+                    )
+                    assert page.evaluate('document.querySelector("#auth-reload").offsetHeight > 0')
+                assert page.exceptions == []
             finally:
                 _close_chromium(proc, page)
     finally:

@@ -73,13 +73,14 @@
     expandedAttempts: new Set(),
     drawer: null,
     eventSource: null,
+    authRequired: false,
     refreshTimer: null,
     lastSyncAt: null,
   };
 
   const $ = (id) => document.getElementById(id);
   let runsView;
-  const loadConfig = window.SadocConfigEditor.init(showAuthGate);
+  const loadConfig = window.SadocConfigEditor.init(handleUnauthorized);
 
   function esc(val) {
     return String(val ?? "")
@@ -269,8 +270,28 @@
     live: 0,
   };
 
+  function handleUnauthorized(response) {
+    // The API sends JSON. Nori returns a plain 401 to fetch and serves its
+    // login form only on a full page navigation.
+    const fromSadoc = response.headers.get("Content-Type")?.includes("application/json");
+    if (fromSadoc && liveMode === "token") {
+      showAuthGate();
+      return;
+    }
+    $("auth-form").classList.add("hidden");
+    $("auth-proxy").classList.remove("hidden");
+    $("auth-title").textContent = fromSadoc ? "Untrusted proxy" : "Session expired";
+    $("auth-description").textContent = fromSadoc
+      ? "Open the dashboard through the configured proxy. If you already did, check the trusted proxy host or IP address on the worker."
+      : "Reload the dashboard to sign in through your proxy. Unsaved changes will be lost.";
+    $("auth-reload").textContent = fromSadoc ? "Reload dashboard" : "Sign in again";
+    showAuthGate();
+  }
+
   function showAuthGate(message = "") {
-    if (liveMode !== "token") return;
+    state.authRequired = true;
+    $("conn-indicator").dataset.state = "disabled";
+    $("conn-label").textContent = "Paused";
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -283,11 +304,16 @@
       errEl.classList.add("hidden");
     }
     $("auth-backdrop").classList.remove("hidden");
-    const input = $("auth-token-input");
-    if (input) input.focus();
+    document.querySelector(".page-frame").inert = true;
+    $("detail-drawer").inert = true;
+    const tokenMode = !$("auth-form").classList.contains("hidden");
+    $(tokenMode ? "auth-token-input" : "auth-reload").focus();
   }
 
   function hideAuthGate() {
+    state.authRequired = false;
+    document.querySelector(".page-frame").inert = false;
+    $("detail-drawer").inert = false;
     $("auth-backdrop").classList.add("hidden");
     $("auth-error").classList.add("hidden");
     $("auth-token-input").value = "";
@@ -299,7 +325,7 @@
     try {
       const resp = await fetch(path, { cache: "no-store", ...options, signal: controller.signal });
       if (resp.status === 401) {
-        showAuthGate();
+        handleUnauthorized(resp);
         throw new Error("Authentication required");
       }
       if (!resp.ok) {
@@ -506,6 +532,7 @@
   }
 
   async function refreshActiveView({ forceMetrics = false } = {}) {
+    if (state.authRequired) return;
     try {
       const metricsTask = refreshMetrics({ force: forceMetrics }).catch((err) => {
         console.error("Background metrics refresh failed", {
@@ -2007,6 +2034,7 @@
   }
 
   function connectSSE() {
+    if (state.authRequired) return;
     if (state.eventSource) state.eventSource.close();
     const conn = $("conn-indicator");
     if (!livePreviews) {
@@ -2173,6 +2201,7 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-backdrop").addEventListener("click", closeDrawer);
 
+    $("auth-reload").addEventListener("click", () => window.location.reload());
     const authForm = $("auth-form");
     if (authForm) {
       let authPending = false;
@@ -2199,7 +2228,9 @@
           });
           if (seq !== authSeq) return;
           if (!resp.ok) {
-            if (resp.status === 401 || resp.status === 403) {
+            if (resp.status === 401 && !resp.headers.get("Content-Type")?.includes("application/json")) {
+              handleUnauthorized(resp);
+            } else if (resp.status === 401 || resp.status === 403) {
               showAuthGate("Invalid access token.");
             } else if (resp.status === 429) {
               showAuthGate("Too many failed attempts. Wait a minute and try again.");
@@ -2239,6 +2270,10 @@
           headers: { "Content-Type": "application/json", "X-Sadoc-Action": "run" },
           body: JSON.stringify({ action, key: button.dataset.key }),
         });
+        if (response.status === 401) {
+          handleUnauthorized(response);
+          throw new Error("Authentication required");
+        }
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || "Request failed");
         if (latestRun.get(status) === controller) {
@@ -2454,6 +2489,7 @@
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (ev) => {
+      if (state.authRequired) return;
       if (ev.key === "Escape") {
         closeDrawer();
         return;
