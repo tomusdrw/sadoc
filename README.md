@@ -537,6 +537,31 @@ default. This option requires pi with `chatTemplateKwargs` support.
 If only some of your model endpoints support this field, set it in the task
 tables for those endpoints and leave it unset in `[model]`.
 
+### Globalne reguły agentów
+
+Zapisz reguły w `~/.config/agents/AGENTS.md` na koncie, które uruchamia Sadoca.
+Arondir domyślnie czyta ten sam plik. Jeśli usługa działa w kontenerze,
+plik musi być dostępny dla procesu usługi. **Treść trafia do modelu**,
+więc pomiń hasła i klucze.
+
+Ścieżkę możesz zmienić w sekcji `[agent]` w `config.toml`. Jeśli podasz np.
+`rules_file = "reguly.md"`, Sadoc poszuka pliku obok `config.toml`.
+Wpisz `rules_file = ""`, aby wyłączyć reguły.
+
+```toml
+[agent]
+rules_file = "~/.config/agents/AGENTS.md"
+```
+
+Sadoc czyta plik przed każdym zadaniem w repozytorium, także przy ponowieniu.
+Po edycji reguł nie trzeba restartować usługi.
+Reguły poprzedzają zadanie, a tekst taki jak `{{ERROR}}` pozostaje dosłowny.
+Reguły nie dotyczą poleceń powłoki, szkiców e-maili ani diagnoz do powiadomień.
+
+Użyj zwykłego pliku UTF-8 o rozmiarze do 16 KiB. Brak pliku, błąd odczytu
+lub przekroczenie limitu powoduje ostrzeżenie w logu. Zadanie rusza wtedy
+bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
+
 ### Instance runs
 
 Open **Runs** in the dashboard to manage built-in and custom runs for the
