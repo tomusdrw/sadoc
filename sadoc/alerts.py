@@ -393,17 +393,50 @@ def _update_scope(targets: list[dict]) -> str:
     return "The pull request lists the full dependency changes."
 
 
+def _repeats_update(sentence: str, targets: list[dict]) -> bool:
+    plain = sentence.replace("`", "").rstrip(".!?")
+    for target in targets:
+        name = re.escape(target["name"])
+        latest = re.escape(target["latest"])
+        # A short "widget to 1.2" needs a bump verb. A version elsewhere
+        # in the sentence can describe a separate runtime requirement.
+        if re.search(
+            rf"\b(?:bumps?|updates?|upgrades?) {name} to {latest}(?=$|[\s,;:)])", plain, re.I
+        ):
+            return True
+        if current := target.get("current"):
+            change = rf"(?<![\w./@+-]){name} from {re.escape(current)} to {latest}(?=$|[\s,;:)])"
+            if re.search(change, plain):
+                return True
+    return False
+
+
+def _package_example(name: str, versions: list[tuple[str | None, str]]) -> str:
+    changes = list(dict.fromkeys(versions))
+    current, latest = changes[0]
+    if len(changes) == 1:
+        previous = f" from {current}" if current else ""
+        return f"`{name}`{previous} to {latest}"
+    if all(old and new == latest for old, new in changes):
+        sources = (
+            f"{current} and {changes[1][0]}" if len(changes) == 2 else f"{len(changes)} versions"
+        )
+        return f"`{name}` from {sources} to {latest}"
+    examples = ", ".join(f"{old or '(unpinned)'} → {new}" for old, new in changes[:2])
+    return f"`{name}` ({examples}{', …' if len(changes) > 2 else ''})"
+
+
 def update_summary(updates: list[dict], review_note: str) -> str:
     """Describe the recorded targets and one consequence of the update."""
     targets = [u for u in updates if u.get("name") and u.get("latest")]
     if not targets:
         return ""
-    changes = []
+    changes: dict[str, list[tuple[str | None, str]]] = {}
     for target in targets:
-        previous = f" from {target['current']}" if target.get("current") else ""
-        changes.append(f"`{target['name']}`{previous} to {target['latest']}")
-    changes = list(dict.fromkeys(changes))
-    examples = " and ".join(changes[:2])
+        changes.setdefault(target["name"], []).append((target.get("current"), target["latest"]))
+    examples = " and ".join(
+        _package_example(name, versions) for name, versions in list(changes.items())[:2]
+    )
     if len(changes) > 2:
         examples = f"{len(changes)} dependencies, including {examples}"
 
@@ -412,12 +445,7 @@ def update_summary(updates: list[dict], review_note: str) -> str:
     for sentence in re.split(r"(?<=[.!?])\s+", " ".join(note.split())):
         if not sentence or len(sentence) > 240 or contains_leak(sentence):
             continue
-        # Skip a plain version bump when the next sentence explains its impact.
-        if any(
-            u["name"] in sentence
-            and sentence.replace("`", "").rstrip(".").endswith(f" to {u['latest']}")
-            for u in targets
-        ):
+        if _repeats_update(sentence, targets):
             continue
         if not sentence.endswith((".", "!", "?")):
             sentence += "."
