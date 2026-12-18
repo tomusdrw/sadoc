@@ -98,9 +98,13 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 UI_TOKEN_ENV = "SADOC_UI_TOKEN"
 UI_UNSAFE_LIVE_ENV = "SADOC_UI_UNSAFE_LIVE"
 UI_TRUSTED_PROXIES_ENV = "SADOC_UI_TRUSTED_PROXIES"
+UI_TRUSTED_PROXY_HOST_ENV = "SADOC_UI_TRUSTED_PROXY_HOST"
 UI_TRUST_PROXY_AUTH_ENV = "SADOC_UI_TRUST_PROXY_AUTH"
 UI_ALLOWED_HOSTS_ENV = "SADOC_UI_ALLOWED_HOSTS"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+_PROXY_DNS_TTL = 1.0
+_PROXY_DNS_TIMEOUT = 1.0
+_ProxyNetworks = tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
 _AUTH_COOKIE = "sadoc_ui_token"
 _MAX_AUTH_BODY = 4096
 _AUTH_RATE_WINDOW = 60.0
@@ -155,9 +159,7 @@ def _count_open_at_cutoffs(prs: list[tuple[float, float, str]], cutoffs: list[fl
     return counts
 
 
-def _parse_trusted_proxies(
-    raw: str,
-) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+def _parse_trusted_proxies(raw: str) -> _ProxyNetworks:
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for item in raw.split(","):
         token = item.strip()
@@ -182,9 +184,7 @@ def _parse_allowed_hosts(raw: str) -> frozenset[str]:
     return frozenset(hosts)
 
 
-def _ip_in_networks(
-    ip_str: str, nets: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
-) -> bool:
+def _ip_in_networks(ip_str: str, nets: _ProxyNetworks) -> bool:
     if not nets:
         return False
     try:
@@ -2089,6 +2089,30 @@ class StateReader:
         }
 
 
+class _ProxyLookup(threading.Thread):
+    """One DNS query shared by concurrent requests, with a common deadline."""
+
+    def __init__(self, host: str, family: int):
+        super().__init__(name="sadoc-proxy-dns", daemon=True)
+        self.host = host
+        self.family = family
+        self.deadline = time.monotonic() + _PROXY_DNS_TIMEOUT
+        self.expires = self.deadline + _PROXY_DNS_TTL
+        self.networks: _ProxyNetworks = ()
+
+    def run(self) -> None:
+        try:
+            records = socket.getaddrinfo(self.host, None, self.family, socket.SOCK_STREAM)
+            addresses = {record[4][0] for record in records}
+        except (OSError, ValueError):
+            addresses = set()
+        now = time.monotonic()
+        if now < self.deadline:
+            self.expires = now + _PROXY_DNS_TTL
+            if len(addresses) == 1:
+                self.networks = (ipaddress.ip_network(addresses.pop()),)
+
+
 class _SadocHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -2103,7 +2127,8 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         request_run: Callable[[str | None], str | None] | None = None,
         config_editor: ConfigEditor | None = None,
         auth_token: str | None = None,
-        trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+        trusted_proxies: _ProxyNetworks = (),
+        trusted_proxy_host: str = "",
         trust_proxy_auth: bool = False,
         allowed_hosts: frozenset[str] = frozenset(),
     ):
@@ -2118,7 +2143,10 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self.run_editor = RunEditor(reader.db_path, reader.cfg)
         self.auth_token = auth_token or ""
         self.trusted_proxies = trusted_proxies
-        self.trust_proxy_auth = bool(trust_proxy_auth)
+        self.trusted_proxy_host = trusted_proxy_host
+        self._proxy_lock = threading.Lock()
+        self._proxy_lookup: _ProxyLookup | None = None
+        self.proxy_auth_required = trust_proxy_auth and bool(trusted_proxy_host or trusted_proxies)
         self.allowed_hosts = allowed_hosts
         self.allow_job_actions = bool(
             auth_token or trust_proxy_auth or is_loopback_host(server_address[0])
@@ -2126,6 +2154,20 @@ class _SadocHTTPServer(ThreadingHTTPServer):
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, deque[float]] = {}
         super().__init__(server_address, _Handler)
+
+    def proxy_networks(self) -> _ProxyNetworks:
+        if not self.trusted_proxy_host:
+            return self.trusted_proxies
+        # getaddrinfo cannot be cancelled. Keep at most one query in flight,
+        # even after timeout, and never fall back to a previously trusted IP.
+        with self._proxy_lock:
+            lookup = self._proxy_lookup
+            if lookup is None or (not lookup.is_alive() and time.monotonic() >= lookup.expires):
+                lookup = _ProxyLookup(self.trusted_proxy_host, self.address_family)
+                lookup.start()
+                self._proxy_lookup = lookup
+        lookup.join(timeout=max(0, lookup.deadline - time.monotonic()))
+        return () if lookup.is_alive() else lookup.networks
 
     def auth_rate_limited(self, client_ip: str) -> bool:
         now = time.monotonic()
@@ -2190,11 +2232,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _authorized(self) -> bool:
+    def _authorized(self, proxies: _ProxyNetworks | None = None) -> bool:
         expected = self.server.auth_token
         if not expected:
-            if self.server.trust_proxy_auth and self.server.trusted_proxies:
-                return _ip_in_networks(self.client_address[0], self.server.trusted_proxies)
+            if self.server.proxy_auth_required:
+                if proxies is None:
+                    proxies = self.server.proxy_networks()
+                return _ip_in_networks(self.client_address[0], proxies)
             return True
         auth = self.headers.get("Authorization") or ""
         if auth.startswith("Bearer ") and _token_matches(auth[7:].strip(), expected):
@@ -2366,8 +2410,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/healthz":
             if (
-                self.server.auth_token
-                or (self.server.trust_proxy_auth and self.server.trusted_proxies)
+                self.server.auth_token or self.server.proxy_auth_required
             ) and not self._authorized():
                 self._send_json({"status": "ok"}, head_only=head_only)
                 return
@@ -2616,7 +2659,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _config_access_allowed(self) -> bool:
         return is_loopback_host(str(self.server.server_address[0])) or bool(
-            self.server.auth_token or (self.server.trust_proxy_auth and self.server.trusted_proxies)
+            self.server.auth_token or self.server.proxy_auth_required
         )
 
     def _handle_config(self, action: str, *, repo: str = "", head_only: bool = False) -> None:
@@ -2700,9 +2743,8 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 self._send_json(result, head_only=head_only)
 
-    def _limiter_key(self) -> str:
+    def _limiter_key(self, proxies: _ProxyNetworks) -> str:
         peer = self.client_address[0] if self.client_address else "unknown"
-        proxies = self.server.trusted_proxies
         if not proxies or not _ip_in_networks(peer, proxies):
             return peer
         forwarded = self.headers.get("X-Forwarded-For") or ""
@@ -2738,9 +2780,13 @@ class _Handler(BaseHTTPRequestHandler):
         expected = self.server.auth_token
         if path == "/api/auth" and not expected:
             self.close_connection = True
+            if not self._authorized():
+                self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+                return
             self._send_json({"authenticated": True})
             return
-        client_ip = self._limiter_key()
+        proxies = self.server.proxy_networks()
+        client_ip = self._limiter_key(proxies)
         if self.server.auth_rate_limited(client_ip):
             self.close_connection = True
             body = b'{"error":"too many failed attempts"}'
@@ -2756,7 +2802,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path in ("/api/run", "/api/prs/refresh") or config_action is not None:
             self.close_connection = True
-            if not self._authorized():
+            if not self._authorized(proxies):
                 self.server.record_auth_failure(client_ip)
                 self._send_json({"error": "unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
                 return
@@ -2923,6 +2969,7 @@ class UIServer:
             else trusted_proxies
         )
         self.trusted_proxies = _parse_trusted_proxies(raw_proxies)
+        self.trusted_proxy_host = os.environ.get(UI_TRUSTED_PROXY_HOST_ENV, "").strip()
         raw_allowed_hosts = (
             os.environ.get(UI_ALLOWED_HOSTS_ENV, "") if allowed_hosts is None else allowed_hosts
         )
@@ -2946,6 +2993,7 @@ class UIServer:
             config_editor=self.config_editor,
             auth_token=self.auth_token,
             trusted_proxies=self.trusted_proxies,
+            trusted_proxy_host=self.trusted_proxy_host,
             trust_proxy_auth=self.trust_proxy_auth,
             allowed_hosts=self.allowed_hosts,
         )

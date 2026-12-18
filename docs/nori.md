@@ -191,9 +191,8 @@ use the [recipe replay guide](recipe-replay.md).
      accessing the published port via a hostname (such as MagicDNS
      `nori-local.tailnet.ts.net`) rather than an IP literal, also list that
      hostname in `SADOC_UI_ALLOWED_HOSTS` (comma-separated, no wildcards) so
-     DNS-rebinding protection remains enforced. Optionally set
-     `SADOC_UI_TRUSTED_PROXIES` to Nori's bridge IP/CIDR to reject direct
-     connections from other peers. The deploy script automatically joins
+     DNS-rebinding protection remains enforced. Restrict direct API access to
+     Nori using one of the proxy settings below. The deploy script automatically joins
      `$NORI_PUBLISH_NETWORK`, and Nori enforces admin login on the assigned port
      while scrubbing its session cookies before forwarding to Sadoc.
    - **Live Wire on a trusted HTTP network (including Tailscale):** Leave
@@ -231,6 +230,30 @@ with a fresh environment and filesystem containing the current checkout,
 package cache, generated model settings and image tools. Keep the worker free
 of Docker and Podman engine socket mounts.
 
+### Keep proxy authentication working across updates
+
+Set `SADOC_UI_TRUST_PROXY_AUTH=1` and restrict which peers can act as Nori.
+Without a restriction, any peer that can reach the worker can bypass Nori's login.
+
+- If Nori gets a new bridge IP when it updates, set
+  `SADOC_UI_TRUSTED_PROXY_HOST=nori-local.dns.podman.` using the unique name
+  of your Nori container as resolved **inside the worker**. Only use a DNS zone
+  and network aliases controlled by the operator. The worker checks the immediate
+  peer on each API request. Concurrent requests share one DNS lookup. The worker
+  caches results for one second, so an address change can take up to a second
+  to take effect. It denies access if the lookup takes longer than one second or
+  returns zero or multiple addresses in the listener's IP family.
+- With a fixed address, set `SADOC_UI_TRUSTED_PROXIES` to that IP or a list of
+  trusted IPs/CIDRs. Avoid trusting an entire shared bridge.
+
+The host setting takes precedence over the IP list, even if DNS fails.
+Keep the IP restriction in place during upgrades if older images may still run.
+Older images ignore the host setting.
+
+If the session expires, choose **Sign in again** to reload the page and open
+Nori's login. **Untrusted proxy** means the worker rejected the connection. Check
+the proxy name or IP in the service environment and redeploy after changing it.
+
 ### Enable configuration editing
 
 On the container host, create a directory containing only a copy of the active
@@ -240,9 +263,9 @@ directory's absolute host path in the custom deployment script, before the mount
 options are assembled, and redeploy with the updated script. The worker
 atomically replaces `config.toml` in that directory when you save.
 
-Remote access to **Configuration** requires `SADOC_UI_TOKEN` or proxy authentication with both
-`SADOC_UI_TRUST_PROXY_AUTH=1` and `SADOC_UI_TRUSTED_PROXIES` set to the
-authenticated proxy's address or network. After a save in **Configuration**,
+Remote access to **Configuration** requires `SADOC_UI_TOKEN` or
+`SADOC_UI_TRUST_PROXY_AUTH=1` with a trusted proxy host or IP restriction.
+After a save in **Configuration**,
 click **Restart Sadoc** in the editor to load the new settings. The deployment
 script pairs `SADOC_SUPERVISED_RESTART=1` with `--restart unless-stopped` so
 the container restarts after Sadoc finishes its current work and exits. If you

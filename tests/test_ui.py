@@ -31,6 +31,7 @@ def _clear_ui_env(monkeypatch):
     monkeypatch.delenv("SADOC_UI_TOKEN", raising=False)
     monkeypatch.delenv("SADOC_UI_UNSAFE_LIVE", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUSTED_PROXIES", raising=False)
+    monkeypatch.delenv("SADOC_UI_TRUSTED_PROXY_HOST", raising=False)
     monkeypatch.delenv("SADOC_UI_TRUST_PROXY_AUTH", raising=False)
     monkeypatch.delenv("SADOC_UI_ALLOWED_HOSTS", raising=False)
 
@@ -866,6 +867,110 @@ def test_tokenless_http_live_previews(tmp_path, monkeypatch, setting, enabled):
             assert err.value.code == 403
         submit.assert_not_called()
     finally:
+        server.stop()
+
+
+def test_proxy_host_tracks_replacement_and_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr("sadoc.ui._PROXY_DNS_TTL", 0)
+    proxy = "nori.dns.podman."
+    monkeypatch.setenv("SADOC_UI_TRUSTED_PROXY_HOST", proxy)
+    lookup = socket.getaddrinfo
+    addresses = ["127.0.0.1"]
+    calls = []
+
+    def resolve(host, port, *args, **kwargs):
+        if host != proxy:
+            return lookup(host, port, *args, **kwargs)
+        calls.append(host)
+        if not addresses:
+            raise socket.gaierror("proxy unavailable")
+        return [lookup(ip, port, *args, **kwargs)[0] for ip in addresses]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    server = UIServer(
+        Config(service=Service(ui=True, ui_host="0.0.0.0", ui_port=0)),
+        tmp_path / "empty.db",
+        ActivityHub(),
+        trust_proxy_auth=True,
+        trusted_proxies="127.0.0.1/32",  # Previous deployment's IP.
+    )
+    server.start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+
+    def request(path, method="GET"):
+        conn.request(method, path, headers={"X-Forwarded-For": "127.0.0.2"})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+
+    try:
+        assert request("/api/overview")[0] == 200
+        for answer in (["127.0.0.2"], [], ["127.0.0.1", "127.0.0.2"]):
+            addresses[:] = answer
+            assert request("/api/overview")[0] == 401
+            assert request("/healthz") == (200, {"status": "ok"})
+        calls.clear()
+        assert request("/api/run", "POST")[0] == 401
+        assert calls == [proxy]  # Rate limiting and authorization share one answer.
+        assert request("/api/auth", "POST")[0] == 401
+        addresses = ["127.0.0.1"]
+        assert request("/api/overview")[0] == 200
+    finally:
+        conn.close()
+        server.stop()
+
+
+def test_proxy_dns_timeout_bounds_work_and_discards_late_answer(tmp_path, monkeypatch):
+    proxy = "nori.dns.podman."
+    monkeypatch.setenv("SADOC_UI_TRUSTED_PROXY_HOST", proxy)
+    monkeypatch.setattr("sadoc.ui._PROXY_DNS_TIMEOUT", 0.1)
+    lookup = socket.getaddrinfo
+    release = threading.Event()
+    calls = []
+
+    def resolve(host, port, *args, **kwargs):
+        if host != proxy:
+            return lookup(host, port, *args, **kwargs)
+        calls.append(threading.current_thread())
+        release.wait(5)
+        return lookup("127.0.0.1", port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    server = UIServer(
+        Config(service=Service(ui=True, ui_host="127.0.0.1", ui_port=0)),
+        tmp_path / "empty.db",
+        ActivityHub(),
+        trust_proxy_auth=True,
+        trusted_proxies="127.0.0.1/32",
+    )
+    server.start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+
+    def overview():
+        conn.request("GET", "/api/overview")
+        response = conn.getresponse()
+        response.read()
+        return response.status
+
+    try:
+        # Even after timeout, a stuck resolver must not spawn more workers.
+        assert overview() == 401
+        assert overview() == 401
+        assert len(calls) == 1
+        release.set()
+        calls[0].join(timeout=2)
+        assert not calls[0].is_alive()
+        assert overview() == 401  # The late answer cannot authorize the peer.
+        assert len(calls) == 1
+        # Expire the negative cache without a real-time sleep.
+        clock = Mock(wraps=time)
+        clock.monotonic.return_value = time.monotonic() + 10
+        monkeypatch.setattr("sadoc.ui.time", clock)
+        assert overview() == 200
+        assert overview() == 200
+        assert len(calls) == 2
+    finally:
+        release.set()
+        conn.close()
         server.stop()
 
 

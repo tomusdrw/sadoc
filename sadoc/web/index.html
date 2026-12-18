@@ -418,20 +418,24 @@
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
 
-  <!-- AUTH GATE MODAL (shown only when SADOC_UI_TOKEN is enabled) -->
+  <!-- AUTH GATE -->
   <div class="auth-backdrop hidden" id="auth-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-    <form class="auth-card" id="auth-form">
+    <div class="auth-card">
       <header class="auth-head">
         <div class="auth-eyebrow mono">Authentication required</div>
         <h2 class="auth-title" id="auth-title">Unlock Sadoc</h2>
       </header>
-      <div class="auth-body">
+      <form class="auth-body" id="auth-form">
         <p class="auth-desc">This instance requires the <code>SADOC_UI_TOKEN</code> secret to read live status and transcripts.</p>
         <input class="field-input auth-input" id="auth-token-input" type="password" autocomplete="current-password" placeholder="SADOC_UI_TOKEN" required>
         <div class="auth-error hidden" id="auth-error"></div>
         <button class="tool-btn auth-submit" type="submit">Unlock</button>
+      </form>
+      <div class="auth-body hidden" id="auth-proxy">
+        <p class="auth-desc" id="auth-description"></p>
+        <button class="tool-btn auth-submit" id="auth-reload" type="button">Sign in again</button>
       </div>
-    </form>
+    </div>
   </div>
 
   <script src="/assets/markdown.js" defer></script>
