@@ -116,7 +116,9 @@ tier_b_major    = true
 tier_c_security = true
 
 [agent]
-# Sadoc czyta reguły przed każdym zadaniem i wysyła ich treść do modelu.
+# Model dostaje reguły przed zadaniami w repozytorium, także przy ustalaniu
+# sposobu weryfikacji. Samo wykonanie poleceń, szkice i diagnozy do powiadomień
+# e-mail pozostają bez reguł.
 # Ustaw "", aby je wyłączyć. Brak pliku lub rozmiar powyżej 16 KiB oznacza
 # ostrzeżenie i wykonanie zadania bez reguł.
 rules_file = "~/.config/agents/AGENTS.md"

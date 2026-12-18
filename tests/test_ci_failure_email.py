@@ -92,6 +92,18 @@ def test_reminder_uses_head_logs_and_last_repair_once(worker):
         assert body.index("https://github.com/o/r/pull/7") < body.index("Import failed.")
 
 
+def test_email_diagnosis_is_independent_of_repository_rules(worker, tmp_path):
+    rules = tmp_path / "rules.md"
+    rules.write_text("Prywatna reguła zadania.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
+    alert = alerts.failure("o/r", "local verification", "ImportError: widget")
+    assert worker.notify(alert) == "sent"
+    prompt = worker._pi_session.return_value.prompt.call_args.args[0]
+    assert "ImportError: widget" in prompt
+    assert "Prywatna reguła zadania." not in prompt
+    assert "# Reguły agentów (globalne)" not in prompt
+
+
 def test_ci_alert_survives_log_and_model_outage(worker):
     worker.gh.run_logs_failed.side_effect = TimeoutError()
     worker._pi_session.return_value.prompt.side_effect = PiError("offline")

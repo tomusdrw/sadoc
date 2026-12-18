@@ -88,8 +88,11 @@ def project(tmp_path, monkeypatch):
     state.close()
 
 
-def test_setup_is_saved_and_replayed_in_the_verification_shell(project):
+def test_setup_is_saved_and_replayed_in_the_verification_shell(project, tmp_path):
     worker, git, session = project
+    rules = tmp_path / "rules.md"
+    rules.write_text("Zasada odkrywania.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
     result = worker.ensure_build_setup("alice", "repo", "main", git)
     assert result["status"] == "ok"
     saved = worker.state.setup("alice/repo")
@@ -98,6 +101,9 @@ def test_setup_is_saved_and_replayed_in_the_verification_shell(project):
     assert saved["fingerprint"]
     assert not (git.path / "artifact").exists()
     assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0]
+    [discovery] = session.prompts
+    assert discovery.startswith("# Reguły agentów (globalne)\n\nZasada odkrywania.\n\n---\n\n")
+    assert session.commands[-1] == _recipe_command(saved["setup_command"], saved["verify_command"])
 
 
 @pytest.mark.parametrize("found_fixture", [True, False])
