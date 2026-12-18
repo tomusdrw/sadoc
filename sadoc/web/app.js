@@ -270,6 +270,14 @@
     live: 0,
   };
 
+  const tokenTitle = $("auth-title").textContent;
+
+  function setAuthPanel(tokenMode) {
+    $("auth-form").classList.toggle("hidden", !tokenMode);
+    $("auth-proxy").classList.toggle("hidden", tokenMode);
+    if (tokenMode) $("auth-title").textContent = tokenTitle;
+  }
+
   function handleUnauthorized(response) {
     // The API sends JSON. Nori returns a plain 401 to fetch and serves its
     // login form only on a full page navigation.
@@ -278,17 +286,16 @@
       showAuthGate();
       return;
     }
-    $("auth-form").classList.add("hidden");
-    $("auth-proxy").classList.remove("hidden");
     $("auth-title").textContent = fromSadoc ? "Untrusted proxy" : "Session expired";
     $("auth-description").textContent = fromSadoc
       ? "Open the dashboard through the configured proxy. If you already did, check the trusted proxy host or IP address on the worker."
       : "Reload the dashboard to sign in through your proxy. Unsaved changes will be lost.";
     $("auth-reload").textContent = fromSadoc ? "Reload dashboard" : "Sign in again";
-    showAuthGate();
+    showAuthGate("", false);
   }
 
-  function showAuthGate(message = "") {
+  function showAuthGate(message = "", tokenMode = true) {
+    setAuthPanel(tokenMode);
     state.authRequired = true;
     $("conn-indicator").dataset.state = "disabled";
     $("conn-label").textContent = "Paused";
@@ -306,7 +313,6 @@
     $("auth-backdrop").classList.remove("hidden");
     document.querySelector(".page-frame").inert = true;
     $("detail-drawer").inert = true;
-    const tokenMode = !$("auth-form").classList.contains("hidden");
     $(tokenMode ? "auth-token-input" : "auth-reload").focus();
   }
 
@@ -315,6 +321,7 @@
     document.querySelector(".page-frame").inert = false;
     $("detail-drawer").inert = false;
     $("auth-backdrop").classList.add("hidden");
+    setAuthPanel(true);
     $("auth-error").classList.add("hidden");
     $("auth-token-input").value = "";
   }

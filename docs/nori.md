@@ -239,8 +239,10 @@ Without a restriction, any peer that can reach the worker can bypass Nori's logi
   `SADOC_UI_TRUSTED_PROXY_HOST=nori-local.dns.podman.` using the unique name
   of your Nori container as resolved **inside the worker**. Only use a DNS zone
   and network aliases controlled by the operator. The worker checks the immediate
-  peer against the current address on each API request. It denies access if
-  the name resolves to zero or multiple addresses in the listener's IP family.
+  peer on each API request. Concurrent requests share one DNS lookup. The worker
+  caches results for one second, so an address change can take up to a second
+  to take effect. It denies access if the lookup takes longer than one second or
+  returns zero or multiple addresses in the listener's IP family.
 - With a fixed address, set `SADOC_UI_TRUSTED_PROXIES` to that IP or a list of
   trusted IPs/CIDRs. Avoid trusting an entire shared bridge.
 
