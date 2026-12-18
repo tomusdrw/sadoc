@@ -395,6 +395,30 @@ def test_toolchain_preparation_retries_only_generated_mise_config(
         project.git.push.assert_not_called()
 
 
+def test_toolchain_retry_drops_rules_removed_between_sessions(project, tmp_path):
+    group = _toolchain_group(project)
+    rules = tmp_path / "rules.md"
+    rules.write_text("Pierwsza reguła.", encoding="utf-8")
+    project.worker.cfg.rules_file = str(rules)
+    first, second = Mock(), Mock()
+
+    def generate_config(*args, **kwargs):
+        (project.git.path / "mise.toml").touch()
+        rules.unlink()
+
+    first.prompt.side_effect = generate_config
+    project.worker._refresh_toolchain_lockfiles(
+        project.git, group.updates, Mock(side_effect=[first, second]), ["yarn.lock"]
+    )
+    initial = first.prompt.call_args.args[0]
+    retry = second.prompt.call_args.args[0]
+    header, _, task = initial.partition("\n\n---\n\n")
+    assert header == "# Reguły agentów (globalne)\n\nPierwsza reguła."
+    assert retry.startswith(task)
+    assert "# Reguły agentów (globalne)" not in retry
+    assert "The previous attempt generated mise files" in retry
+
+
 def test_toolchain_ci_repair_reports_discovery_failure(project, monkeypatch):
     group = _toolchain_group(project)
     worker = project.worker

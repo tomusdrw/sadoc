@@ -632,19 +632,28 @@ def test_failed_recipe_gets_one_repair_and_clean_replay(project, bad_setup):
     [
         "STATUS: ready\nVERIFY: false",
         "STATUS: blocked\nVERIFY: NONE\nNOTES: Playwright visual screenshot baselines differ",
+        "STATUS: fixture_missing\nNOTES: A smoke fixture is missing",
+        "STATUS: tool_mismatch\nNOTES: The project requires a newer compiler",
     ],
 )
-def test_agent_rules_survive_replacement_of_the_discovery_prompt(project, tmp_path, report):
+def test_discovery_reloads_rules_when_replacing_or_extending_prompt(project, tmp_path, report):
     worker, git, session = project
     worker.cfg.allow_containers = True
     rules = tmp_path / "rules.md"
-    rules.write_text("Zasady projektu.", encoding="utf-8")
+    rules.write_text("Reguła 1.", encoding="utf-8")
     worker.cfg.rules_file = str(rules)
-    session.report = report
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        rules.write_text(f"Reguła {len(self.prompts) + 1}.", encoding="utf-8")
+        return TurnResult(text=report, settled=True)
+
+    session.prompt = prompt
     worker.ensure_build_setup("alice", "repo", "main", git)
     assert len(session.prompts) >= 2
-    for prompt in session.prompts:
-        assert prompt.startswith("# Reguły agentów (globalne)\n\nZasady projektu.\n\n---\n\n")
+    for attempt, text in enumerate(session.prompts, start=1):
+        assert text.startswith(f"# Reguły agentów (globalne)\n\nReguła {attempt}.\n\n---\n\n")
+        assert text.count("# Reguły agentów (globalne)") == 1
 
 
 def test_failed_repairs_stop_and_are_memoized_with_all_errors(project):
