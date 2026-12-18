@@ -392,7 +392,12 @@ continuous service keeps the update in its queue with a retry time 15 minutes
 later. Nightly runs check it again on the next run.
 
 For dependency PRs in `merge.auto_merge_tier`, Sadoc emails you when it merges
-the PR or needs your help. Private testing notes are included in that email.
+the PR or needs your help. The automatic merge email includes a two-sentence
+summary below the PR link. It names the dependencies and versions, then
+explains the impact or which files the update affects. The full dependency
+table follows, with every version change, UTC release date and release-age
+marker. Older PRs without saved release dates show “Unknown”. Private testing
+notes appear separately.
 For PRs that need your decision, including toolchain and build repairs, the
 review email arrives once CI on the current commit is green. Review and merge
 reminders start from that email. If Sadoc cannot repair CI or the checks never

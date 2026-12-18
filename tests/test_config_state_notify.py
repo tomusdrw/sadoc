@@ -356,6 +356,101 @@ def test_alert_body_has_no_internal_detail():
     assert alert.dedupe_key
 
 
+def test_update_summary_uses_one_impact_sentence_after_the_versions():
+    updates = [{"name": "widget", "current": "1.0", "latest": "1.1"}]
+    note = "Bumps widget from 1.0 to `1.1`. The client now requires Node.js 22.1 or later."
+    assert alerts.update_summary(updates, note) == (
+        "This PR updates `widget` from 1.0 to 1.1. The client now requires Node.js 22.1 or later."
+    )
+
+
+def test_update_summary_groups_repeated_targets_and_keeps_private_notes_separate():
+    updates = [
+        {"name": name, "manifest": manifest, "latest": "2.0"}
+        for name, manifest in [
+            ("one", "package.json"),
+            ("one", "app/package.json"),
+            ("two", "package.json"),
+            ("three", "package.json"),
+        ]
+    ]
+    assert alerts.update_summary(updates, "Could not be tested locally.") == (
+        "This PR updates 3 dependencies, including `one` to 2.0 and `two` to 2.0. "
+        "It changes version requirements across 2 files."
+    )
+
+
+def test_update_summary_counts_packages_and_groups_distinct_version_changes():
+    updates = [
+        {"name": "widget", "manifest": manifest, "current": current, "latest": "1.2"}
+        for manifest, current in [
+            ("package.json", "1.0"),
+            ("app/package.json", "1.1"),
+            ("web/package.json", "1.0"),
+        ]
+    ]
+    assert alerts.update_summary(updates, "") == (
+        "This PR updates `widget` from 1.0 and 1.1 to 1.2. "
+        "It changes version requirements across 3 files."
+    )
+    updates.extend([{"name": "other", "latest": "3"}, {"name": "third", "latest": "4"}])
+    assert alerts.update_summary(updates, "").startswith(
+        "This PR updates 3 dependencies, including `widget` from 1.0 and 1.1 to 1.2 and `other` to 3."
+    )
+
+
+def test_update_summary_distinguishes_multiple_destinations_for_one_package():
+    updates = [
+        {"name": "widget", "current": "1.0", "latest": "1.1"},
+        {"name": "widget", "current": "2.0", "latest": "2.1"},
+    ]
+    assert alerts.update_summary(updates, "").startswith(
+        "This PR updates `widget` (1.0 → 1.1, 2.0 → 2.1)."
+    )
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "Bumps `widget` from 1.0 to `1.1` (patch). The client retries on timeout.",
+        "Updates widget to 1.1 in the web app. The client retries on timeout.",
+    ],
+)
+def test_update_summary_skips_repeated_versions_with_trailing_details(note):
+    updates = [{"name": "widget", "current": "1.0", "latest": "1.1"}]
+    assert alerts.update_summary(updates, note) == (
+        "This PR updates `widget` from 1.0 to 1.1. The client retries on timeout."
+    )
+
+
+@pytest.mark.parametrize(
+    "impact",
+    [
+        "The widget client now limits TLS to 1.2.",
+        "The client upgrades other-widget from 1.0 to 1.2.",
+        "The client moves widget from 1.0 to 1.20.",
+    ],
+)
+def test_update_summary_keeps_distinct_impact_even_when_versions_look_similar(impact):
+    updates = [{"name": "widget", "current": "1.0", "latest": "1.2"}]
+    assert (
+        alerts.update_summary(updates, impact)
+        == f"This PR updates `widget` from 1.0 to 1.2. {impact}"
+    )
+
+
+def test_update_summary_distinguishes_lockfile_refreshes_from_manifest_edits():
+    target = {"name": "widget", "latest": "2.0", "manifest": "package.json"}
+    assert alerts.update_summary([target], "") == (
+        "This PR updates `widget` to 2.0. It changes the version requirements in `package.json`."
+    )
+    target["action"] = "lockfile"
+    assert alerts.update_summary([target], "") == (
+        "This PR updates `widget` to 2.0. "
+        "It refreshes the lockfile without changing the declared version ranges."
+    )
+
+
 def test_manual_merge_is_recorded_without_a_merge_notification(tmp_path):
     from unittest.mock import Mock
 

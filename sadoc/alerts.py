@@ -9,12 +9,13 @@ The GitHub side of the identity is handled separately - see `persona.py`.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 
 from . import email_template as et
 from .email_template import Block
 from .persona import Persona
-from .sanitize import strip_terminal_sequences
+from .sanitize import contains_leak, split_internal_details, strip_terminal_sequences
 
 # Alert kinds
 CI_FAILED = "ci_failed"
@@ -110,12 +111,12 @@ class Alert:
             accent_label=self.persona.name,
         )
 
-    def insert_after_rows(self, block: Block) -> None:
+    def insert_after_rows(self, *blocks: Block) -> None:
         """Keep repository and pull request details together above the analysis."""
         index = next(
             (i for i, item in enumerate(self.blocks) if item.kind != "row"), len(self.blocks)
         )
-        self.blocks.insert(index, block)
+        self.blocks[index:index] = blocks
 
     def signature(self, extra: str = "") -> str:
         """The footer of the email."""
@@ -377,6 +378,81 @@ def merge_blocked(repo: str, number: int, url: str, reason: str, persona: Person
         persona=persona,
         attention=True,
     )
+
+
+def _update_scope(targets: list[dict]) -> str:
+    if all(u.get("action") == "lockfile" for u in targets):
+        return "It refreshes the lockfile without changing the declared version ranges."
+    manifests = {
+        u["manifest"] for u in targets if u.get("manifest") and u.get("action") != "lockfile"
+    }
+    if len(manifests) == 1:
+        return f"It changes the version requirements in `{next(iter(manifests))}`."
+    if manifests:
+        return f"It changes version requirements across {len(manifests)} files."
+    return "The pull request lists the full dependency changes."
+
+
+def _repeats_update(sentence: str, targets: list[dict]) -> bool:
+    plain = sentence.replace("`", "").rstrip(".!?")
+    for target in targets:
+        name = re.escape(target["name"])
+        latest = re.escape(target["latest"])
+        # A short "widget to 1.2" needs a bump verb. A version elsewhere
+        # in the sentence can describe a separate runtime requirement.
+        if re.search(
+            rf"\b(?:bumps?|updates?|upgrades?) {name} to {latest}(?=$|[\s,;:)])", plain, re.I
+        ):
+            return True
+        if current := target.get("current"):
+            change = rf"(?<![\w./@+-]){name} from {re.escape(current)} to {latest}(?=$|[\s,;:)])"
+            if re.search(change, plain):
+                return True
+    return False
+
+
+def _package_example(name: str, versions: list[tuple[str | None, str]]) -> str:
+    changes = list(dict.fromkeys(versions))
+    current, latest = changes[0]
+    if len(changes) == 1:
+        previous = f" from {current}" if current else ""
+        return f"`{name}`{previous} to {latest}"
+    if all(old and new == latest for old, new in changes):
+        sources = (
+            f"{current} and {changes[1][0]}" if len(changes) == 2 else f"{len(changes)} versions"
+        )
+        return f"`{name}` from {sources} to {latest}"
+    examples = ", ".join(f"{old or '(unpinned)'} → {new}" for old, new in changes[:2])
+    return f"`{name}` ({examples}{', …' if len(changes) > 2 else ''})"
+
+
+def update_summary(updates: list[dict], review_note: str) -> str:
+    """Describe the recorded targets and one consequence of the update."""
+    targets = [u for u in updates if u.get("name") and u.get("latest")]
+    if not targets:
+        return ""
+    changes: dict[str, list[tuple[str | None, str]]] = {}
+    for target in targets:
+        changes.setdefault(target["name"], []).append((target.get("current"), target["latest"]))
+    examples = " and ".join(
+        _package_example(name, versions) for name, versions in list(changes.items())[:2]
+    )
+    if len(changes) > 2:
+        examples = f"{len(changes)} dependencies, including {examples}"
+
+    # The stored note can fall back to the original update report.
+    note, _ = split_internal_details(review_note)
+    for sentence in re.split(r"(?<=[.!?])\s+", " ".join(note.split())):
+        if not sentence or len(sentence) > 240 or contains_leak(sentence):
+            continue
+        if _repeats_update(sentence, targets):
+            continue
+        if not sentence.endswith((".", "!", "?")):
+            sentence += "."
+        break
+    else:
+        sentence = _update_scope(targets)
+    return f"This PR updates {examples}. {sentence}"
 
 
 def auto_merged(

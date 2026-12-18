@@ -93,6 +93,7 @@ class Update:
     installed: str | None = None
     toolchain_plan: dict | None = None
     release_tag: str | None = None  # Full registry tag before adapting an action pin's precision.
+    published_at: float | None = None  # Registry timestamp saved when opening the PR.
 
     def as_dict(self) -> dict:
         return {
@@ -107,6 +108,7 @@ class Update:
             "constraint": self.constraint,
             "action": self.action,
             "installed": self.installed,
+            **({"published_at": self.published_at} if self.published_at is not None else {}),
             **({"toolchain_plan": self.toolchain_plan} if self.toolchain_plan else {}),
         }
 
