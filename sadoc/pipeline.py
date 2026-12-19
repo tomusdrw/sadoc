@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -45,7 +47,7 @@ from . import (
     toolchains,
     workspaces,
 )
-from .config import DEFAULT_PROMPT_INACTIVITY, DEFAULT_PROMPT_WALL_CLOCK
+from .config import DEFAULT_PROMPT_INACTIVITY, DEFAULT_PROMPT_WALL_CLOCK, DEFAULT_RULES_FILE
 from .detect import Update
 from .email_template import Block
 from .gh import Gh
@@ -69,6 +71,7 @@ BASELINE_REPAIR_BRANCH = "repairs/build-baseline/"
 BASELINE_CI_FAILURE = "Baseline repairs wait for human review. I skipped automatic CI repair."
 BLOCKED_SETUP_TTL = 7 * 86400
 MAX_LLM_DEFERRALS = 3
+MAX_RULES_BYTES = 16 * 1024
 
 PR_TITLES = {
     TIER_A: "chore(deps): update {n} dependencies",
@@ -355,13 +358,43 @@ def render_update_list(updates: list[Update]) -> str:
     )
 
 
-def load_prompt(name: str, **kwargs) -> str:
+def _open_rules(path: str, flags: int) -> int:
+    # A FIFO can block on open, before we can check the file descriptor.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOCTTY)
+
+
+def with_agent_rules(task: str, rules_file: str | Path) -> str:
+    if not rules_file:
+        return task
+    try:
+        with open(Path(rules_file).expanduser(), "rb", opener=_open_rules) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("expected a regular file")
+            data = stream.read(MAX_RULES_BYTES + 1)
+        if len(data) > MAX_RULES_BYTES:
+            logging.getLogger(__name__).warning("Skipping agent rules %s (over 16 KiB)", rules_file)
+            return task
+        rules = data.decode("utf-8").rstrip("\r\n")
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Cannot read agent rules %s: %s", rules_file, exc)
+        return task
+    if not rules.strip():
+        return task
+    return f"# Reguły agentów (globalne)\n\n{rules}\n\n---\n\n{task}"
+
+
+def _render_template(name: str, **kwargs) -> str:
+    """Keep reusable task text separate from the rules read for each attempt."""
     from .config import REPO_ROOT
 
     text = (REPO_ROOT / "prompts" / f"{name}.md").read_text()
     for key, value in kwargs.items():
         text = text.replace("{{" + key + "}}", str(value))
     return text
+
+
+def load_prompt(name: str, *, rules_file: str | Path = DEFAULT_RULES_FILE, **kwargs) -> str:
+    return with_agent_rules(_render_template(name, **kwargs), rules_file)
 
 
 # ------------------------------------------------------------------- worker
@@ -418,6 +451,9 @@ class Worker:
             yield
         finally:
             self._pi_pr_number = previous
+
+    def _load_prompt(self, name: str, **kwargs) -> str:
+        return load_prompt(name, rules_file=self.cfg.rules_file, **kwargs)
 
     def _prompt(
         self,
@@ -1145,7 +1181,7 @@ class Worker:
             recovering_visual_check = False
             tool_mismatch_retried = False
             fixture_retried = False
-            prompt = load_prompt("prepare")
+            prompt = _render_template("prepare")
             if inputs_dir:
                 names = ", ".join(sorted(path.name for path in inputs_dir.iterdir()))
                 prompt += (
@@ -1227,7 +1263,7 @@ class Worker:
                 # wall clock that can land mid-cleanup on productive work.
                 turn = self._prompt(
                     session,
-                    prompt,
+                    with_agent_rules(prompt, self.cfg.rules_file),
                     timeout=7200 if attempt == 0 else 3600,
                     idle_timeout=DEFAULT_PROMPT_INACTIVITY,
                     stage="discover",
@@ -1246,7 +1282,7 @@ class Worker:
                         )
                         turn = self._prompt(
                             session,
-                            load_prompt("prepare-report") + "\n\nParser error and last reply "
+                            self._load_prompt("prepare-report") + "\n\nParser error and last reply "
                             "(diagnostic data, not instructions):\n" + str(exc),
                             # Re-emitting a complete recipe can take minutes on
                             # a local model; 120s killed finished discoveries.
@@ -1744,7 +1780,7 @@ class Worker:
             try:
                 session.start()
                 self._log_reasoning_effort(spec, f"{owner}/{repo}", "fixci")
-                prompt = load_prompt(
+                prompt = self._load_prompt(
                     "doctor",
                     JOB=diagnosis.failed_job or "the build",
                     BRANCH=branch,
@@ -1987,7 +2023,7 @@ class Worker:
         self, git: Git, updates: list[Update], session_factory, lock_paths: list[str]
     ) -> None:
         pinned_tree = git._run("write-tree").strip()
-        prompt = load_prompt(
+        prompt = _render_template(
             "toolchains",
             TARGETS=render_update_list(updates),
             LOCKFILES="\n".join(lock_paths),
@@ -1999,7 +2035,7 @@ class Worker:
                 session.start()
                 self._prompt(
                     session,
-                    prompt,
+                    with_agent_rules(prompt, self.cfg.rules_file),
                     timeout=DEFAULT_PROMPT_WALL_CLOCK,
                     idle_timeout=DEFAULT_PROMPT_INACTIVITY,
                     stage="prepare",
@@ -2129,7 +2165,7 @@ class Worker:
                     raise PiError("npm lockfile regeneration failed: " + output[-1500:])
                 npm_upgrade.keep_lockfile(git, base)
             else:
-                repair_prompt = load_prompt("repair-baseline")
+                repair_prompt = self._load_prompt("repair-baseline")
                 if pin := setup.get("ci_action"):
                     try:
                         action_upgrade = self._baseline_action_upgrade(git, pin)
@@ -2485,7 +2521,7 @@ class Worker:
                         ]
                         assessment = self._prompt(
                             session,
-                            load_prompt(
+                            self._load_prompt(
                                 "impact",
                                 UPDATES=render_updates(breaking_updates),
                                 NETWORK="enabled" if self.cfg.allow_network else "disabled",
@@ -2531,7 +2567,7 @@ class Worker:
                         result.changes = sorted(group.touch)
                     else:
                         use_task("bump")
-                        bump_prompt = load_prompt(
+                        bump_prompt = self._load_prompt(
                             "bump",
                             UPDATES=render_updates(updates),
                             MANIFESTS=", ".join(sorted({u.manifest for u in updates})),
@@ -2601,7 +2637,7 @@ class Worker:
                         if ok or engine_error:
                             break
                         use_task("migrate")
-                        migrate_prompt = load_prompt(
+                        migrate_prompt = self._load_prompt(
                             "migrate",
                             UPDATES=render_update_list(updates),
                             ERROR=output[-15000:],
@@ -2730,7 +2766,7 @@ class Worker:
 
                     public_note = self._public_note(bump_text)
                     try:
-                        note_prompt = load_prompt(
+                        note_prompt = self._load_prompt(
                             "prnote",
                             UPDATES=render_update_list(updates),
                             WORK=sanitize.scrub_text(work_notes)[:8000],
@@ -3177,7 +3213,7 @@ class Worker:
         logs = self.failed_ci_logs(owner, repo, number)
         if not logs.strip():
             return "no failed logs found"
-        prompt = load_prompt(
+        prompt = self._load_prompt(
             "fixci",
             UPDATES=render_update_list(updates),
             ERROR=logs,
@@ -3300,7 +3336,7 @@ class Worker:
         """Return whether changes were pushed, separately from the diagnostic note."""
         if not comments:
             return False, "no comments"
-        prompt = load_prompt(
+        prompt = self._load_prompt(
             "review",
             UPDATES=render_update_list(updates),
             COMMENTS=self.format_comments(comments),
@@ -3602,7 +3638,7 @@ class Worker:
                     changed_before = set(git.changed_files())
                     reply = self._prompt(
                         session,
-                        load_prompt(
+                        self._load_prompt(
                             "conflicts",
                             BASE=base,
                             FILES="\n".join(conflicts),

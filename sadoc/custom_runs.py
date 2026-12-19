@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import nullcontext, suppress
 
 from . import detect, ecosystems, lockfiles, sanitize, toolchains
+from .pipeline import with_agent_rules
 from .piworker import SECRET_PATTERNS, PiIncompleteResponse, PiModel
 from .run_catalog import RunCatalog
 
@@ -154,7 +155,8 @@ def _parse_json_response(text: str):
 
 def _prompt_json(worker, session, message, secret_names, **options):
     def prompt():
-        turn = worker._prompt(session, message, **options)
+        task = with_agent_rules(message, worker.cfg.rules_file)
+        turn = worker._prompt(session, task, **options)
         if not turn.text.strip():
             raise PiIncompleteResponse("pi returned an empty response")
         return turn.text

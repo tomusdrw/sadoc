@@ -102,6 +102,12 @@ pipeline end to end.
 
 ## Things that look wrong but are not
 
+- Do nowych zadań z szablonu używaj `Worker._load_prompt()` w `pipeline.py`.
+  Podstawia wartości przed dołączeniem globalnych reguł. Jeśli ponawiasz
+  zadanie w pętli, zachowaj sam wynik `_render_template()` i wywołuj
+  `with_agent_rules()` raz na próbę, jak w `_discover_on_checkout()`.
+  Dodanie reguł w `PiSession` objęłoby też szkice i diagnozy e-mail.
+  Zobacz `tests/test_agent_rules.py` i `tests/test_build_setup.py`.
 - `piworker.py` holds stdin open on purpose. Closing it is pi's shutdown signal.
 - `extensions/sandbox.ts` does not re-register the `bash` tool. It mutates the
   command in a `tool_call` hook instead. RPC `bash` bypasses that hook and needs

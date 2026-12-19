@@ -115,6 +115,15 @@ tier_b_major    = true
 # Open pull requests for security advisories.
 tier_c_security = true
 
+[agent]
+# Model dostaje reguły przed zadaniami w repozytorium, także przy ustalaniu
+# sposobu weryfikacji. Samo wykonanie poleceń, szkice i diagnozy do powiadomień
+# e-mail pozostają bez reguł.
+# Ścieżki względne liczymy od katalogu tego pliku TOML.
+# Pusty ciąg "" lub same białe znaki wyłączają reguły. Jeśli pliku brakuje
+# lub przekracza 16 KiB, zadanie rusza bez reguł, a w logu pojawia się ostrzeżenie.
+rules_file = "~/.config/agents/AGENTS.md"
+
 # Model ----------------------------------------------------------------------
 # Any OpenAI-compatible endpoint works. A local llama.cpp server is the usual
 # choice; a hosted provider works too.

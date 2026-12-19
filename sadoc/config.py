@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # .config, a piece in .local/share and a piece in .cache.
 HOME = Path.home() / ".sadoc"
 DEFAULT_CONFIG = HOME / "config.toml"
+DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PROMPT_WALL_CLOCK = 1800
 DEFAULT_PROMPT_INACTIVITY = 600
@@ -125,6 +126,7 @@ class Config:
     workdir: Path = HOME / "work"
     agent_dir: Path = HOME / "pi-agent"
     report_dir: Path = HOME / "reports"
+    rules_file: str = DEFAULT_RULES_FILE
 
     # schedule
     window_start: str = "01:00"
@@ -363,7 +365,10 @@ def load(path: str | Path | None = None) -> Config:
         return Config()
     except UnicodeDecodeError as exc:
         raise ConfigError("configuration must be UTF-8") from exc
-    return parse(text)
+    cfg = parse(text)
+    if cfg.rules_file:
+        cfg.rules_file = str(path.absolute().parent / os.path.expanduser(cfg.rules_file))
+    return cfg
 
 
 def parse(text: str) -> Config:
@@ -390,6 +395,7 @@ def _validate_release_policy(settings: dict, section: str) -> None:
 def _from_raw(raw: dict) -> Config:
     cfg = Config()
     for section in (
+        "agent",
         "github",
         "schedule",
         "scope",
@@ -428,6 +434,11 @@ def _from_raw(raw: dict) -> Config:
     for key in ("state_db", "workdir", "agent_dir", "report_dir"):
         if key in raw:
             setattr(cfg, key, Path(os.path.expanduser(raw[key])))
+
+    rules_file = raw.get("agent", {}).get("rules_file", cfg.rules_file)
+    if not isinstance(rules_file, str):
+        raise ConfigError("agent.rules_file must be a string")
+    cfg.rules_file = rules_file if rules_file.strip() else ""
 
     sched = raw.get("schedule", {})
     cfg.window_start = sched.get("window", "01:00-07:00").split("-")[0]

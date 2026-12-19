@@ -283,7 +283,7 @@ def test_toolchain_pr_binds_all_pins_and_lockfile_to_verification(project, monke
     original_prompt = project.session.prompt
 
     def prompt(self, text, **kwargs):
-        if text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" in text:
             assert "yarn@4.18.1" in (project.git.path / "be/package.json").read_text()
             (project.git.path / "yarn.lock").write_text("__metadata:\n  version: 10\n")
             return TurnResult(text="Lockfile refreshed.", settled=True)
@@ -357,7 +357,7 @@ def test_toolchain_preparation_retries_only_generated_mise_config(
 
     def prompt(self, text, **kwargs):
         nonlocal refreshes
-        if not text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" not in text:
             return original_prompt(self, text, **kwargs)
         refreshes += 1
         if refreshes == 1 or side_effect == "recreated":
@@ -395,6 +395,30 @@ def test_toolchain_preparation_retries_only_generated_mise_config(
         project.git.push.assert_not_called()
 
 
+def test_toolchain_retry_drops_rules_removed_between_sessions(project, tmp_path):
+    group = _toolchain_group(project)
+    rules = tmp_path / "rules.md"
+    rules.write_text("Pierwsza reguła.", encoding="utf-8")
+    project.worker.cfg.rules_file = str(rules)
+    first, second = Mock(), Mock()
+
+    def generate_config(*args, **kwargs):
+        (project.git.path / "mise.toml").touch()
+        rules.unlink()
+
+    first.prompt.side_effect = generate_config
+    project.worker._refresh_toolchain_lockfiles(
+        project.git, group.updates, Mock(side_effect=[first, second]), ["yarn.lock"]
+    )
+    initial = first.prompt.call_args.args[0]
+    retry = second.prompt.call_args.args[0]
+    header, _, task = initial.partition("\n\n---\n\n")
+    assert header == "# Reguły agentów (globalne)\n\nPierwsza reguła."
+    assert retry.startswith(task)
+    assert "# Reguły agentów (globalne)" not in retry
+    assert "The previous attempt generated mise files" in retry
+
+
 def test_toolchain_ci_repair_reports_discovery_failure(project, monkeypatch):
     group = _toolchain_group(project)
     worker = project.worker
@@ -412,7 +436,7 @@ def test_toolchain_ci_repair_reports_discovery_failure(project, monkeypatch):
     )
 
     def prompt(self, text, **kwargs):
-        if text.startswith("The repository already has"):
+        if "Lockfiles you may refresh" in text:
             (project.git.path / "yarn.lock").write_text("__metadata:\n  version: 10\n")
         elif "CI failed" in text:
             (project.git.path / "ci-fix.txt").write_text("Repair CI.\n")

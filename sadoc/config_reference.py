@@ -77,6 +77,13 @@ REFERENCE = {
         "tier_b_major": "Process tier B breaking updates. Default true.",
         "tier_c_security": "Process tier C security updates. Default true.",
     },
+    "agent": {
+        "rules_file": (
+            "Reguły dla zadań w repozytorium, z wyłączeniem szkiców i diagnoz do e-maili. "
+            'Domyślnie "~/.config/agents/AGENTS.md". Ścieżki względne liczymy od katalogu konfiguracji. '
+            'Pusty ciąg "" lub same białe znaki wyłączają reguły. Pliki powyżej 16 KiB są pomijane.'
+        ),
+    },
     "model": _MODEL,
     "models.<task>": _MODEL,
     "notify": {

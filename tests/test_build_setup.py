@@ -88,8 +88,11 @@ def project(tmp_path, monkeypatch):
     state.close()
 
 
-def test_setup_is_saved_and_replayed_in_the_verification_shell(project):
+def test_setup_is_saved_and_replayed_in_the_verification_shell(project, tmp_path):
     worker, git, session = project
+    rules = tmp_path / "rules.md"
+    rules.write_text("Zasada odkrywania.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
     result = worker.ensure_build_setup("alice", "repo", "main", git)
     assert result["status"] == "ok"
     saved = worker.state.setup("alice/repo")
@@ -98,6 +101,9 @@ def test_setup_is_saved_and_replayed_in_the_verification_shell(project):
     assert saved["fingerprint"]
     assert not (git.path / "artifact").exists()
     assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0]
+    [discovery] = session.prompts
+    assert discovery.startswith("# Reguły agentów (globalne)\n\nZasada odkrywania.\n\n---\n\n")
+    assert session.commands[-1] == _recipe_command(saved["setup_command"], saved["verify_command"])
 
 
 @pytest.mark.parametrize("found_fixture", [True, False])
@@ -619,6 +625,35 @@ def test_failed_recipe_gets_one_repair_and_clean_replay(project, bad_setup):
     assert not (git.path / "artifact").exists()
     assert worker.state.setup("alice/repo")["status"] == "ok"
     assert worker.run_verify(git, "alice/repo", session(cwd=git.path))[0]
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "STATUS: ready\nVERIFY: false",
+        "STATUS: blocked\nVERIFY: NONE\nNOTES: Playwright visual screenshot baselines differ",
+        "STATUS: fixture_missing\nNOTES: A smoke fixture is missing",
+        "STATUS: tool_mismatch\nNOTES: The project requires a newer compiler",
+    ],
+)
+def test_discovery_reloads_rules_when_replacing_or_extending_prompt(project, tmp_path, report):
+    worker, git, session = project
+    worker.cfg.allow_containers = True
+    rules = tmp_path / "rules.md"
+    rules.write_text("Reguła 1.", encoding="utf-8")
+    worker.cfg.rules_file = str(rules)
+
+    def prompt(self, text, **kwargs):
+        self.prompts.append(text)
+        rules.write_text(f"Reguła {len(self.prompts) + 1}.", encoding="utf-8")
+        return TurnResult(text=report, settled=True)
+
+    session.prompt = prompt
+    worker.ensure_build_setup("alice", "repo", "main", git)
+    assert len(session.prompts) >= 2
+    for attempt, text in enumerate(session.prompts, start=1):
+        assert text.startswith(f"# Reguły agentów (globalne)\n\nReguła {attempt}.\n\n---\n\n")
+        assert text.count("# Reguły agentów (globalne)") == 1
 
 
 def test_failed_repairs_stop_and_are_memoized_with_all_errors(project):
